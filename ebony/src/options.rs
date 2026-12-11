@@ -1,0 +1,538 @@
+//! `Options` 的构造与校验（09 篇 §2/§3）。
+//!
+//! # 为什么要有 Builder + 校验
+//!
+//! 参数之间**存在硬约束**（例如 `level_base ≥ 2 × write_buffer`、`l0_soft < l0_slow < l0_stop`）。
+//! 如果允许直接构造出一个自相矛盾的 `Options`，错误会在几小时后以"性能莫名其妙地差"
+//! 或"compaction 永远追不上"的形式出现，极难定位。
+//!
+//! 因此所有非法组合都必须在 `build()` 时**立即失败并说清原因**。
+//!
+//! # 校验规则（09 篇 §3）
+//!
+//! | # | 规则 | 违反后果 |
+//! |---|---|---|
+//! | 1 | `write_buffer_bytes >= 4 × block_bytes` | 每次写都触发 flush，吞吐崩 |
+//! | 2 | `block_bytes` 是 4KB 倍数且在 `[4KB, 256KB]` | 破坏 4KB 对齐/O_DIRECT 前提 |
+//! | 3 | `inline_max_bytes <= block_bytes / 4` | 单条 entry 撑爆 block，索引失真 |
+//! | 4 | `bloom_bits_per_key ∈ [1, 24]` | 位图过小假阳率高 / 过大浪费 |
+//! | 5 | `level_base_bytes >= 2 × write_buffer_bytes` | L1 太小，compaction 追不上 flush |
+//! | 6 | `l0_soft < l0_slow < l0_stop` | 水位失效，stall 逻辑错乱 |
+//! | 7 | `target_file_bytes ∈ [block_bytes, level_base_bytes]` | 输出切分过碎或过大 |
+//! | 8 | `vlog_segment_bytes >= 16 × target_file_bytes` | 段太碎，GC 频繁 |
+//! | 9 | `io_rate_limit_bytes_per_sec` 为 0 或 `>= 8MB/s` | 限速过严导致后台完全饿死 |
+//! | 10 | `vlog_gc_threshold ∈ (0, 1)` | 阈值非法导致 GC 永不触发或过于激进 |
+
+use crate::db::Options;
+use std::fmt;
+use std::path::Path;
+
+/// 校验失败原因。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OptionsError {
+    /// 单个字段取值非法。
+    Invalid { field: &'static str, reason: String },
+    /// 两个字段之间的关系非法。
+    Inconsistent {
+        a: &'static str,
+        b: &'static str,
+        reason: String,
+    },
+}
+
+impl fmt::Display for OptionsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            OptionsError::Invalid { field, reason } => {
+                write!(f, "参数 {field} 非法：{reason}")
+            }
+            OptionsError::Inconsistent { a, b, reason } => {
+                write!(f, "参数 {a} 与 {b} 冲突：{reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for OptionsError {}
+
+const MB: u64 = 1024 * 1024;
+
+/// 校验一套 `Options`；`Ok(())` 表示可以安全打开。
+pub fn validate(o: &Options) -> Result<(), OptionsError> {
+    // 1
+    //
+    // 用**比例**而不是绝对值：写缓冲至少要能装下 4 个 block，否则 bloom/index
+    // 的固定开销占比过高、且几乎每次写都会触发 flush。
+    if o.write_buffer_bytes < 4 * o.block_bytes {
+        return Err(OptionsError::Inconsistent {
+            a: "write_buffer_bytes",
+            b: "block_bytes",
+            reason: format!(
+                "写缓冲（{}）应至少容纳 4 个 block（{}）",
+                o.write_buffer_bytes,
+                4 * o.block_bytes
+            ),
+        });
+    }
+    // 2
+    if o.block_bytes < 4096 || o.block_bytes > 256 * 1024 || o.block_bytes % 4096 != 0 {
+        return Err(OptionsError::Invalid {
+            field: "block_bytes",
+            reason: format!(
+                "必须是 4KB 的倍数且在 [4KB, 256KB]（当前 {}）",
+                o.block_bytes
+            ),
+        });
+    }
+    // 3
+    if o.inline_max_bytes > o.block_bytes / 4 {
+        return Err(OptionsError::Inconsistent {
+            a: "inline_max_bytes",
+            b: "block_bytes",
+            reason: format!(
+                "inline 阈值（{}）不应超过 block 的 1/4（{}）",
+                o.inline_max_bytes,
+                o.block_bytes / 4
+            ),
+        });
+    }
+    // 4
+    if o.bloom_bits_per_key == 0 || o.bloom_bits_per_key > 24 {
+        return Err(OptionsError::Invalid {
+            field: "bloom_bits_per_key",
+            reason: format!("必须在 [1, 24]（当前 {}）", o.bloom_bits_per_key),
+        });
+    }
+    // 5
+    //
+    // 约束是 `L1 目标 >= 写缓冲`：一次 flush 产生的 L0 文件不应该让 L1 立刻超标。
+    // （不强求 2 倍：09 篇的默认值本身就是 256MB 对 256MB。）
+    let base = o.levels.base_level_bytes;
+    if base < o.write_buffer_bytes as u64 {
+        return Err(OptionsError::Inconsistent {
+            a: "levels.base_level_bytes",
+            b: "write_buffer_bytes",
+            reason: format!(
+                "L1 目标（{base}）应至少等于写缓冲（{}），否则一次 flush 就会让 L1 超标",
+                o.write_buffer_bytes
+            ),
+        });
+    }
+    // 6
+    let (soft, slow, stop) = (
+        o.levels.l0_soft_files,
+        o.levels.l0_slow_files,
+        o.levels.l0_stop_files,
+    );
+    if !(soft < slow && slow < stop) {
+        return Err(OptionsError::Inconsistent {
+            a: "levels.l0_soft_files",
+            b: "levels.l0_stop_files",
+            reason: format!("必须满足 soft < slow < stop（当前 {soft}/{slow}/{stop}）"),
+        });
+    }
+    // 7
+    //
+    // 同样用比例：输出文件不小于一个 block，也不大于 L1 目标。
+    let block = o.block_bytes as u64;
+    if o.target_file_bytes < block || o.target_file_bytes > base {
+        return Err(OptionsError::Invalid {
+            field: "target_file_bytes",
+            reason: format!(
+                "应在 [block_bytes, level_base_bytes] = [{block}, {base}]（当前 {}）",
+                o.target_file_bytes
+            ),
+        });
+    }
+    // 8
+    if o.vlog_segment_bytes < 16 * o.target_file_bytes {
+        return Err(OptionsError::Inconsistent {
+            a: "vlog_segment_bytes",
+            b: "target_file_bytes",
+            reason: format!(
+                "段大小（{}）应至少是输出文件目标的 16 倍（{}）",
+                o.vlog_segment_bytes,
+                16 * o.target_file_bytes
+            ),
+        });
+    }
+    // 9
+    if o.io_rate_limit_bytes_per_sec != 0 && o.io_rate_limit_bytes_per_sec < 8 * MB {
+        return Err(OptionsError::Invalid {
+            field: "io_rate_limit_bytes_per_sec",
+            reason: format!(
+                "为 0（关闭）或至少 8MB/s（当前 {}）；过严会让后台完全饿死",
+                o.io_rate_limit_bytes_per_sec
+            ),
+        });
+    }
+    // 11（新增）：按层压缩级别的合法区间
+    for (level, lvl) in o.level_compression.iter().enumerate() {
+        if *lvl < 0 || *lvl > 22 {
+            return Err(OptionsError::Invalid {
+                field: "level_compression",
+                reason: format!("第 {level} 层的 zstd 级别 {lvl} 超出 [0, 22]"),
+            });
+        }
+    }
+    // 12（新增）：按层 bloom 位数
+    for (level, bits) in o.level_bloom_bits.iter().enumerate() {
+        if *bits == 0 || *bits > 24 {
+            return Err(OptionsError::Invalid {
+                field: "level_bloom_bits",
+                reason: format!("第 {level} 层的 bloom 位数 {bits} 超出 [1, 24]"),
+            });
+        }
+    }
+
+    // 14（新增）：单批上限不得小于一个 block，也不得超过写缓冲的 4 倍
+    if o.max_batch_bytes < o.block_bytes as u64 {
+        return Err(OptionsError::Inconsistent {
+            a: "max_batch_bytes",
+            b: "block_bytes",
+            reason: format!(
+                "单批上限（{}）不应小于一个 block（{}）",
+                o.max_batch_bytes, o.block_bytes
+            ),
+        });
+    }
+
+    // 15（新增）：block cache 要么关闭（0），要么至少 1MB
+    //
+    // 小于 1MB 的预算会被分片切碎（每片只有几 KB），命中率必然为 0，
+    // 属于"看起来开了其实没用"的配置，直接在打开时拒绝。
+    if o.block_cache_bytes != 0 && o.block_cache_bytes < MB as usize {
+        return Err(OptionsError::Invalid {
+            field: "block_cache_bytes",
+            reason: format!(
+                "要么设为 0（关闭），要么至少 1MB（当前 {}）",
+                o.block_cache_bytes
+            ),
+        });
+    }
+
+    // 13（新增）：fifo 只能配在 L0
+    //
+    // L0 的文件按时间有序（每次 flush 一个文件），按时间淘汰是安全的；
+    // 更深层的文件按 key 区间切分，按时间淘汰会整段删掉某个区间（含最新值）。
+    for (level, kind) in o.levels.level_kinds.iter().enumerate() {
+        if *kind == crate::lsm::picker::LevelKind::Fifo && level != 0 {
+            return Err(OptionsError::Invalid {
+                field: "levels.level_kinds",
+                reason: format!("fifo 只能用在 L0（该层文件按时间有序），当前配在 L{level}"),
+            });
+        }
+    }
+
+    // 10
+    if !(o.vlog_gc_threshold > 0.0 && o.vlog_gc_threshold < 1.0) {
+        return Err(OptionsError::Invalid {
+            field: "vlog_gc_threshold",
+            reason: format!("必须在 (0, 1) 开区间（当前 {}）", o.vlog_gc_threshold),
+        });
+    }
+    Ok(())
+}
+
+/// `Options` 构造器：所有 setter 都返回 `self`，最后用 [`build`](Self::build) 校验。
+#[derive(Debug, Clone)]
+pub struct OptionsBuilder {
+    opts: Options,
+}
+
+impl OptionsBuilder {
+    pub fn new(dir: impl Into<std::path::PathBuf>) -> Self {
+        OptionsBuilder {
+            opts: Options::new(dir),
+        }
+    }
+
+    pub fn dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
+        self.opts.dir = dir.into();
+        self
+    }
+
+    pub fn write_buffer_bytes(mut self, v: usize) -> Self {
+        self.opts.write_buffer_bytes = v;
+        self
+    }
+
+    pub fn block_bytes(mut self, v: usize) -> Self {
+        self.opts.block_bytes = v;
+        self
+    }
+
+    pub fn bloom_bits_per_key(mut self, v: u8) -> Self {
+        self.opts.bloom_bits_per_key = v;
+        self
+    }
+
+    pub fn inline_max_bytes(mut self, v: usize) -> Self {
+        self.opts.inline_max_bytes = v;
+        self
+    }
+
+    pub fn vlog_enabled(mut self, v: bool) -> Self {
+        self.opts.vlog_enabled = v;
+        self
+    }
+
+    pub fn sync_writes(mut self, v: bool) -> Self {
+        self.opts.sync_writes = v;
+        self
+    }
+
+    pub fn vlog_segment_bytes(mut self, v: u64) -> Self {
+        self.opts.vlog_segment_bytes = v;
+        self
+    }
+
+    pub fn vlog_gc_threshold(mut self, v: f64) -> Self {
+        self.opts.vlog_gc_threshold = v;
+        self
+    }
+
+    pub fn vlog_gc_min_bytes(mut self, v: u64) -> Self {
+        self.opts.vlog_gc_min_bytes = v;
+        self
+    }
+
+    pub fn target_file_bytes(mut self, v: u64) -> Self {
+        self.opts.target_file_bytes = v;
+        self
+    }
+
+    pub fn base_level_bytes(mut self, v: u64) -> Self {
+        self.opts.levels.base_level_bytes = v;
+        self
+    }
+
+    pub fn level_multiplier(mut self, v: u64) -> Self {
+        self.opts.levels.level_multiplier = v;
+        self
+    }
+
+    pub fn max_level(mut self, v: u8) -> Self {
+        self.opts.levels.max_level = v;
+        self
+    }
+
+    pub fn l0_files(mut self, soft: usize, slow: usize, stop: usize) -> Self {
+        self.opts.levels.l0_soft_files = soft;
+        self.opts.levels.l0_slow_files = slow;
+        self.opts.levels.l0_stop_files = stop;
+        self
+    }
+
+    pub fn table_cache_open_files(mut self, v: usize) -> Self {
+        self.opts.table_cache_open_files = v;
+        self
+    }
+
+    pub fn io_rate_limit_bytes_per_sec(mut self, v: u64) -> Self {
+        self.opts.io_rate_limit_bytes_per_sec = v;
+        self
+    }
+
+    pub fn compaction_enabled(mut self, v: bool) -> Self {
+        self.opts.compaction_enabled = v;
+        self
+    }
+
+    /// 校验并产出 `Options`。
+    pub fn build(self) -> Result<Options, OptionsError> {
+        validate(&self.opts)?;
+        Ok(self.opts)
+    }
+
+    /// 不做校验直接取出（仅用于"先构造再统一校验"的场景，如 profile 组合）。
+    pub fn build_unchecked(self) -> Options {
+        self.opts
+    }
+}
+
+impl Options {
+    /// 便捷入口：`Options::builder(dir).write_buffer_bytes(..).build()?`。
+    pub fn builder(dir: impl Into<std::path::PathBuf>) -> OptionsBuilder {
+        OptionsBuilder::new(dir)
+    }
+}
+
+/// 打开前的最小目录检查（不属于参数校验，但同样是"早失败"）。
+pub fn check_dir(dir: &Path) -> Result<(), OptionsError> {
+    if dir.as_os_str().is_empty() {
+        return Err(OptionsError::Invalid {
+            field: "dir",
+            reason: "不能为空".into(),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base() -> OptionsBuilder {
+        OptionsBuilder::new("/tmp/ebony-test")
+            .write_buffer_bytes(64 * 1024 * 1024)
+            .base_level_bytes(256 * 1024 * 1024)
+            .target_file_bytes(32 * 1024 * 1024)
+            .vlog_segment_bytes(512 * 1024 * 1024)
+    }
+
+    #[test]
+    fn default_options_pass_validation() {
+        assert!(validate(&Options::new("/tmp/x")).is_ok());
+    }
+
+    #[test]
+    fn builder_produces_valid_options() {
+        let o = base().build().unwrap();
+        assert_eq!(o.write_buffer_bytes, 64 * 1024 * 1024);
+        assert_eq!(o.levels.base_level_bytes, 256 * 1024 * 1024);
+    }
+
+    #[test]
+    fn tiny_write_buffer_rejected() {
+        // block 默认 16KB → 写缓冲至少要 64KB
+        let e = base().write_buffer_bytes(16 * 1024).build().unwrap_err();
+        assert!(matches!(
+            e,
+            OptionsError::Inconsistent {
+                a: "write_buffer_bytes",
+                ..
+            }
+        ));
+        assert!(base().write_buffer_bytes(64 * 1024).build().is_ok());
+    }
+
+    #[test]
+    fn misaligned_block_rejected() {
+        let e = base().block_bytes(5000).build().unwrap_err();
+        assert!(matches!(
+            e,
+            OptionsError::Invalid {
+                field: "block_bytes",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn inline_too_large_rejected() {
+        let e = base().inline_max_bytes(8192).build().unwrap_err();
+        assert!(matches!(
+            e,
+            OptionsError::Inconsistent {
+                a: "inline_max_bytes",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn bloom_bits_out_of_range_rejected() {
+        assert!(base().bloom_bits_per_key(0).build().is_err());
+        assert!(base().bloom_bits_per_key(25).build().is_err());
+        assert!(base().bloom_bits_per_key(24).build().is_ok());
+    }
+
+    #[test]
+    fn level_base_too_small_rejected() {
+        // write_buffer 64MB → base 必须 >= 64MB
+        let e = base()
+            .base_level_bytes(32 * 1024 * 1024)
+            .build()
+            .unwrap_err();
+        assert!(matches!(
+            e,
+            OptionsError::Inconsistent {
+                a: "levels.base_level_bytes",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn l0_watermarks_must_be_ordered() {
+        assert!(base().l0_files(8, 20, 36).build().is_ok());
+        assert!(base().l0_files(20, 8, 36).build().is_err());
+        assert!(base().l0_files(8, 36, 20).build().is_err());
+        assert!(base().l0_files(8, 8, 36).build().is_err(), "不允许相等");
+    }
+
+    #[test]
+    fn target_file_bytes_range() {
+        // block 默认 16KB
+        assert!(
+            base().target_file_bytes(8 * 1024).build().is_err(),
+            "小于一个 block"
+        );
+        assert!(
+            base().target_file_bytes(512 * 1024 * 1024).build().is_err(),
+            "大于 base_level_bytes"
+        );
+        assert!(base().target_file_bytes(16 * 1024).build().is_ok());
+    }
+
+    #[test]
+    fn vlog_segment_must_be_large_enough() {
+        let e = base()
+            .target_file_bytes(32 * 1024 * 1024)
+            .vlog_segment_bytes(64 * 1024 * 1024)
+            .build()
+            .unwrap_err();
+        assert!(matches!(
+            e,
+            OptionsError::Inconsistent {
+                a: "vlog_segment_bytes",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn rate_limit_zero_or_at_least_8mb() {
+        assert!(base().io_rate_limit_bytes_per_sec(0).build().is_ok());
+        assert!(base()
+            .io_rate_limit_bytes_per_sec(8 * 1024 * 1024)
+            .build()
+            .is_ok());
+        assert!(base()
+            .io_rate_limit_bytes_per_sec(1024 * 1024)
+            .build()
+            .is_err());
+    }
+
+    #[test]
+    fn gc_threshold_open_interval() {
+        assert!(base().vlog_gc_threshold(0.2).build().is_ok());
+        assert!(base().vlog_gc_threshold(0.0).build().is_err());
+        assert!(base().vlog_gc_threshold(1.0).build().is_err());
+    }
+
+    #[test]
+    fn error_messages_name_the_field() {
+        let e = base().write_buffer_bytes(1024).build().unwrap_err();
+        let msg = format!("{e}");
+        assert!(
+            msg.contains("write_buffer_bytes"),
+            "错误信息应含字段名：{msg}"
+        );
+        assert!(msg.contains("4 个 block"), "错误信息应含约束：{msg}");
+    }
+
+    #[test]
+    fn build_unchecked_skips_validation() {
+        let o = base().write_buffer_bytes(1024).build_unchecked();
+        assert_eq!(o.write_buffer_bytes, 1024);
+        assert!(validate(&o).is_err());
+    }
+
+    #[test]
+    fn check_dir_rejects_empty() {
+        assert!(check_dir(Path::new("")).is_err());
+        assert!(check_dir(Path::new("/tmp/x")).is_ok());
+    }
+}

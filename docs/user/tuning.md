@@ -1,0 +1,265 @@
+# 调优指南
+
+**先说结论：默认值就是生产值。** `Options::new(path)` 在"半读半写、value 4KB"
+的目标负载下已经落在 KPI 区间（见 [`performance.md`](performance.md)）。
+
+这份文档是**当你的负载偏离目标负载时**该动哪些旋钮、以及为什么。
+调参前请先读 [`performance.md`](performance.md) §1——不知道口径，调参就是猜。
+
+---
+
+## 1. 决策树：先判断你属于哪类负载
+
+```
+value 通常多大？
+├─ < 1KB        → 关 vLog（默认），关注点查延迟
+├─ 1KB ~ 64KB   → 开 vLog，关注写放大
+└─ > 64KB       → 必开 vLog，关注段大小与 GC
+
+读多还是写多？
+├─ 写 >> 读     → 考虑 Tiered 层、加大 write_buffer、降低压缩级别
+├─ 读 >> 写     → 加大 block_cache、提高 bloom 位数、保持 Leveled
+└─ 半读半写     → 默认配置
+
+能接受丢数据吗？
+├─ 不能         → 保持 sync_writes = true（默认）
+└─ 能（日志/缓存）→ sync_writes = false，吞吐可提升一个数量级
+```
+
+---
+
+## 2. 影响最大的五个参数
+
+按影响从大到小排。**一次只改一个**，改完用 [`performance.md`](performance.md) §2
+的命令量一遍。
+
+### 2.1 `vlog_enabled` + `inline_max_bytes`
+
+决定 value 放哪儿，是**结构性**选择，影响写放大、磁盘占用、读延迟三件事。
+
+| 配置 | 写放大 | 磁盘 | 命中读 | 适用 |
+|---|---|---|---|---|
+| `vlog_enabled=false` | 高（value 跟着 LSM 搬） | 大 | 快（值就在节点里） | value < 1KB |
+| `vlog_enabled=true`，`inline_max_bytes=512` | **低** | **小** | 慢一次随机读 | value ≥ 1KB |
+
+实测（4KB value，同一引擎）：开 vLog 后**写快 10%、磁盘省 24%、读慢 13%**
+（[`performance.md`](performance.md) §3.3）。
+
+```rust
+let mut o = Options::new("/data/mydb");
+o.vlog_enabled = true;
+o.inline_max_bytes = 512;   // ≤ block_bytes / 4，否则启动校验失败
+```
+
+**约束**：`inline_max_bytes ≤ block_bytes / 4`。默认 512 对应 block 16KB；
+如果你把 block 调小，这里也要跟着调小。
+
+### 2.2 `write_buffer_bytes`（默认 256MB）
+
+memtable 上限。**直接决定写吞吐和 L0 文件数**：
+
+- 太小 → 频繁 flush、L0 文件多、compaction 压力大、写放大上升；
+- 太大 → 内存占用高、崩溃恢复要重放更多 WAL、单次 stall 更久。
+
+经验值：**给它的内存 ≥ 单次写入峰值 × 4**，且不超过进程可用内存的 1/4。
+
+**与 WAL 的硬约束**（DD-085）：WAL 文件上限必须 ≥ 2 × `write_buffer_bytes`，
+否则写满 write_buffer 时 WAL 会先被写爆。引擎默认按 `write_buffer_bytes`
+自动推导 `wal_file_bytes`（`Options::wal_file_bytes = 0` 表示自动）。
+**手动设置时务必满足这个不等式**，启动会校验。
+
+### 2.3 `block_bytes`（默认 16KB）
+
+SST 数据块大小，必须是 4KB 的倍数。
+
+| 取值 | 效果 |
+|---|---|
+| 4KB | 点查读放大低（只读需要的块），但每块 key 少、扫描慢 |
+| 16KB（默认） | 均衡 |
+| 64KB | 扫描快、压缩率高，点查要多读几倍数据 |
+
+**范围扫描为主就调大，点查为主就调小。**
+
+### 2.4 `bloom_bits_per_key`（默认 10）
+
+约 1% 假阳率。每 key 多 1 bit 约多 0.12 字节内存。
+
+| 位数 | 假阳率 | 场景 |
+|---|---|---|
+| 10（默认） | ~1% | 通用 |
+| 16 | ~0.05% | 大量"查不存在"的负载（如缓存穿透防护） |
+| 0 | 关闭 | 几乎全是命中查询，省内存 |
+
+**"未命中读"占比高时，这是最划算的参数**——ebony 未命中读已经比 RocksDB 快
+1.5~2.3×，主要靠 bloom 早退。
+
+### 2.5 `level_multiplier`（默认 10）与 `base_level_bytes`（默认 256MB）
+
+决定每层容量与层数，直接影响**读放大**（每层一次查找）和**空间放大**。
+
+- 调大 `level_multiplier`（如 20）→ 层数少、读放大低，但单次 compaction 更大、
+  空间放大上升；
+- 调小（如 4）→ 空间放大低，但层数多、读放大高。
+
+容量估算：`总容量 ≈ base_level_bytes × (1 + T + T² + ... + T^(max_level-1))`。
+默认 T=10、7 层，量级在 TB 以上；**小库请调小 `base_level_bytes`**，
+否则数据永远堆在 L0，永远在 compaction。
+
+---
+
+## 3. 按场景给的具体配置
+
+### 3.1 写密集（日志、埋点、消息）
+
+```rust
+let mut o = Options::new("/data/wal-like");
+o.write_buffer_bytes = 512 << 20;   // 512MB，减少 flush 次数
+o.levels.level_kinds = vec![LevelKind::Tiered];  // 层内合并，写放大更低
+o.level_compression = vec![0, 0, 1, 1, 1, 1, 1, 1];  // 降压缩级别，省 CPU
+o.sync_writes = false;              // 仅在能接受丢最近若干秒数据时
+```
+
+代价：读放大升高（Tiered 层内要查多个 run）。
+
+### 3.2 读密集（配置中心、维表）
+
+```rust
+let mut o = Options::new("/data/read-mostly");
+o.block_cache_bytes = 4 << 30;      // 4GB，尽量把热数据放块缓存
+o.bloom_bits_per_key = 16;
+o.levels.level_multiplier = 20;     // 层数少，读放大低
+o.level_compression = vec![0, 0, 3, 3, 3, 3, 3, 3];  // 保持压缩，省 IO
+```
+
+### 3.3 大 value（图片、文档、序列化对象）
+
+```rust
+let mut o = Options::new("/data/blob");
+o.vlog_enabled = true;
+o.inline_max_bytes = 512;
+o.vlog_segment_bytes = 1 << 30;     // 1GB 段，减少段数
+o.vlog_gc_threshold = 0.30;         // 垃圾率更高才 GC，减少 GC 频率
+o.vlog_gc_min_bytes = 2 << 30;      // 全局垃圾到 2GB 才启动
+```
+
+**为什么调大 GC 阈值**：大 value 的 GC 要搬大量数据，频繁 GC 会抢写带宽。
+代价是磁盘占用上升。
+
+### 3.4 日志 / TTL 型（只关心最近的数据）
+
+```rust
+let mut o = Options::new("/data/ttl");
+o.levels.level_kinds = vec![LevelKind::Fifo];
+o.levels.fifo_max_bytes = 8 << 30;  // 8GB 上限，超了淘汰最老文件
+```
+
+**Fifo 会丢数据，这是语义不是 bug。** 只能配在 L0（DD-037），配在更深的层
+启动即报错——因为深层文件按 key 区间切分，按时间淘汰会整段删掉某个 key 区间。
+
+### 3.5 内存受限（边缘设备、sidecar）
+
+```rust
+let mut o = Options::new("/data/small");
+o.write_buffer_bytes = 16 << 20;    // 16MB
+o.block_cache_bytes = 32 << 20;     // 32MB
+o.table_cache_open_files = 64;      // 少开 fd
+o.levels.base_level_bytes = 64 << 20;
+o.vlog_enabled = false;             // 小内存下别开，省一次随机读和段缓存
+```
+
+**注意**：`write_buffer_bytes` 要 ≥ 4 × `block_bytes`，否则启动校验失败。
+
+---
+
+## 4. 压缩怎么配
+
+`level_compression` 是**每层**的 zstd 级别，0 = 不压缩。
+
+默认 `[0,0,3,3,3,3,3,3]`：L0/L1 不压（延迟敏感、数据新、很快会被 compaction 掉），
+深层压（数据冷、留存久、压了省 IO）。
+
+| 层 | 建议 | 理由 |
+|---|---|---|
+| L0 / L1 | 0 | 马上要重写，压缩是白费 CPU |
+| L2+ | 3（默认） | 通用均衡 |
+| 冷数据层 | 6~9 | 读少，CPU 换空间 |
+
+**基准测试时要显式关掉压缩**（两侧都关），否则测的是压缩算法而不是引擎
+（见 [`performance.md`](performance.md) §5 第 3 条）。
+
+---
+
+## 5. 缓存与 fd
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `block_cache_bytes` | 2GB | SST 块缓存。**热数据集能装下就装下**，这是读性能最直接的旋钮 |
+| `table_cache_open_files` | 1024 | 同时打开的 SST fd 上限。文件多时要调大，否则频繁 open/close |
+| `resident_max_level` | 2 | 该层及更浅层的 reader 常驻不淘汰，减少重复 open |
+
+**块缓存命中率**用 `db.block_cache_hit_ratio()` 看。低于 80% 说明缓存不够或
+访问模式太随机。
+
+---
+
+## 6. 并发模型（调参前必须理解）
+
+`DB` 内部是 `RwLock<Core>`：
+
+| 操作 | 锁 | 并发度 |
+|---|---|---|
+| `get` / `multi_get` / `scan` / `scan_range` / `stats` / `metrics` | 读锁 | **多读者并发** |
+| `put` / `delete` / `write` / `write_batch` / `flush` / `compact_range` | 写锁 | **单写者** |
+
+所以：
+
+- **多线程读没问题**，把 `DB` 放进 `Arc` 即可；
+- **写必须串行**。多线程写请在调用方加锁，或让一个线程专职写、其余线程读；
+- **长扫描不阻塞点查**（都是读锁），但**会阻塞写**（写锁要等所有读者退出）。
+
+长扫描 + 高写入的场景，用 `ScanCursor` 分批取，而不是 `scan()` 一次拿全量：
+
+```rust
+let mut cur = db.scan_cursor(b"user:", b"user;");
+while let Ok(batch) = cur.next_batch(1000) {
+    if batch.is_empty() { break; }
+    for (k, v) in batch { /* ... */ }
+    // 每批之间会释放读锁，写线程能插进来
+}
+```
+
+`scan_cursor` 拿的是**快照**（冻结文件集合 + memtable），所以扫描期间即使有写入，
+结果也是一致的、不会重复或漏 key。峰值内存与批大小成正比，与区间大小无关。
+
+---
+
+## 7. 不要动的参数
+
+| 参数 | 为什么别动 |
+|---|---|
+| `max_batch_bytes`（64MB） | 超过会拒绝写入；调大容易在单批里耗尽内存 |
+| `l0_stop_files`（36） | 写阻塞水位，调大只是把 stall 推迟到更糟的时刻 |
+| `io_rate_limit_bytes_per_sec`（256MB/s） | 限速是为了让前台读不被后台 compaction 饿死；除非磁盘很强，别关 |
+| `wal_file_bytes` | 让引擎自动推导；手改必须满足 ≥ 2 × write_buffer |
+
+---
+
+## 8. 调参后的验证清单
+
+改完参数**必须**做这几件事，否则可能"快了但坏了"：
+
+1. **跑正确性测试**：`cargo test -p ebony`（或你的集成测试）。
+   参数改错往往不报错，只是行为变差；
+2. **跑 `ebony-inspect verify`**：10 项一致性检查，确认库结构完好；
+3. **量三个数**：写吞吐、命中读 p99、磁盘占用。只快一个不算成功；
+4. **看 `db.metrics()`**：`compaction_write_amp()` 有没有变差、stall 次数有没有上升；
+5. **跑长时间压测**：至少让 compaction 完整走完一轮，短测试看不到稳态。
+
+---
+
+## 9. 相关文档
+
+- [`performance.md`](performance.md)：性能口径与实测数据（调参前必读）
+- [`README.md`](README.md) §2：全部默认值表
+- [`troubleshooting.md`](troubleshooting.md)：调参后出问题怎么查
+- `../design/detailed/README.md`：DD 编号可查每个默认值的来龙去脉

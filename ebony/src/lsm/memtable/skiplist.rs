@@ -1,0 +1,934 @@
+//! 可变高度无锁读 SkipList（03 篇 §3/§4）。
+//!
+//! # 节点布局（与 03 篇 §3 逐字节一致）
+//!
+//! ```text
+//! offset 0          : height u8 | flags u8 | pad 6B              (8B)
+//! offset 8          : next[0..height]  AtomicPtr<u8>             (8B × height)
+//! offset 8+8h       : key_len u16 | value_kind u8 | value_len u32 | pad 3B  (16B)
+//! offset 24+8h      : internal_key bytes                         (klen)
+//! offset 24+8h+klen : payload（16B ValueRef 或 inline 字节）      (value_len)
+//! ```
+//!
+//! # 并发协议（03 篇 §4）
+//!
+//! - **单写多读**：写者由上层 `write_mutex` 串行化；本类型因此用 `&self` + 内部
+//!   `UnsafeCell` 暴露 `insert`，并在文档里写死"调用方必须保证同一时刻只有一个写者"。
+//! - **发布序**：新节点先把自身字段写全，再自底向上 `Release` 挂到前驱的 `next[level]`；
+//!   读者用 `Acquire` 读 `next`。因此读者一旦看到节点，其字段必然可见（不会读到半个节点）。
+//! - **不删除节点**：memtable 只增不删，删除是写入墓碑；因此没有内存回收问题。
+//!
+//! # 不安全边界
+//!
+//! 本模块的 `unsafe` 只用于三件事：从 Arena 的裸内存读写节点字段、把 `next` 槽
+//! 当作 `AtomicPtr` 访问、以及在"单写者"契约下取得 `&mut Inner`。全部集中在本文件，
+//! 上层看不到裸指针。
+
+use super::arena::Arena;
+use crate::types::internal_key::{compare, user_key_of, ValueKind, INTERNAL_TAG_SIZE};
+use crate::types::value_ref::{ValueRef, VALUE_REF_SIZE};
+use std::cell::UnsafeCell;
+use std::ptr::{self, NonNull};
+use std::sync::atomic::{AtomicPtr, Ordering};
+
+/// memtable 写入失败的原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemError {
+    /// Arena 分配失败（内存耗尽）。调用方应把库转为只读，而不是崩溃。
+    AllocFailed,
+}
+
+impl std::fmt::Display for MemError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MemError::AllocFailed => f.write_str("memtable 分配失败（内存耗尽）"),
+        }
+    }
+}
+
+impl std::error::Error for MemError {}
+
+/// 最大层数（03 篇 §4：`MAX_HEIGHT = 12`）。
+pub const MAX_HEIGHT: usize = 12;
+
+/// 分支因子：`p = 1/4`。
+const BRANCHING: u32 = 4;
+
+const NODE_HEADER: usize = 8;
+const META_SIZE: usize = 16;
+/// 空指针常量。
+const NULL: *mut u8 = ptr::null_mut();
+
+/// 节点 flags bit0：payload 是 16B `ValueRef`（否则是 inline 字节）。
+///
+/// 没有这个标记时，"16 字节的 inline value"与"16 字节的 ValueRef"无法区分 ——
+/// 这是 03 篇 §3 布局没写明、实现必须补上的一个 bit。
+const FLAG_HAS_REF: u8 = 0b0000_0001;
+
+/// 节点元数据里 `value_kind` 的偏移（相对 meta 起点）。
+const META_KIND_OFF: usize = 2;
+/// 节点元数据里 `value_len` 的偏移（相对 meta 起点）。
+const META_VLEN_OFF: usize = 4;
+
+#[inline]
+fn next_off(level: usize) -> usize {
+    NODE_HEADER + level * 8
+}
+
+#[inline]
+fn meta_off(h: usize) -> usize {
+    NODE_HEADER + h * 8
+}
+
+#[inline]
+fn key_off(h: usize) -> usize {
+    meta_off(h) + META_SIZE
+}
+
+// ---------------------------------------------------------------------------
+// 裸节点访问（全部 unsafe，集中在此）
+// ---------------------------------------------------------------------------
+
+#[inline]
+/// 读节点高度（首字节）。
+///
+/// # Safety
+///
+/// `p` 必须来自 [`Arena::alloc_node`] 且**仍存活**（arena 不做单节点回收，
+/// 所以"存活"等价于"arena 未 drop"）。
+unsafe fn n_height(p: *mut u8) -> usize {
+    unsafe { *p as usize }
+}
+
+#[inline]
+/// 读第 `level` 层的 `next` 指针（Acquire）。
+///
+/// # Safety
+///
+/// 同 [`n_height`]，且 `level < n_height(p)`；该槽位必须是按 [`next_off`]
+/// 布局的 `AtomicPtr<u8>`。
+unsafe fn n_load_next(p: *mut u8, level: usize) -> *mut u8 {
+    let slot = unsafe { p.add(next_off(level)) } as *const AtomicPtr<u8>;
+    unsafe { (*slot).load(Ordering::Acquire) }
+}
+
+#[inline]
+/// 写第 `level` 层的 `next` 指针（Release）。
+///
+/// # Safety
+///
+/// 同 [`n_load_next`]；调用方必须持有**单写者**身份（见 [`SkipList`] 的并发契约），
+/// 否则 `Release` 无法与读者的 `Acquire` 配对。
+unsafe fn n_store_next(p: *mut u8, level: usize, v: *mut u8) {
+    let slot = unsafe { p.add(next_off(level)) } as *mut AtomicPtr<u8>;
+    unsafe { (*slot).store(v, Ordering::Release) }
+}
+
+#[inline]
+/// 写第 `level` 层的 `next` 指针（Relaxed，仅用于**尚未发布**的节点）。
+///
+/// # Safety
+///
+/// 同 [`n_store_next`]，额外要求：该节点还没被任何读者看见（否则 Relaxed 会让
+/// 读者看到未初始化的后继）。
+unsafe fn n_store_next_relaxed(p: *mut u8, level: usize, v: *mut u8) {
+    let slot = unsafe { p.add(next_off(level)) } as *mut AtomicPtr<u8>;
+    unsafe { (*slot).store(v, Ordering::Relaxed) }
+}
+
+#[inline]
+/// 借出节点的 user key 切片。
+///
+/// # Safety
+///
+/// 同 [`n_height`]。返回的切片生命周期被标成 `'a`，实际绑定到 arena：
+/// 调用方**不得**在 arena 释放后继续使用。
+unsafe fn n_key<'a>(p: *mut u8) -> &'a [u8] {
+    let h = unsafe { n_height(p) };
+    let meta = unsafe { p.add(meta_off(h)) };
+    let klen = unsafe { u16::from_le_bytes([*meta, *meta.add(1)]) } as usize;
+    let start = unsafe { p.add(key_off(h)) };
+    unsafe { std::slice::from_raw_parts(start, klen) }
+}
+
+#[inline]
+/// 读节点的 value 形态。
+///
+/// # Safety
+///
+/// 同 [`n_height`]。
+unsafe fn n_kind(p: *mut u8) -> ValueKind {
+    let h = unsafe { n_height(p) };
+    let meta = unsafe { p.add(meta_off(h)) };
+    let b = unsafe { *meta.add(META_KIND_OFF) };
+    ValueKind::from_u8(b).unwrap_or(ValueKind::Value)
+}
+
+#[inline]
+/// 节点是否带 `ValueRef`。
+///
+/// # Safety
+///
+/// 同 [`n_height`]。
+unsafe fn n_has_ref(p: *mut u8) -> bool {
+    unsafe { (*p.add(1)) & FLAG_HAS_REF != 0 }
+}
+
+#[inline]
+/// 读 inline value 长度。
+///
+/// # Safety
+///
+/// 同 [`n_height`]。
+unsafe fn n_value_len(p: *mut u8) -> usize {
+    let h = unsafe { n_height(p) };
+    let meta = unsafe { p.add(meta_off(h)) };
+    let mut raw = [0u8; 4];
+    for (i, b) in raw.iter_mut().enumerate() {
+        *b = unsafe { *meta.add(META_VLEN_OFF + i) };
+    }
+    u32::from_le_bytes(raw) as usize
+}
+
+#[inline]
+/// 借出节点的 inline value 切片。
+///
+/// # Safety
+///
+/// 同 [`n_key`]。
+unsafe fn n_payload<'a>(p: *mut u8) -> &'a [u8] {
+    let h = unsafe { n_height(p) };
+    let klen = unsafe { n_key(p) }.len();
+    let vlen = unsafe { n_value_len(p) };
+    let start = unsafe { p.add(key_off(h) + klen) };
+    unsafe { std::slice::from_raw_parts(start, vlen) }
+}
+
+// ---------------------------------------------------------------------------
+// 写入载荷
+// ---------------------------------------------------------------------------
+
+/// 写入 memtable 的值形态。
+///
+/// 用枚举而不是 `&[u8]`，是为了让"引用 / 内联 / 墓碑"在类型层面就分开，
+/// 从而把 `flags` 的 bit0 写对（见 [`FLAG_HAS_REF`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemPayload<'a> {
+    /// 值在 vLog，payload 为 16B 引用。
+    Ref(ValueRef),
+    /// 值内联，payload 为原始字节。
+    Inline(&'a [u8]),
+    /// 墓碑，无 payload。
+    Tombstone,
+}
+
+impl MemPayload<'_> {
+    #[inline]
+    fn kind(&self) -> ValueKind {
+        match self {
+            MemPayload::Tombstone => ValueKind::Deletion,
+            _ => ValueKind::Value,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 迭代项
+// ---------------------------------------------------------------------------
+
+/// 迭代/查询返回的一条记录（借用 SkipList 内部内存）。
+#[derive(Debug, Clone, Copy)]
+pub struct Entry<'a> {
+    pub internal_key: &'a [u8],
+    pub kind: ValueKind,
+    /// 值引用：inline 时 `inline` 为 `Some`。
+    pub value_ref: ValueRef,
+    pub inline: Option<&'a [u8]>,
+}
+
+impl<'a> Entry<'a> {
+    #[inline]
+    pub fn user_key(&self) -> &'a [u8] {
+        user_key_of(self.internal_key)
+    }
+
+    #[inline]
+    pub fn seqno(&self) -> u64 {
+        crate::types::internal_key::seqno_of(self.internal_key).unwrap_or(0)
+    }
+
+    #[inline]
+    pub fn is_deletion(&self) -> bool {
+        self.kind == ValueKind::Deletion
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SkipList
+// ---------------------------------------------------------------------------
+
+/// 内部可变状态（写者独占）。
+#[derive(Debug)]
+struct Inner {
+    arena: Arena,
+    rng: u64,
+    /// 当前生效的最大层数（1..=MAX_HEIGHT）。
+    height: usize,
+    len: usize,
+}
+
+/// 单写多读 SkipList。
+pub struct SkipList {
+    inner: UnsafeCell<Inner>,
+    /// 头节点（`MAX_HEIGHT` 层，key 为空，不作为数据返回）。
+    head: NonNull<u8>,
+    /// 头节点内存由 `head_arena` 持有，保证与 `self` 同寿。
+    _head_arena: Box<Arena>,
+}
+
+// SAFETY:
+// - 读路径只通过 `AtomicPtr`（Acquire/Release）与不可变字段访问内存；
+// - 写路径由上层 `write_mutex` 保证唯一（见模块文档），因此 `UnsafeCell` 不会被并发写。
+unsafe impl Send for SkipList {}
+unsafe impl Sync for SkipList {}
+
+impl std::fmt::Debug for SkipList {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SkipList")
+            .field("len", &self.len())
+            .field("height", &self.height())
+            .field("arena_allocated", &self.arena_allocated())
+            .finish()
+    }
+}
+
+impl Default for SkipList {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SkipList {
+    pub fn new() -> Self {
+        Self::with_seed(0x9E37_79B9_7F4A_7C15)
+    }
+
+    pub fn with_seed(seed: u64) -> Self {
+        Self::with_seed_and_limit(seed, None)
+    }
+
+    /// 带分配上限的构造（**故障演练用**，见 `Arena::with_limit`）。
+    pub fn with_seed_and_limit(seed: u64, limit: Option<usize>) -> Self {
+        let mut head_arena = Box::new(Arena::new());
+        let head = NonNull::new(
+            alloc_node(
+                &mut head_arena,
+                MAX_HEIGHT,
+                b"",
+                ValueKind::Value,
+                &[],
+                false,
+            )
+            .expect("head 节点分配失败（连 MAX_HEIGHT 个头节点都放不下）"),
+        )
+        .expect("head 分配不应返回空指针");
+        SkipList {
+            inner: UnsafeCell::new(Inner {
+                arena: Arena::new().with_limit(limit),
+                rng: seed | 1,
+                height: 1,
+                len: 0,
+            }),
+            head,
+            _head_arena: head_arena,
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        // SAFETY: `len` 只由写者修改；读到的值最多稍旧，不影响正确性（仅统计用）。
+        unsafe { (*self.inner.get()).len }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn height(&self) -> usize {
+        // SAFETY: `inner` 是 `UnsafeCell`，其内容只由 `&mut self` 的写者修改；
+        // 这里读一个 usize 字段，读写不会撕裂（对齐的机器字）。
+        unsafe { (*self.inner.get()).height }
+    }
+
+    /// 逐层节点数（**仅测试**）：`counts[k]` = 出现在第 k 层的节点数。
+    ///
+    /// 高度按 p=1/4 生成，因此期望 `counts[k+1] / counts[k] ≈ 1/4`
+    /// （03 篇 §11 要求实测分布与 `1/4^k` 偏差 < 5%）。
+    #[cfg(test)]
+    pub fn level_counts(&self) -> [usize; MAX_HEIGHT] {
+        let mut counts = [0usize; MAX_HEIGHT];
+        // SAFETY: 测试内单线程访问；节点已发布。
+        let inner = unsafe { &*self.inner.get() };
+        for (level, count) in counts.iter_mut().enumerate() {
+            let mut x = self.head.as_ptr();
+            loop {
+                // SAFETY: `x` 要么是 head，要么是已发布节点；`level < MAX_HEIGHT`
+                // 且 head 的高度固定为 MAX_HEIGHT，故槽位一定在节点内。
+                let next = unsafe { n_load_next(x, level) };
+                if next.is_null() {
+                    break;
+                }
+                *count += 1;
+                x = next;
+            }
+        }
+        let _ = inner;
+        counts
+    }
+
+    /// memtable 容量口径（DD-009）：Arena 已分配块容量之和。
+    pub fn arena_allocated(&self) -> usize {
+        // SAFETY: 同 `height()`：只读 arena 的计数器，写者持有 `&mut self`。
+        unsafe { (*self.inner.get()).arena.allocated() }
+    }
+
+    #[inline]
+    pub fn arena_used(&self) -> usize {
+        // SAFETY: 同 `arena_allocated()`。
+        unsafe { (*self.inner.get()).arena.used() }
+    }
+
+    /// 插入一条记录。
+    ///
+    /// # 前置条件
+    /// 调用方必须保证**同一时刻只有一个线程**在调用本方法（由 `write_mutex` 保证）。
+    ///
+    /// # Panics
+    /// - `internal_key` 短于 9 字节；
+    /// - `kind == Deletion` 却传了非空 payload。
+    pub fn insert(&self, internal_key: &[u8], payload: MemPayload<'_>) -> Result<(), MemError> {
+        assert!(
+            internal_key.len() >= INTERNAL_TAG_SIZE,
+            "internal key 过短: {}",
+            internal_key.len()
+        );
+        let kind = payload.kind();
+        let has_ref = matches!(payload, MemPayload::Ref(_));
+        let ref_buf;
+        let bytes: &[u8] = match &payload {
+            MemPayload::Ref(r) => {
+                ref_buf = r.encode();
+                &ref_buf
+            }
+            MemPayload::Inline(v) => v,
+            MemPayload::Tombstone => &[],
+        };
+        // SAFETY: 单写者契约（见方法文档）。
+        let inner = unsafe { &mut *self.inner.get() };
+
+        let height = random_height(&mut inner.rng);
+        // 分配失败：**不写任何东西**直接返回，由上层把库转只读。
+        let Some(node) = alloc_node(&mut inner.arena, height, internal_key, kind, bytes, has_ref)
+        else {
+            return Err(MemError::AllocFailed);
+        };
+
+        let mut prev = [NULL; MAX_HEIGHT];
+        let mut succ = [NULL; MAX_HEIGHT];
+        let mut x = self.head.as_ptr();
+
+        // 自顶向下找到每层的前驱。
+        let top = inner.height.max(height);
+        let mut level = top - 1;
+        loop {
+            // SAFETY: `x` 是已发布节点或 head；`level < top <= MAX_HEIGHT`。
+            let mut next = unsafe { n_load_next(x, level) };
+            while !next.is_null() {
+                // SAFETY: next 是已发布节点，字段可见（Acquire 已保证）。
+                let nk = unsafe { n_key(next) };
+                if compare(nk, internal_key) == std::cmp::Ordering::Less {
+                    x = next;
+                    // SAFETY: `next` 刚被判定非空且已发布。
+                    next = unsafe { n_load_next(x, level) };
+                } else {
+                    break;
+                }
+            }
+            if level < height {
+                prev[level] = x;
+                succ[level] = next;
+            }
+            if level == 0 {
+                break;
+            }
+            level -= 1;
+        }
+
+        // 先写全自身 next，再自底向上发布（Release）。
+        for (lv, s) in succ.iter().enumerate().take(height) {
+            // SAFETY: `node` 是本函数刚分配、**尚未发布**的节点（还没挂进任何链表），
+            // 因此用 Relaxed 写后继是安全的：没有读者能看到它。
+            unsafe { n_store_next_relaxed(node, lv, *s) };
+        }
+        for (lv, p) in prev.iter().enumerate().take(height) {
+            // SAFETY: `p` 是本层已发布的前驱（或 head）；写者唯一（`&mut self`），
+            // 用 Release 发布 `node`，读者用 Acquire 读后继即可看到完整节点。
+            unsafe { n_store_next(*p, lv, node) };
+        }
+
+        inner.len += 1;
+        if height > inner.height {
+            inner.height = height;
+        }
+        Ok(())
+    }
+
+    /// 返回第一个 `internal_key >= target` 的记录。
+    pub fn seek_ge(&self, target: &[u8]) -> Option<Entry<'_>> {
+        let node = self.find_ge(target)?;
+        // SAFETY: `find_ge` 返回的必是已发布且非空的节点。
+        Some(unsafe { self.entry_of(node) })
+    }
+
+    /// 精确定位：返回与 `target` 内部 key 完全相等的记录。
+    pub fn get_exact(&self, target: &[u8]) -> Option<Entry<'_>> {
+        let node = self.find_ge(target)?;
+        // SAFETY: node 非空且已发布。
+        if unsafe { n_key(node) } == target {
+            // SAFETY: 同上；且此时 key 已确认匹配。
+            Some(unsafe { self.entry_of(node) })
+        } else {
+            None
+        }
+    }
+
+    /// 返回第一个 user_key >= `user_key` 的记录（任意 seqno）。
+    pub fn seek_user_key_ge(&self, user_key: &[u8]) -> Option<Entry<'_>> {
+        let probe = crate::types::internal_key::lookup_key(user_key);
+        self.seek_ge(&probe)
+    }
+
+    /// 顺序迭代器（从最小 key 开始）。
+    pub fn iter(&self) -> SkipIter<'_> {
+        SkipIter {
+            list: self,
+            // SAFETY: head 是固定高度的哨兵节点，第 0 层槽位必然存在。
+            cur: unsafe { n_load_next(self.head.as_ptr(), 0) },
+        }
+    }
+
+    /// 从 `>= target` 开始迭代。
+    pub fn iter_from(&self, target: &[u8]) -> SkipIter<'_> {
+        SkipIter {
+            list: self,
+            cur: self.find_ge(target).unwrap_or(NULL),
+        }
+    }
+
+    fn find_ge(&self, target: &[u8]) -> Option<*mut u8> {
+        let mut x = self.head.as_ptr();
+        let height = self.height();
+        let mut level = height - 1;
+        loop {
+            // SAFETY: `x` 是已发布节点或 head；`level < height <= MAX_HEIGHT`。
+            let mut next = unsafe { n_load_next(x, level) };
+            while !next.is_null() {
+                // SAFETY: `next` 非空且已发布（Acquire 读到的指针）。
+                let nk = unsafe { n_key(next) };
+                if compare(nk, target) == std::cmp::Ordering::Less {
+                    x = next;
+                    // SAFETY: 同上。
+                    next = unsafe { n_load_next(x, level) };
+                } else {
+                    break;
+                }
+            }
+            if level == 0 {
+                return if next.is_null() { None } else { Some(next) };
+            }
+            level -= 1;
+        }
+    }
+
+    /// # Safety
+    /// `node` 必须是本表已发布的节点。
+    unsafe fn entry_of<'a>(&'a self, node: *mut u8) -> Entry<'a> {
+        let internal_key = unsafe { n_key(node) };
+        let kind = unsafe { n_kind(node) };
+        let payload = unsafe { n_payload(node) };
+        let has_ref = unsafe { n_has_ref(node) };
+        let (value_ref, inline) = if kind == ValueKind::Deletion {
+            (ValueRef::TOMBSTONE, None)
+        } else if has_ref {
+            // 写入侧保证 has_ref 时 payload 恰好 16B 且可解码。
+            debug_assert_eq!(payload.len(), VALUE_REF_SIZE);
+            match ValueRef::decode(payload) {
+                Ok(r) => (r, None),
+                Err(_) => (ValueRef::inline(payload.len() as u32), Some(payload)),
+            }
+        } else {
+            (ValueRef::inline(payload.len() as u32), Some(payload))
+        };
+        Entry {
+            internal_key,
+            kind,
+            value_ref,
+            inline,
+        }
+    }
+}
+
+/// 顺序迭代器。
+#[derive(Debug)]
+pub struct SkipIter<'a> {
+    list: &'a SkipList,
+    cur: *mut u8,
+}
+
+impl<'a> Iterator for SkipIter<'a> {
+    type Item = Entry<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.cur.is_null() {
+            return None;
+        }
+        // SAFETY: cur 是已发布节点。
+        let e = unsafe { self.list.entry_of(self.cur) };
+        self.cur = unsafe { n_load_next(self.cur, 0) };
+        Some(e)
+    }
+}
+
+/// 从 Arena 分配并初始化一个节点。
+fn alloc_node(
+    arena: &mut Arena,
+    height: usize,
+    internal_key: &[u8],
+    kind: ValueKind,
+    payload: &[u8],
+    has_ref: bool,
+) -> Option<*mut u8> {
+    assert!((1..=MAX_HEIGHT).contains(&height), "层数越界: {height}");
+    assert!(internal_key.len() <= u16::MAX as usize, "key 过长");
+    let size = key_off(height) + internal_key.len() + payload.len();
+    // 分配失败**不 panic**：交给上层把库转只读（03 篇 §11）。
+    let p = arena.alloc(size)?.as_ptr();
+
+    // SAFETY: 本函数独占刚分配的 `size` 字节。
+    unsafe {
+        *p = height as u8;
+        *p.add(1) = if has_ref { FLAG_HAS_REF } else { 0 };
+        // pad 6B 已为 0
+        for lv in 0..height {
+            n_store_next_relaxed(p, lv, NULL);
+        }
+        let meta = p.add(meta_off(height));
+        let klen = internal_key.len() as u16;
+        *meta = (klen & 0xFF) as u8;
+        *meta.add(1) = (klen >> 8) as u8;
+        *meta.add(META_KIND_OFF) = kind.as_u8();
+        let vlen = payload.len() as u32;
+        for i in 0..4 {
+            *meta.add(META_VLEN_OFF + i) = ((vlen >> (8 * i)) & 0xFF) as u8;
+        }
+        let dst = p.add(key_off(height));
+        ptr::copy_nonoverlapping(internal_key.as_ptr(), dst, internal_key.len());
+        if !payload.is_empty() {
+            ptr::copy_nonoverlapping(payload.as_ptr(), dst.add(internal_key.len()), payload.len());
+        }
+    }
+    Some(p)
+}
+
+/// 随机层数：`p = 1/4`，上限 [`MAX_HEIGHT`]。
+fn random_height(rng: &mut u64) -> usize {
+    let mut h = 1;
+    let mut x = *rng;
+    while h < MAX_HEIGHT {
+        // xorshift64* 取低位判定
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        if (x.wrapping_mul(0x2545_F491_4F6C_DD1D) % u64::from(BRANCHING)) != 0 {
+            break;
+        }
+        h += 1;
+    }
+    *rng = x;
+    h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::internal_key::encode as encode_ikey;
+
+    #[test]
+    fn height_distribution_follows_p_quarter() {
+        // 03 篇 §11：高度按 p=1/4 生成 ⇒ 各层节点数约为上一层的 1/4。
+        let sl = SkipList::with_seed(0x1234_5678);
+        let n = 100_000usize;
+        for i in 0..n {
+            let k = encode_ikey(&(i as u64).to_be_bytes(), i as u64, ValueKind::Value);
+            sl.insert(&k, MemPayload::Inline(b"v")).unwrap();
+        }
+        let counts = sl.level_counts();
+        assert_eq!(counts[0], n, "第 0 层应包含全部节点");
+
+        // 期望值 ≥ 2000 的层用 5% 容差（样本足够，方差小）
+        for k in 0..MAX_HEIGHT - 1 {
+            let expected = n as f64 * 0.25f64.powi(k as i32 + 1);
+            if expected >= 2000.0 {
+                let ratio = counts[k + 1] as f64 / counts[k] as f64;
+                assert!(
+                    (ratio - 0.25).abs() < 0.0125,
+                    "第 {k}→{} 层比值 {ratio:.4} 偏离 1/4 超过 5%（{} / {}）",
+                    k + 1,
+                    counts[k + 1],
+                    counts[k]
+                );
+            }
+        }
+        // 高层单调不增
+        for k in 0..MAX_HEIGHT - 1 {
+            assert!(
+                counts[k + 1] <= counts[k],
+                "第 {} 层节点数不应多于第 {k} 层",
+                k + 1
+            );
+        }
+        // 最大高度应与 log_4(n) 同量级（n=1e5 ⇒ 约 8~10）
+        let h = sl.height();
+        assert!(
+            (7..=MAX_HEIGHT).contains(&h),
+            "1e5 条插入后的高度应在 7..=12，实际 {h}"
+        );
+    }
+
+    fn ikey(k: &str, seq: u64) -> Vec<u8> {
+        encode_ikey(k.as_bytes(), seq, ValueKind::Value)
+    }
+
+    fn put(list: &SkipList, k: &str, seq: u64, v: &[u8]) {
+        list.insert(&ikey(k, seq), MemPayload::Inline(v)).unwrap();
+    }
+
+    #[test]
+    fn insert_and_iterate_in_order() {
+        let list = SkipList::new();
+        for i in (0..100u64).rev() {
+            put(&list, &format!("k{i:03}"), i, b"v");
+        }
+        assert_eq!(list.len(), 100);
+        let keys: Vec<String> = list
+            .iter()
+            .map(|e| String::from_utf8_lossy(e.user_key()).to_string())
+            .collect();
+        let mut expect: Vec<String> = (0..100).map(|i| format!("k{i:03}")).collect();
+        expect.sort();
+        assert_eq!(keys, expect, "迭代必须按 user_key 升序");
+    }
+
+    #[test]
+    fn same_key_orders_by_seqno_desc() {
+        let list = SkipList::new();
+        list.insert(&ikey("a", 1), MemPayload::Inline(b"old"))
+            .unwrap();
+        list.insert(&ikey("a", 5), MemPayload::Inline(b"new"))
+            .unwrap();
+        list.insert(&ikey("a", 3), MemPayload::Inline(b"mid"))
+            .unwrap();
+        let seqs: Vec<u64> = list.iter().map(|e| e.seqno()).collect();
+        assert_eq!(seqs, vec![5, 3, 1], "同一 key 必须 seqno 降序");
+    }
+
+    #[test]
+    fn seek_ge_and_exact() {
+        let list = SkipList::new();
+        for i in [10u64, 20, 30] {
+            put(&list, &format!("k{i}"), i, b"v");
+        }
+        assert_eq!(list.seek_ge(&ikey("k20", 20)).unwrap().seqno(), 20);
+        // 不存在于中间的值 → 下一个
+        let probe = encode_ikey(b"k15", 0, ValueKind::Value);
+        assert_eq!(list.seek_ge(&probe).unwrap().user_key(), b"k20");
+        // 超出最大值 → None
+        assert!(list.seek_ge(&ikey("z", 0)).is_none());
+        // 精确
+        assert!(list.get_exact(&ikey("k20", 20)).is_some());
+        assert!(list.get_exact(&ikey("k20", 21)).is_none());
+    }
+
+    #[test]
+    fn deletions_have_no_payload() {
+        let list = SkipList::new();
+        list.insert(&ikey("d", 1), MemPayload::Tombstone).unwrap();
+        let e = list.iter().next().unwrap();
+        assert!(e.is_deletion());
+        assert_eq!(e.value_ref, ValueRef::TOMBSTONE);
+        assert!(e.inline.is_none());
+    }
+
+    #[test]
+    fn inline_value_roundtrip() {
+        let list = SkipList::new();
+        let v = b"hello world".to_vec();
+        list.insert(&ikey("k", 1), MemPayload::Inline(&v)).unwrap();
+        let e = list.iter().next().unwrap();
+        assert_eq!(e.inline, Some(&v[..]));
+        assert_eq!(e.value_ref.kind(), crate::types::value_ref::RefKind::Inline);
+        assert_eq!(e.value_ref.len(), v.len() as u32);
+    }
+
+    #[test]
+    fn vlog_ref_roundtrip() {
+        let list = SkipList::new();
+        let r = ValueRef::vlog(7, 1 << 20, 4096);
+        list.insert(&ikey("k", 1), MemPayload::Ref(r)).unwrap();
+        let e = list.iter().next().unwrap();
+        assert_eq!(e.value_ref, r);
+        assert!(e.inline.is_none());
+    }
+
+    #[test]
+    fn height_distribution_is_geometric() {
+        // p=1/4：期望约 1/4 的节点有 2 层，1/16 有 3 层。
+        let list = SkipList::new();
+        let n = 20_000u64;
+        for i in 0..n {
+            put(&list, &format!("k{i:06}"), i, b"v");
+        }
+        let h = list.height();
+        assert!(
+            (5..=MAX_HEIGHT).contains(&h),
+            "20k 条应达到 5~12 层，实际 {h}"
+        );
+    }
+
+    #[test]
+    fn arena_accounting_tracks_capacity() {
+        let list = SkipList::new();
+        let before = list.arena_allocated();
+        for i in 0..1000u64 {
+            put(&list, &format!("k{i:06}"), i, b"value");
+        }
+        assert!(list.arena_allocated() > before, "容量应随插入增长");
+        assert!(
+            list.arena_used() <= list.arena_allocated(),
+            "已用不得超过容量"
+        );
+    }
+
+    #[test]
+    fn iter_from_starts_at_target() {
+        let list = SkipList::new();
+        for i in 0..10u64 {
+            put(&list, &format!("k{i}"), i, b"v");
+        }
+        let keys: Vec<String> = list
+            .iter_from(&crate::types::internal_key::lookup_key(b"k5"))
+            .map(|e| String::from_utf8_lossy(e.user_key()).to_string())
+            .collect();
+        assert_eq!(keys.len(), 5);
+        assert_eq!(keys[0], "k5");
+    }
+
+    #[test]
+    fn prefix_keys_order_correctly() {
+        // DD-024 回归：前缀 key 必须按 user_key 排序，而不是按裸字节。
+        let list = SkipList::new();
+        for k in ["a", "ab", "a\u{0}", "b"] {
+            list.insert(
+                &encode_ikey(k.as_bytes(), 1, ValueKind::Value),
+                MemPayload::Inline(b"v"),
+            )
+            .unwrap();
+        }
+        let keys: Vec<Vec<u8>> = list.iter().map(|e| e.user_key().to_vec()).collect();
+        let mut expect: Vec<Vec<u8>> = ["a", "ab", "a\u{0}", "b"]
+            .iter()
+            .map(|s| s.as_bytes().to_vec())
+            .collect();
+        expect.sort();
+        assert_eq!(keys, expect);
+    }
+
+    #[test]
+    fn concurrent_reads_with_single_writer() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+
+        let list = Arc::new(SkipList::new());
+        let wlock = Arc::new(Mutex::new(()));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let writer = {
+            let list = Arc::clone(&list);
+            let wlock = Arc::clone(&wlock);
+            thread::spawn(move || {
+                for i in 0..2000u64 {
+                    // LOCK-ORDER: L9 test-sink
+                    let _g = wlock.lock().unwrap();
+                    put(&list, &format!("k{i:06}"), i, b"v");
+                }
+            })
+        };
+
+        let mut readers = Vec::new();
+        for _ in 0..3 {
+            let list = Arc::clone(&list);
+            let stop = Arc::clone(&stop);
+            readers.push(thread::spawn(move || {
+                let mut observed = 0usize;
+                while !stop.load(Ordering::Relaxed) {
+                    let mut prev: Option<Vec<u8>> = None;
+                    for e in list.iter() {
+                        // 读到节点后其字段必须完整：user_key 非空、seqno 可解析
+                        assert!(!e.user_key().is_empty());
+                        if let Some(p) = &prev {
+                            assert!(
+                                compare(
+                                    &encode_ikey(p, 0, ValueKind::Value),
+                                    &encode_ikey(e.user_key(), 0, ValueKind::Value)
+                                ) != std::cmp::Ordering::Greater
+                                    || p == e.user_key(),
+                                "迭代顺序必须非降"
+                            );
+                        }
+                        prev = Some(e.user_key().to_vec());
+                        observed += 1;
+                    }
+                }
+                observed
+            }));
+        }
+
+        writer.join().unwrap();
+        stop.store(true, Ordering::Relaxed);
+        for r in readers {
+            r.join().unwrap();
+        }
+        assert_eq!(list.len(), 2000);
+    }
+
+    #[test]
+    fn sixteen_byte_inline_is_not_confused_with_ref() {
+        // flags bit0 的存在意义：16B inline 与 16B ValueRef 必须能区分。
+        let list = SkipList::new();
+        let v = [0x11u8; 16];
+        list.insert(&ikey("k", 1), MemPayload::Inline(&v)).unwrap();
+        let e = list.iter().next().unwrap();
+        assert_eq!(e.inline, Some(&v[..]), "16B inline 不应被当成 ref");
+        assert_eq!(e.value_ref.len(), 16);
+
+        let list2 = SkipList::new();
+        let r = ValueRef::vlog(9, 42, 4096);
+        list2.insert(&ikey("k", 1), MemPayload::Ref(r)).unwrap();
+        let e2 = list2.iter().next().unwrap();
+        assert_eq!(e2.value_ref, r);
+        assert!(e2.inline.is_none());
+    }
+}

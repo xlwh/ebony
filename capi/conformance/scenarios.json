@@ -1,0 +1,161 @@
+{
+  "version": 1,
+  "_comment": [
+    "跨语言一致性测试的唯一事实源。Rust 侧执行器：ebony/tests/capi_conformance.rs；",
+    "Go 侧执行器：bindings/go/conformance_test.go。两边跑同一份文件、同一组断言，",
+    "任何一边的行为漂移都会立刻失败。",
+    "",
+    "取值约定：",
+    "  value / value_len 二选一：value 是字面字符串；value_len = N 表示 N 个 'v' 字节",
+    "  （用来表达 4KB 大 value，避免把几 KB 塞进 JSON）。",
+    "  lo / hi 为空字符串表示该端不设界。"
+  ],
+  "scenarios": [
+    {
+      "name": "basic_crud",
+      "steps": [
+        { "op": "put", "key": "a", "value": "1" },
+        { "op": "get", "key": "a", "expect_found": true, "value": "1" },
+        { "op": "put", "key": "a", "value": "2" },
+        { "op": "get", "key": "a", "expect_found": true, "value": "2" },
+        { "op": "delete", "key": "a" },
+        { "op": "get", "key": "a", "expect_found": false },
+        { "op": "flush" },
+        { "op": "get", "key": "a", "expect_found": false },
+        { "op": "get", "key": "never-existed", "expect_found": false }
+      ]
+    },
+    {
+      "name": "batch_write_semantics",
+      "steps": [
+        {
+          "op": "batch",
+          "ops": [
+            { "key": "b1", "value": "x" },
+            { "key": "b2", "value": "y" },
+            { "key": "b1", "delete": true }
+          ]
+        },
+        { "op": "get", "key": "b1", "expect_found": false },
+        { "op": "get", "key": "b2", "expect_found": true, "value": "y" },
+        { "op": "flush" },
+        { "op": "get", "key": "b1", "expect_found": false },
+        { "op": "get", "key": "b2", "expect_found": true, "value": "y" }
+      ]
+    },
+    {
+      "name": "multi_get_mixed_hits",
+      "steps": [
+        {
+          "op": "batch",
+          "ops": [
+            { "key": "m1", "value": "one" },
+            { "key": "m2", "value": "two" }
+          ]
+        },
+        {
+          "op": "multiget",
+          "keys": ["m1", "missing", "m2"],
+          "found": [true, false, true],
+          "values": ["one", "", "two"]
+        },
+        { "op": "flush" },
+        {
+          "op": "multiget",
+          "keys": ["m1", "missing", "m2"],
+          "found": [true, false, true],
+          "values": ["one", "", "two"]
+        }
+      ]
+    },
+    {
+      "name": "cursor_full_scan_in_small_batches",
+      "steps": [
+        {
+          "op": "batch",
+          "ops": [
+            { "key": "k1", "value": "1" },
+            { "key": "k2", "value": "2" },
+            { "key": "k3", "value": "3" },
+            { "key": "k4", "value": "4" },
+            { "key": "k5", "value": "5" }
+          ]
+        },
+        { "op": "flush" },
+        {
+          "op": "scan",
+          "lo": "",
+          "hi": "",
+          "batch": 2,
+          "expect_keys": ["k1", "k2", "k3", "k4", "k5"]
+        }
+      ]
+    },
+    {
+      "name": "cursor_range_is_half_open",
+      "steps": [
+        {
+          "op": "batch",
+          "ops": [
+            { "key": "r1", "value": "1" },
+            { "key": "r2", "value": "2" },
+            { "key": "r3", "value": "3" },
+            { "key": "r4", "value": "4" }
+          ]
+        },
+        {
+          "op": "scan",
+          "lo": "r2",
+          "hi": "r4",
+          "batch": 1,
+          "expect_keys": ["r2", "r3"]
+        },
+        { "op": "scan", "lo": "r3", "hi": "r3", "batch": 4, "expect_keys": [] },
+        { "op": "scan", "lo": "", "hi": "r2", "batch": 3, "expect_keys": ["r1"] }
+      ]
+    },
+    {
+      "name": "large_value_roundtrip_4k",
+      "steps": [
+        { "op": "put", "key": "big", "value_len": 4096 },
+        { "op": "get", "key": "big", "expect_found": true, "value_len": 4096 },
+        { "op": "flush" },
+        { "op": "get", "key": "big", "expect_found": true, "value_len": 4096 },
+        {
+          "op": "multiget",
+          "keys": ["big", "big"],
+          "found": [true, true],
+          "value_lens": [4096, 4096]
+        }
+      ]
+    },
+    {
+      "name": "overwrite_visibility_across_flush",
+      "steps": [
+        { "op": "put", "key": "o", "value": "v1" },
+        { "op": "get", "key": "o", "expect_found": true, "value": "v1" },
+        { "op": "flush" },
+        { "op": "put", "key": "o", "value": "v2" },
+        { "op": "get", "key": "o", "expect_found": true, "value": "v2" },
+        { "op": "flush" },
+        { "op": "get", "key": "o", "expect_found": true, "value": "v2" }
+      ]
+    },
+    {
+      "name": "empty_and_binary_ish_keys",
+      "steps": [
+        { "op": "put", "key": "z", "value": "" },
+        { "op": "get", "key": "z", "expect_found": true, "value": "" },
+        { "op": "put", "key": "0", "value": "zero" },
+        { "op": "put", "key": "zz", "value": "double" },
+        {
+          "op": "scan",
+          "lo": "",
+          "hi": "",
+          "batch": 10,
+          "expect_keys": ["0", "z", "zz"]
+        }
+      ]
+    }
+  ]
+}

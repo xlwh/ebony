@@ -1,0 +1,890 @@
+//! SST block 容器与 data block entry 编码（01 篇 §6.3、DD-005/DD-006）。
+//!
+//! # 通用 block 布局
+//!
+//! ```text
+//! [payload]                          entries + restart_offsets（压缩作用于这一整段）
+//! [n_restarts: u32]
+//! [block_type: u8]                   0=data 1=index 2=bloom 3=meta
+//! [compression: u8]                  0=none 1=zstd
+//! [payload_uncompressed_len: u32]
+//! [crc32c: u32]                      覆盖 [0 .. 该字段起点)
+//! ```
+//!
+//! trailer 定长 14B。`n_restarts`/`block_type`/`compression`/`uncompressed_len` 明文，
+//! 因此**不整块解压**就能判断类型与是否压缩。
+//!
+//! # data block entry（prefix compressed）
+//!
+//! ```text
+//! [0..2]  shared: u16     与上一条 key 的公共前缀长度
+//! [2..4]  unshared: u16   本条 key 剩余长度
+//! [4..]   key_delta
+//! [..]    ref: 16B        ValueRef
+//! [..]    inline_value    ref.kind == Inline 时存在，长度 = ref.len
+//! ```
+//!
+//! restart 间隔 16：每隔 16 条写一条 `shared=0` 的完整 key，其起点记入 restart 表。
+//!
+//! 本模块**不含压缩实现**：`compression=1` 的块解析返回
+//! [`DecodeError::BadTag`]，zstd 编解码在 P4 随 feature 引入（届时只替换
+//! [`Block::parse`] 与 [`BlockBuilder::finish_with`] 内部，接口不变）。
+
+use crate::types::coding::{crc32c, get_u16, get_u32, get_u8, put_u16, take, DecodeError};
+use crate::types::value_ref::{RefKind, ValueRef, VALUE_REF_SIZE};
+
+/// restart 间隔。
+pub const RESTART_INTERVAL: usize = 16;
+
+/// trailer 长度：`n_restarts(4) + block_type(1) + compression(1) + uncompressed_len(4) + crc(4)`。
+pub const BLOCK_TRAILER_SIZE: usize = 14;
+
+/// data block。
+pub const BLOCK_TYPE_DATA: u8 = 0;
+/// index block。
+pub const BLOCK_TYPE_INDEX: u8 = 1;
+/// bloom block。
+pub const BLOCK_TYPE_BLOOM: u8 = 2;
+/// meta block。
+pub const BLOCK_TYPE_META: u8 = 3;
+
+/// 不压缩。
+pub const COMPRESSION_NONE: u8 = 0;
+/// zstd（P4）。
+pub const COMPRESSION_ZSTD: u8 = 1;
+
+/// 一条 data block entry 的解码结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockEntry<'a> {
+    pub key: &'a [u8],
+    pub value_ref: ValueRef,
+    /// `value_ref.kind() == Inline` 时为内联字节，否则为 `None`。
+    pub inline: Option<&'a [u8]>,
+}
+
+/// 拥有所有权的 entry（[`Block::get`] 的返回类型）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedBlockEntry {
+    pub key: Vec<u8>,
+    pub value_ref: ValueRef,
+    pub inline: Option<Vec<u8>>,
+}
+
+/// 一条 entry 的解码结果：`(重建后的完整 key, 引用, 内联字节, 下一条的偏移)`。
+type DecodedEntry<'a> = (Vec<u8>, ValueRef, Option<&'a [u8]>, usize);
+
+/// 解码 `data[off..]` 处的一条 entry。
+///
+/// `prev_key` 用于前缀重建。
+fn decode_entry<'a>(
+    data: &'a [u8],
+    off: usize,
+    prev_key: &[u8],
+) -> Result<DecodedEntry<'a>, DecodeError> {
+    let shared = get_u16(data, off)? as usize;
+    let unshared = get_u16(data, off + 2)? as usize;
+    if shared > prev_key.len() {
+        return Err(DecodeError::LengthMismatch {
+            declared: shared as u64,
+            actual: prev_key.len() as u64,
+        });
+    }
+    let delta = take(data, off + 4, unshared)?;
+    let mut key = Vec::with_capacity(shared + unshared);
+    key.extend_from_slice(&prev_key[..shared]);
+    key.extend_from_slice(delta);
+    let mut cur = off + 4 + unshared;
+
+    let r = ValueRef::decode(take(data, cur, VALUE_REF_SIZE)?)?;
+    cur += VALUE_REF_SIZE;
+    let inline = if r.kind() == RefKind::Inline {
+        let v = take(data, cur, r.len() as usize)?;
+        cur += r.len() as usize;
+        Some(v)
+    } else {
+        None
+    };
+    Ok((key, r, inline, cur))
+}
+
+// ---------------------------------------------------------------------------
+// Builder
+// ---------------------------------------------------------------------------
+
+/// data block 构造器。
+///
+/// 使用方式：不断 [`add`](Self::add)，最后 [`finish`](Self::finish)。
+#[derive(Debug, Default)]
+pub struct BlockBuilder {
+    buf: Vec<u8>,
+    restarts: Vec<u32>,
+    last_key: Vec<u8>,
+    entries: usize,
+}
+
+impl BlockBuilder {
+    pub fn new() -> Self {
+        BlockBuilder::default()
+    }
+
+    /// 预分配（按 block 目标大小）。
+    pub fn with_capacity(cap: usize) -> Self {
+        BlockBuilder {
+            buf: Vec::with_capacity(cap),
+            ..BlockBuilder::default()
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries == 0
+    }
+
+    pub fn entries(&self) -> usize {
+        self.entries
+    }
+
+    /// 当前 entries 区字节数（不含 trailer）。
+    pub fn entries_len(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// 加上下一条 entry 后的估算大小（用于封块判定，01 篇 §6.3）。
+    pub fn estimated_add_size(&self, key: &[u8], inline_len: usize) -> usize {
+        let shared = if self.entries % RESTART_INTERVAL == 0 {
+            0
+        } else {
+            common_prefix_len(&self.last_key, key)
+        };
+        4 + (key.len() - shared) + VALUE_REF_SIZE + inline_len
+    }
+
+    /// 追加一条 entry。
+    ///
+    /// # Panics
+    /// - `key` 不是严格递增（SST 内 key 唯一且有序，违反即上层 bug）；
+    /// - `shared`/`unshared` 超出 u16；
+    /// - `inline` 与 `value_ref` 的 kind 不匹配。
+    pub fn add(&mut self, key: &[u8], value_ref: &ValueRef, inline: Option<&[u8]>) {
+        match (value_ref.kind(), inline) {
+            (RefKind::Inline, Some(v)) => assert_eq!(
+                v.len(),
+                value_ref.len() as usize,
+                "inline 字节数与 ValueRef.len 不一致"
+            ),
+            (RefKind::Inline, None) => panic!("RefKind::Inline 必须提供 inline 字节"),
+            (_, Some(_)) => panic!("非 Inline 引用不得携带 inline 字节"),
+            (_, None) => {}
+        }
+        if self.entries > 0 {
+            assert!(
+                self.last_key.as_slice() < key,
+                "SST key 必须严格递增：{:?} 之后不能是 {:?}",
+                self.last_key,
+                key
+            );
+        }
+
+        let is_restart = self.entries % RESTART_INTERVAL == 0;
+        let shared = if is_restart {
+            self.restarts.push(self.buf.len() as u32);
+            0
+        } else {
+            common_prefix_len(&self.last_key, key)
+        };
+        let unshared = key.len() - shared;
+        assert!(shared <= u16::MAX as usize, "shared 超 u16");
+        assert!(unshared <= u16::MAX as usize, "key 太长：unshared 超 u16");
+
+        let start = self.buf.len();
+        self.buf.resize(start + 4, 0);
+        put_u16(&mut self.buf, start, shared as u16);
+        put_u16(&mut self.buf, start + 2, unshared as u16);
+        self.buf.extend_from_slice(&key[shared..]);
+        let r = value_ref.encode();
+        self.buf.extend_from_slice(&r);
+        if let Some(v) = inline {
+            self.buf.extend_from_slice(v);
+        }
+
+        self.last_key.clear();
+        self.last_key.extend_from_slice(key);
+        self.entries += 1;
+    }
+
+    /// 封块（不压缩）。
+    pub fn finish(self) -> Vec<u8> {
+        self.finish_with(COMPRESSION_NONE, 0)
+    }
+
+    /// 封块并指定压缩方式与级别。
+    ///
+    /// `compression` 见 [`COMPRESSION_NONE`] / [`COMPRESSION_ZSTD`]；`level` 只在
+    /// zstd 时生效（09 篇：flush 层不压，深层用 3~7）。
+    pub fn finish_with(self, compression: u8, level: i32) -> Vec<u8> {
+        let mut raw = self.buf;
+        for off in &self.restarts {
+            raw.extend_from_slice(&off.to_le_bytes());
+        }
+        let uncompressed_len = raw.len();
+        let payload = match compression {
+            COMPRESSION_NONE => raw,
+            COMPRESSION_ZSTD => compress_block(&raw, level),
+            other => panic!("未知压缩方式: {other}"),
+        };
+        let mut out = payload;
+        out.extend_from_slice(&(self.restarts.len() as u32).to_le_bytes());
+        out.push(BLOCK_TYPE_DATA);
+        out.push(compression);
+        out.extend_from_slice(&(uncompressed_len as u32).to_le_bytes());
+        let crc = crc32c(&out);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out
+    }
+}
+
+/// 压缩一个 block 的 payload。
+#[cfg(feature = "zstd")]
+fn compress_block(raw: &[u8], level: i32) -> Vec<u8> {
+    zstd::bulk::compress(raw, level).expect("zstd 压缩失败（内存不足？）")
+}
+
+#[cfg(not(feature = "zstd"))]
+fn compress_block(_raw: &[u8], _level: i32) -> Vec<u8> {
+    panic!("未启用 `zstd` 特性，无法压缩 block")
+}
+
+/// 解压一个 block 的 payload，并校验解压后长度。
+#[cfg(feature = "zstd")]
+fn decompress_block(data: &[u8], expected_len: usize) -> Result<Vec<u8>, DecodeError> {
+    let out =
+        zstd::bulk::decompress(data, expected_len).map_err(|_| DecodeError::DecompressFailed {
+            expected_len: expected_len as u64,
+        })?;
+    if out.len() != expected_len {
+        return Err(DecodeError::DecompressFailed {
+            expected_len: expected_len as u64,
+        });
+    }
+    Ok(out)
+}
+
+#[cfg(not(feature = "zstd"))]
+fn decompress_block(_data: &[u8], expected_len: usize) -> Result<Vec<u8>, DecodeError> {
+    Err(DecodeError::DecompressFailed {
+        expected_len: expected_len as u64,
+    })
+}
+
+/// 公共前缀长度。
+#[inline]
+fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
+    let n = a.len().min(b.len());
+    let mut i = 0;
+    while i < n && a[i] == b[i] {
+        i += 1;
+    }
+    i
+}
+
+// ---------------------------------------------------------------------------
+// Block（只读视图）
+// ---------------------------------------------------------------------------
+
+/// 解析后的 block（borrow 原始字节，零拷贝）。
+#[derive(Debug)]
+pub struct Block<'a> {
+    /// entries + restart_offsets（不压缩时直接借用输入）。
+    payload: std::borrow::Cow<'a, [u8]>,
+    /// entries 区长度（payload 去掉 restart 表后的部分）。
+    entries_end: usize,
+    restarts: Vec<u32>,
+    block_type: u8,
+    compression: u8,
+}
+
+impl<'a> Block<'a> {
+    /// 只校验 CRC（不解析 restarts）。
+    ///
+    /// 单独拆出来是为了"**一块只校验一次**"：块缓存插入前校验，之后每次读都走
+    /// [`parse_assuming_valid`](Self::parse_assuming_valid)，不再重复算 CRC。
+    /// 16KB 块的 CRC 从逐字节改成 slicing-by-8 后仍需 ≈6.6µs，而点查会反复读同一块
+    /// —— 重复校验是纯浪费（DD-075）。
+    pub fn verify(raw: &[u8]) -> Result<(), DecodeError> {
+        if raw.len() < BLOCK_TRAILER_SIZE {
+            return Err(DecodeError::Truncated {
+                need: BLOCK_TRAILER_SIZE,
+                have: raw.len(),
+            });
+        }
+        let crc_off = raw.len() - 4;
+        let expect = get_u32(raw, crc_off)?;
+        let actual = crc32c(&raw[..crc_off]);
+        if expect != actual {
+            return Err(DecodeError::BadCrc { expect, actual });
+        }
+        Ok(())
+    }
+
+    /// 解析 block 并校验 CRC。
+    pub fn parse(raw: &'a [u8]) -> Result<Self, DecodeError> {
+        Self::verify(raw)?;
+        Self::parse_assuming_valid(raw)
+    }
+
+    /// 解析 block，**假定 CRC 已校验过**（调用方必须已经 [`verify`](Self::verify)
+    /// 过，或从"只存已校验块"的缓存拿到）。仅解析 trailer 与 restart 表，不重算 CRC。
+    pub fn parse_assuming_valid(raw: &'a [u8]) -> Result<Self, DecodeError> {
+        if raw.len() < BLOCK_TRAILER_SIZE {
+            return Err(DecodeError::Truncated {
+                need: BLOCK_TRAILER_SIZE,
+                have: raw.len(),
+            });
+        }
+        let n_restarts = get_u32(raw, raw.len() - BLOCK_TRAILER_SIZE)? as usize;
+        let block_type = get_u8(raw, raw.len() - 10)?;
+        let compression = get_u8(raw, raw.len() - 9)?;
+        let payload_raw = &raw[..raw.len() - BLOCK_TRAILER_SIZE];
+
+        let uncompressed_len = get_u32(raw, raw.len() - 8)? as usize;
+        let payload = match compression {
+            COMPRESSION_NONE => std::borrow::Cow::Borrowed(payload_raw),
+            COMPRESSION_ZSTD => {
+                std::borrow::Cow::Owned(decompress_block(payload_raw, uncompressed_len)?)
+            }
+            other => return Err(DecodeError::BadTag(other)),
+        };
+
+        let table_len = n_restarts.checked_mul(4).ok_or(DecodeError::Truncated {
+            need: usize::MAX,
+            have: payload.len(),
+        })?;
+        if table_len > payload.len() {
+            return Err(DecodeError::Truncated {
+                need: table_len,
+                have: payload.len(),
+            });
+        }
+        let entries_end = payload.len() - table_len;
+        let mut restarts = Vec::with_capacity(n_restarts);
+        for i in 0..n_restarts {
+            let off = get_u32(&payload, entries_end + i * 4)?;
+            // restart offset 必须指向 entries 区内某条 entry 的起点。
+            if off as usize >= entries_end {
+                return Err(DecodeError::LengthMismatch {
+                    declared: u64::from(off),
+                    actual: entries_end as u64,
+                });
+            }
+            restarts.push(off);
+        }
+        Ok(Block {
+            payload,
+            entries_end,
+            restarts,
+            block_type,
+            compression,
+        })
+    }
+
+    #[inline]
+    pub fn block_type(&self) -> u8 {
+        self.block_type
+    }
+
+    #[inline]
+    pub fn compression(&self) -> u8 {
+        self.compression
+    }
+
+    #[inline]
+    pub fn restart_count(&self) -> usize {
+        self.restarts.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries_end == 0
+    }
+
+    #[inline]
+    fn data(&self) -> &[u8] {
+        &self.payload[..self.entries_end]
+    }
+
+    /// 顺序迭代。
+    pub fn iter(&self) -> BlockIter<'_> {
+        BlockIter {
+            data: self.data(),
+            off: 0,
+            key: Vec::new(),
+            done: self.entries_end == 0,
+        }
+    }
+
+    /// 定位到第一个 `key >= target` 的 entry（01 篇 §6.3 的查找算法）。
+    ///
+    /// 先对 restart key 二分，再在区间内（≤16 条）线性扫描。
+    pub fn seek(&self, target: &[u8]) -> Result<BlockIter<'_>, DecodeError> {
+        if self.entries_end == 0 {
+            return Ok(self.iter());
+        }
+        // 二分：找最后一个 restart_key <= target。
+        let mut lo = 0usize;
+        let mut hi = self.restarts.len();
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let rk = self.restart_key(mid)?;
+            if rk.as_slice() <= target {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let start_idx = lo.saturating_sub(1);
+        let mut off = self.restarts[start_idx] as usize;
+        // restart 点的 entry 必然 `shared=0`，因此重建起点是空 key。
+        let mut prev = Vec::new();
+        // 从 restart 点开始重建 key 并线性扫描。
+        while off < self.entries_end {
+            let (k, _r, _inl, next) = decode_entry(self.data(), off, &prev)?;
+            if k.as_slice() >= target {
+                // 迭代器下一次解码 `off` 处 entry 时所需的"前一个 key"就是 `prev`；
+                // 若这里传空 key，`shared>0` 的 entry 会解出错误的 key。
+                return Ok(BlockIter {
+                    data: self.data(),
+                    off,
+                    key: prev,
+                    done: false,
+                });
+            }
+            prev = k;
+            off = next;
+        }
+        Ok(BlockIter {
+            data: self.data(),
+            off: self.entries_end,
+            key: Vec::new(),
+            done: true,
+        })
+    }
+
+    /// 精确点查（找不到返回 `None`）。
+    ///
+    /// 返回拥有所有权的 [`OwnedBlockEntry`]：命中时 key 恒等于 `target`，但迭代器
+    /// 路径下 key 存在迭代器内部的重建缓冲里，无法同时满足 `&self` 与 `target`
+    /// 两个独立生命周期，故此处拷出（inline value ≤ `inline_max_bytes`，代价可忽略）。
+    pub fn get(&self, target: &[u8]) -> Result<Option<OwnedBlockEntry>, DecodeError> {
+        if self.entries_end == 0 {
+            return Ok(None);
+        }
+        let mut lo = 0usize;
+        let mut hi = self.restarts.len();
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let rk = self.restart_key(mid)?;
+            if rk.as_slice() <= target {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let start_idx = lo.saturating_sub(1);
+        let mut off = self.restarts[start_idx] as usize;
+        let mut prev = Vec::new();
+        while off < self.entries_end {
+            let (k, r, inl, next) = decode_entry(self.data(), off, &prev)?;
+            if k.as_slice() == target {
+                return Ok(Some(OwnedBlockEntry {
+                    key: k,
+                    value_ref: r,
+                    inline: inl.map(|v| v.to_vec()),
+                }));
+            }
+            if k.as_slice() > target {
+                return Ok(None);
+            }
+            prev = k;
+            off = next;
+        }
+        Ok(None)
+    }
+
+    /// 取第 `i` 个 restart 点的完整 key。
+    fn restart_key(&self, i: usize) -> Result<Vec<u8>, DecodeError> {
+        let off = self.restarts[i] as usize;
+        let (k, _r, _inl, _next) = decode_entry(self.data(), off, &[])?;
+        Ok(k)
+    }
+}
+
+/// block 顺序迭代器。
+#[derive(Debug)]
+pub struct BlockIter<'a> {
+    data: &'a [u8],
+    off: usize,
+    key: Vec<u8>,
+    done: bool,
+}
+
+impl<'a> BlockIter<'a> {
+    /// 取下一条 entry。
+    ///
+    /// # 为什么不是 `Iterator`
+    /// 前缀压缩要求迭代器持有"当前 key"（拥有所有权的 `Vec`），而返回的
+    /// `BlockEntry` 要借用它。`Iterator::Item` 不允许借用 `&mut self`，
+    /// 因此这里用显式方法，让返回值的生命周期绑定到 `&mut self`（零拷贝、
+    /// 无 unsafe）。需要 `Iterator` 语义时用 [`Self::collect_keys`] 或自己
+    /// 写 `while let` 循环。
+    pub fn next_entry(&mut self) -> Result<Option<BlockEntry<'_>>, DecodeError> {
+        if self.done || self.off >= self.data.len() {
+            self.done = true;
+            return Ok(None);
+        }
+        let (k, r, inl, next) = decode_entry(self.data, self.off, &self.key)?;
+        self.key = k;
+        self.off = next;
+        Ok(Some(BlockEntry {
+            key: &self.key,
+            value_ref: r,
+            inline: inl,
+        }))
+    }
+
+    /// 收集剩余全部 key（测试与 `verify` 用，非热路径）。
+    pub fn collect_keys(mut self) -> Result<Vec<Vec<u8>>, DecodeError> {
+        let mut out = Vec::new();
+        while let Some(e) = self.next_entry()? {
+            out.push(e.key.to_vec());
+        }
+        Ok(out)
+    }
+}
+
+/// 给**非 restart 型** payload（bloom / meta）套上统一的 14B trailer（DD-057）。
+///
+/// 01 篇 §6.3 的 trailer 里 `block_type` 枚举包含 `2=bloom 3=meta`，但 §6.5/§6.6
+/// 给的布局没有 trailer —— 结果是 bloom / meta **完全没有 CRC**：
+/// bloom 位翻转会变成**假阴性**（存在的 key 被判"一定不存在"→ 静默漏数据），
+/// meta 损坏会让区间/计数错误进而误导 compaction。故统一补上 trailer，
+/// 保证 SST **每个字节都被某个 CRC 覆盖**。这两个块不压缩（`compression=0`），
+/// `n_restarts` 记为 0（它们没有 restart 表）。
+pub fn wrap_raw_block(payload: Vec<u8>, block_type: u8) -> Vec<u8> {
+    debug_assert!(
+        block_type == BLOCK_TYPE_BLOOM || block_type == BLOCK_TYPE_META,
+        "wrap_raw_block 只用于 bloom/meta"
+    );
+    let mut out = payload;
+    let uncompressed_len = out.len() as u32;
+    out.extend_from_slice(&0u32.to_le_bytes()); // n_restarts = 0
+    out.push(block_type);
+    out.push(COMPRESSION_NONE);
+    out.extend_from_slice(&uncompressed_len.to_le_bytes());
+    let crc = crc32c(&out);
+    out.extend_from_slice(&crc.to_le_bytes());
+    out
+}
+
+/// `wrap_raw_block` 的逆操作：校验 CRC / 类型 / 压缩方式，返回裸 payload。
+///
+/// 校验失败必须**当成损坏上报**，不能"尽力解析"：bloom 的位翻转如果被当成
+/// 合法数据，就会产生假阴性。
+pub fn strip_raw_block(raw: &[u8], expect_type: u8) -> Result<&[u8], DecodeError> {
+    if raw.len() < BLOCK_TRAILER_SIZE {
+        return Err(DecodeError::Truncated {
+            need: BLOCK_TRAILER_SIZE,
+            have: raw.len(),
+        });
+    }
+    let crc_off = raw.len() - 4;
+    let expect = get_u32(raw, crc_off)?;
+    let actual = crc32c(&raw[..crc_off]);
+    if expect != actual {
+        return Err(DecodeError::BadCrc { expect, actual });
+    }
+    let trailer = raw.len() - BLOCK_TRAILER_SIZE;
+    let block_type = get_u8(raw, trailer + 4)?;
+    if block_type != expect_type {
+        return Err(DecodeError::BadTag(block_type));
+    }
+    let compression = get_u8(raw, trailer + 5)?;
+    if compression != COMPRESSION_NONE {
+        return Err(DecodeError::BadTag(compression));
+    }
+    let payload = &raw[..trailer];
+    let declared = get_u32(raw, trailer + 6)? as usize;
+    if declared != payload.len() {
+        return Err(DecodeError::Truncated {
+            need: declared,
+            have: payload.len(),
+        });
+    }
+    Ok(payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kv(i: usize) -> (Vec<u8>, ValueRef) {
+        let key = format!("key{i:06}").into_bytes();
+        let r = ValueRef::vlog(1, (i as u64) * 4096, 4096);
+        (key, r)
+    }
+
+    fn build_block(n: usize) -> (Vec<u8>, Vec<Vec<u8>>) {
+        let mut b = BlockBuilder::new();
+        let mut keys = Vec::new();
+        for i in 0..n {
+            let (k, r) = kv(i);
+            b.add(&k, &r, None);
+            keys.push(k);
+        }
+        (b.finish(), keys)
+    }
+
+    #[test]
+    fn builder_and_iter_roundtrip() {
+        let (raw, keys) = build_block(100);
+        let blk = Block::parse(&raw).unwrap();
+        assert_eq!(blk.block_type(), BLOCK_TYPE_DATA);
+        assert!(!blk.is_empty());
+        let got = blk.iter().collect_keys().unwrap();
+        assert_eq!(got, keys);
+    }
+
+    #[test]
+    fn restart_interval_is_16() {
+        let (raw, _) = build_block(100);
+        let blk = Block::parse(&raw).unwrap();
+        // 100 条 → restart 在第 0,16,32,...,96 条 → 7 个
+        assert_eq!(blk.restart_count(), 7);
+    }
+
+    #[test]
+    fn prefix_compression_actually_compresses() {
+        // 100 条 "key000000".."key000099"：除 restart 点外 shared 应为 8（前缀 "key0000"）。
+        let mut b = BlockBuilder::new();
+        let mut first_key_len = 0usize;
+        for i in 0..20 {
+            let (k, r) = kv(i);
+            if i == 0 {
+                first_key_len = k.len();
+            }
+            b.add(&k, &r, None);
+        }
+        let raw = b.finish();
+        let blk = Block::parse(&raw).unwrap();
+        // 第 1 条（非 restart）的 shared 字段应为 8（"key00000" 是 "key000000"/"key000001" 的公共前缀）。
+        let second_entry_off = 4 + first_key_len + VALUE_REF_SIZE;
+        let shared = get_u16(blk.data(), second_entry_off).unwrap();
+        assert_eq!(shared, 8, "应复用 8 字节公共前缀");
+    }
+
+    #[test]
+    fn seek_hits_exact_and_next() {
+        let (raw, keys) = build_block(100);
+        let blk = Block::parse(&raw).unwrap();
+        for i in [0usize, 1, 15, 16, 17, 50, 99] {
+            let mut it = blk.seek(&keys[i]).unwrap();
+            let e = it.next_entry().unwrap().unwrap();
+            assert_eq!(e.key, &keys[i][..], "seek 到第 {i} 条");
+        }
+        // 中间值：key000050 与 key000051 之间
+        let probe = b"key0000505".to_vec();
+        let mut it = blk.seek(&probe).unwrap();
+        let e = it.next_entry().unwrap().unwrap();
+        assert_eq!(e.key, &keys[51][..]);
+        // 小于最小值 → 第一条
+        let mut it = blk.seek(b"a").unwrap();
+        let e = it.next_entry().unwrap().unwrap();
+        assert_eq!(e.key, &keys[0][..]);
+        // 大于最大值 → 无
+        assert!(blk.seek(b"zzz").unwrap().next_entry().unwrap().is_none());
+    }
+
+    #[test]
+    fn get_returns_none_for_missing() {
+        let (raw, keys) = build_block(50);
+        let blk = Block::parse(&raw).unwrap();
+        assert!(blk.get(&keys[7]).unwrap().is_some());
+        assert!(blk.get(b"key999999").unwrap().is_none());
+        assert!(blk.get(b"key0000005").unwrap().is_none());
+    }
+
+    #[test]
+    fn inline_value_roundtrip() {
+        let mut b = BlockBuilder::new();
+        let r = ValueRef::inline(5);
+        b.add(b"a", &r, Some(b"hello"));
+        let r2 = ValueRef::vlog(2, 8, 4096);
+        b.add(b"b", &r2, None);
+        let raw = b.finish();
+        let blk = Block::parse(&raw).unwrap();
+        let e = blk.get(b"a").unwrap().unwrap();
+        assert_eq!(e.inline.as_deref(), Some(&b"hello"[..]));
+        assert_eq!(e.value_ref, r);
+        let e = blk.get(b"b").unwrap().unwrap();
+        assert_eq!(e.inline, None);
+        assert_eq!(e.value_ref, r2);
+    }
+
+    #[test]
+    fn crc_corruption_detected() {
+        let (mut raw, _) = build_block(10);
+        let mid = raw.len() / 2;
+        raw[mid] ^= 0xFF;
+        assert!(matches!(
+            Block::parse(&raw),
+            Err(DecodeError::BadCrc { .. })
+        ));
+    }
+
+    #[test]
+    fn truncated_block_rejected() {
+        let (raw, _) = build_block(10);
+        for n in 0..BLOCK_TRAILER_SIZE {
+            assert!(Block::parse(&raw[..n]).is_err());
+        }
+    }
+
+    #[test]
+    fn empty_block_is_valid() {
+        let raw = BlockBuilder::new().finish();
+        let blk = Block::parse(&raw).unwrap();
+        assert!(blk.is_empty());
+        assert_eq!(blk.restart_count(), 0);
+        assert!(blk.iter().next_entry().unwrap().is_none());
+        assert!(blk.seek(b"x").unwrap().next_entry().unwrap().is_none());
+    }
+
+    #[test]
+    fn large_single_entry() {
+        let mut b = BlockBuilder::new();
+        let key = vec![b'k'; 1000];
+        let r = ValueRef::vlog(1, 0, 1 << 20);
+        b.add(&key, &r, None);
+        let raw = b.finish();
+        let blk = Block::parse(&raw).unwrap();
+        assert_eq!(blk.get(&key).unwrap().unwrap().value_ref, r);
+    }
+
+    #[test]
+    fn estimated_add_size_matches_actual() {
+        let mut b = BlockBuilder::new();
+        let (k1, r1) = kv(1);
+        let (k2, r2) = kv(2);
+        b.add(&k1, &r1, None);
+        let before = b.entries_len();
+        let est = b.estimated_add_size(&k2, 0);
+        b.add(&k2, &r2, None);
+        assert_eq!(b.entries_len() - before, est);
+    }
+
+    #[test]
+    #[should_panic(expected = "严格递增")]
+    fn out_of_order_key_panics() {
+        let mut b = BlockBuilder::new();
+        let r = ValueRef::vlog(1, 0, 1);
+        b.add(b"b", &r, None);
+        b.add(b"a", &r, None);
+    }
+
+    #[test]
+    #[should_panic(expected = "严格递增")]
+    fn duplicate_key_panics() {
+        let mut b = BlockBuilder::new();
+        let r = ValueRef::vlog(1, 0, 1);
+        b.add(b"a", &r, None);
+        b.add(b"a", &r, None);
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn zstd_block_roundtrip() {
+        let mut b = BlockBuilder::new();
+        // 可压缩数据：重复前缀
+        for i in 0..200usize {
+            let key = format!("key{i:06}").into_bytes();
+            b.add(&key, &ValueRef::vlog(1, i as u64 * 100, 100), None);
+        }
+        let raw = b.finish_with(COMPRESSION_ZSTD, 3);
+        let blk = Block::parse(&raw).unwrap();
+        assert_eq!(blk.compression(), COMPRESSION_ZSTD);
+        let keys = blk.iter().collect_keys().unwrap();
+        assert_eq!(keys.len(), 200);
+        assert_eq!(keys[0], b"key000000".to_vec());
+        assert_eq!(keys[199], b"key000199".to_vec());
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn zstd_actually_shrinks_compressible_data() {
+        let mut plain = BlockBuilder::new();
+        let mut comp = BlockBuilder::new();
+        for i in 0..300usize {
+            let key = format!("prefix{:08}", i).into_bytes();
+            let r = ValueRef::inline(64);
+            let v = [7u8; 64]; // 高度可压缩
+            plain.add(&key, &r, Some(&v));
+            comp.add(&key, &r, Some(&v));
+        }
+        let plain_bytes = plain.finish();
+        let comp_bytes = comp.finish_with(COMPRESSION_ZSTD, 3);
+        assert!(
+            comp_bytes.len() < plain_bytes.len() / 2,
+            "zstd 应显著缩小可压缩块：{} vs {}",
+            comp_bytes.len(),
+            plain_bytes.len()
+        );
+        // 内容仍然一致
+        let a = Block::parse(&plain_bytes).unwrap();
+        let b = Block::parse(&comp_bytes).unwrap();
+        assert_eq!(
+            a.iter().collect_keys().unwrap(),
+            b.iter().collect_keys().unwrap()
+        );
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn zstd_corrupt_payload_is_detected() {
+        let mut b = BlockBuilder::new();
+        for i in 0..50usize {
+            b.add(
+                format!("k{i:04}").as_bytes(),
+                &ValueRef::vlog(1, i as u64, 10),
+                None,
+            );
+        }
+        let mut raw = b.finish_with(COMPRESSION_ZSTD, 3);
+        // 破坏压缩后的 payload 中段（CRC 也会变，但先命中 CRC 或解压失败都算检出）
+        let mid = raw.len() / 2;
+        raw[mid] ^= 0xFF;
+        assert!(Block::parse(&raw).is_err(), "损坏的压缩块必须报错");
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn uncompressed_len_is_recorded() {
+        let mut b = BlockBuilder::new();
+        b.add(b"a", &ValueRef::inline(3), Some(b"xyz"));
+        let raw = b.finish_with(COMPRESSION_ZSTD, 1);
+        // trailer 的 uncompressed_len 字段（倒数第 8..4 字节）应等于原始 payload 长度
+        let n = raw.len();
+        let recorded = u32::from_le_bytes([raw[n - 8], raw[n - 7], raw[n - 6], raw[n - 5]]);
+        assert!(recorded > 0);
+        // 解压后能正确读回
+        let blk = Block::parse(&raw).unwrap();
+        assert_eq!(
+            blk.get(b"a").unwrap().unwrap().inline.as_deref(),
+            Some(&b"xyz"[..])
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "inline 字节数与 ValueRef.len 不一致")]
+    fn inline_len_mismatch_panics() {
+        let mut b = BlockBuilder::new();
+        b.add(b"a", &ValueRef::inline(3), Some(b"hello"));
+    }
+}

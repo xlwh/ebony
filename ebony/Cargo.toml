@@ -1,0 +1,123 @@
+[package]
+name = "ebony"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Ebony 嵌入式 KV 引擎：WiscKey 式 KV 分离 + 可调分层 LSM"
+
+# 多语言封装（M1）：rlib 供 Rust 测试链接，cdylib/staticlib 供 Go/C/Java 调用。
+[lib]
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[dependencies]
+# 只读内存映射（N1：vLog 读路径去掉 pread 系统调用，见 DD-087）。
+# 纯 Rust、无 C 依赖；不支持 mmap 的后端（FaultyFs / io_uring）自动回退到 pread。
+memmap2 = "0.9"
+
+# 块压缩（09 篇：flush 层不压，深层 zstd）。关闭该特性时只支持不压缩的块。
+zstd = { version = "0.13", optional = true }
+
+# io_uring 只在 Linux 上引入依赖：macOS/Windows 构建不会拉它。
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = { version = "0.7", optional = true }
+
+[features]
+default = ["zstd", "metrics"]
+# 09 篇 §2：块压缩（flush 层默认关闭，深层开启）。
+zstd = ["dep:zstd"]
+# 10 篇：指标采集（关闭时为零成本空实现）。
+metrics = []
+# 08 篇 §9：故障注入（仅测试/CI）。生产构建不编译 `io::faulty`。
+fault-inject = []
+# 08 篇 §3：Linux io_uring 后端（macOS 上编译即降级）。
+io-uring = ["dep:io-uring"]
+
+[dev-dependencies]
+proptest = "1.8.0"
+# 跨语言一致性测试：Rust 与 Go 读同一份 capi/conformance/scenarios.json。
+# 仅测试用，不进入库的依赖面。
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# 微基准（11 篇 §6）
+criterion = "0.5"
+
+[[bin]]
+name = "ebony-inspect"
+path = "src/bin/ebony-inspect.rs"
+
+[[bench]]
+name = "encoding"
+harness = false
+
+[[bench]]
+name = "engine"
+harness = false
+
+# ---------------------------------------------------------------------------
+# 需要 `fault-inject` 的集成测试
+#
+# 为什么必须逐个声明：单 crate 里无法用「dev-dependency 打开自己的 feature」这一招
+# （不能依赖自身），所以含 `FaultyFs` 的用例只能在 `--features fault-inject` 下编译。
+#
+# **实测的坑（措辞要精确）**：
+#   - `cargo test -p ebony`（不带 feature）：37 个测试二进制；带 feature：50 个。
+#     少的 13 个**完全没有任何提示**（不 warn、不报错），这就是"静默跳过"。
+#   - 显式 `--test crash_matrix` 不带 feature 才会报错退出（exit 101）。
+#   - `cargo test --all` 目前是 50 个（不丢）—— 但那是 `bench-compare` 依赖本 crate 时
+#     带了 `features = ["fault-inject"]`，靠 **Cargo feature 统一**顺带打开的，
+#     **属偶然耦合**：bench-compare 哪天去掉该 feature，`--all` 就会静默丢掉这 13 个。
+# 所以门禁命令**显式**带 `--features fault-inject`（不依赖任何偶然），
+# 且 `tests/api_contract.rs` 断言脚本里必须出现该 feature。
+# ---------------------------------------------------------------------------
+[[test]]
+name = "io_contract"
+required-features = ["fault-inject"]
+
+[[test]]
+name = "compaction"
+required-features = ["fault-inject"]
+
+[[test]]
+name = "crash_manifest"
+required-features = ["fault-inject"]
+
+[[test]]
+name = "crash_wal"
+required-features = ["fault-inject"]
+
+[[test]]
+name = "manifest_recovery"
+required-features = ["fault-inject"]
+
+[[test]]
+name = "crash_matrix"
+required-features = ["fault-inject"]
+
+[[test]]
+name = "crash_prefix"
+required-features = ["fault-inject"]
+
+[[test]]
+name = "db_basic"
+required-features = ["fault-inject"]
+
+[[test]]
+name = "durability"
+required-features = ["fault-inject"]
+
+[[test]]
+name = "fault_matrix"
+required-features = ["fault-inject"]
+
+[[test]]
+name = "flush_rollback"
+required-features = ["fault-inject"]
+
+[[test]]
+name = "gc_crash_points"
+required-features = ["fault-inject"]
+
+[[test]]
+name = "l_invariants"
+required-features = ["fault-inject"]

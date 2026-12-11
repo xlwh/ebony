@@ -1,0 +1,445 @@
+//! vLog 读取器（05 篇 §4、01 篇 §5.1）。
+//!
+//! # 读一次 value 的三步
+//!
+//! 1. 读 11B entry 头，拿到 `klen` / `vlen`；
+//! 2. 按 `klen + vlen + pad` 读完整 entry；
+//! 3. [`parse_entry`] 校验 CRC 与 4B 对齐，再比对 `vlen` 与 `ValueRef.len`。
+//!
+//! 第 3 步的 CRC **每次读都验**（01 篇 §5.1：防御位翻转）。校验失败返回
+//! [`VlogError::Corrupt`]，只影响这一个 key，不传染全库（§9.4）。
+//!
+//! # 为什么用 pread 而不是 mmap
+//!
+//! 08 篇的热窗口 mmap 是**性能优化**（省掉一次内核拷贝），不是语义要求。
+//! P3 先用 pread 把语义做对；窗口管理（≤64 个 × 64MB + SIGBUS 规避）在 P4
+//! 与限速一起接入（DD-035）。
+//!
+//! # 文件句柄缓存
+//!
+//! 段文件打开后缓存在 `Mutex<HashMap>` 里（段数远小于 SST 文件数，且都在
+//! `vlog_segment_bytes` 上限内），避免每读一次就 open 一次。
+
+use crate::io::{IoBackend, IoErrorKind, MappedBytes, OpenOpts, UnifiedFile};
+use crate::types::vlog_entry::{
+    padding_for, parse_entry, parse_entry_verified, ParsedVlogEntry, VLOG_HEADER_SIZE,
+};
+use crate::vlog::segment::{segment_file_name, SegmentPolicy};
+use crate::vlog::verified::{VerifiedSet, SKIP_CRC_MIN_LEN};
+use crate::vlog::{RawEntry, VlogError};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// 已验证 entry 集合的默认条目上限（约 1MB 内存）。
+///
+/// 见 `vlog::verified` 与 DD-088：只记"验过了"这个事实，不缓存 value 副本。
+pub const VERIFIED_CAPACITY: usize = 65_536;
+
+/// vLog 读取器。
+pub struct VlogReader {
+    io: Arc<dyn IoBackend>,
+    dir: PathBuf,
+    /// seg_id → 已打开的文件。
+    cache: Mutex<HashMap<u32, Arc<dyn UnifiedFile>>>,
+    /// 读取次数与字节数（指标用）。
+    ///
+    /// 用原子而不是 `Mutex`：这是**每次读都要更新**的热路径，一把互斥锁会让
+    /// 并发读互相串行（N0 优化，见 DD-087）。
+    reads: AtomicU64,
+    read_bytes: AtomicU64,
+    /// seg_id → 只读内存映射（N1，见 DD-087）。
+    ///
+    /// 只缓存 `Some`：后端不支持 mmap（`FaultyFs`/`io_uring`）或文件为空时
+    /// 不缓存，下次读再试 —— 这样活跃段刚创建时不会把"空文件"永久钉在缓存里。
+    maps: Mutex<HashMap<u32, Arc<dyn MappedBytes>>>,
+    /// **已验证 entry 集合**（方案 1 的正确形态，见 DD-088）。
+    verified: VerifiedSet,
+}
+
+impl std::fmt::Debug for VlogReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VlogReader")
+            .field("dir", &self.dir)
+            .field(
+                "cached_segments",
+                // LOCK-ORDER: L5 vlog-read
+                &self.cache.lock().map(|c| c.len()).unwrap_or(0),
+            )
+            .finish()
+    }
+}
+
+impl VlogReader {
+    pub fn new(io: Arc<dyn IoBackend>, dir: impl Into<PathBuf>) -> Self {
+        VlogReader {
+            io,
+            dir: dir.into(),
+            cache: Mutex::new(HashMap::new()),
+            reads: AtomicU64::new(0),
+            read_bytes: AtomicU64::new(0),
+            maps: Mutex::new(HashMap::new()),
+            verified: VerifiedSet::new(VERIFIED_CAPACITY),
+        }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// 读取 `(seg_id, offset, len)` 处的 value。
+    pub fn get(&self, seg_id: u32, offset: u64, len: u32) -> Result<Vec<u8>, VlogError> {
+        // **快路径：直接从内存映射读**（N1，见 DD-087）。
+        //
+        // 为什么这是最大的一笔：实测随机位 pread(4KB) ≈ 959ns，而 mmap 之后
+        // 同一次读只是内存访问 ≈ 100ns。零拷贝（省掉那次 `to_vec`）只值 42ns，
+        // 所以真正该做的是 mmap，而不是零拷贝。
+        if let Some(map) = self.map_of(seg_id) {
+            if let Some(v) = self.read_mapped(&map, seg_id, offset, len)? {
+                return Ok(v);
+            }
+            // 映射没覆盖到（活跃段刚追加）⇒ 落到 pread 路径，保证正确性。
+        }
+        let file = self.open_segment(seg_id)?;
+
+        // **一次 pread 读完整条 entry**（N0 优化，见 DD-087）。
+        //
+        // 旧实现读两次：先读 11 字节头拿到 klen，再读整条。那是**两次 syscall
+        // 加两次分配**，而 `vlen` 本来就从 `ValueRef` 已知，只有 `klen` 未知。
+        //
+        // 做法：多读 `KEY_PREFIX` 字节的 key 前缀。只要 klen ≤ KEY_PREFIX，
+        // 第一次就把整条读全了（我们的基准键是 13 字节，远小于 64）。
+        // key 更长时退回补读一次 —— 正确性不受影响，只是那条路径仍是 2 次读。
+        const KEY_PREFIX: usize = 64;
+        // 4 字节对齐 ⇒ padding 最多 3 字节（`padding_for`）。
+        const PAD_MAX: usize = 3;
+        let want = VLOG_HEADER_SIZE + KEY_PREFIX + len as usize + PAD_MAX;
+        let buf = file.pread(offset, want)?;
+        if buf.len() < VLOG_HEADER_SIZE {
+            return Err(VlogError::Corrupt(format!(
+                "seg {seg_id} off {offset}: entry 头不足（{} 字节）",
+                buf.len()
+            )));
+        }
+        let klen = u16::from_le_bytes([buf[5], buf[6]]) as usize;
+        let vlen = u32::from_le_bytes([buf[7], buf[8], buf[9], buf[10]]) as usize;
+        if vlen as u32 != len {
+            return Err(VlogError::Corrupt(format!(
+                "seg {seg_id} off {offset}: ValueRef.len={len} 与 entry vlen={vlen} 不一致"
+            )));
+        }
+        let total = VLOG_HEADER_SIZE + klen + vlen + padding_for(klen, vlen);
+
+        // 快路径：第一次已经读全；慢路径：key 比前缀长，补读剩余部分。
+        let tail;
+        let entry: &[u8] = if total <= buf.len() {
+            &buf[..total]
+        } else {
+            tail = file.pread_all(offset, total)?;
+            &tail[..]
+        };
+        // CRC + 对齐 + 长度校验
+        let (parsed, already) = self.parse_entry_cached(entry, seg_id, offset, len)?;
+        if parsed.key.len() != klen || parsed.value.len() != vlen {
+            return Err(VlogError::Corrupt(format!(
+                "seg {seg_id} off {offset}: 解析出的 klen/vlen 与头部不符"
+            )));
+        }
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        self.read_bytes.fetch_add(total as u64, Ordering::Relaxed);
+        let value = parsed.value.to_vec();
+        if !already {
+            self.verified.insert(seg_id, offset);
+        }
+        Ok(value)
+    }
+
+    /// 解析 entry：值够大且**已经校验过**就跳过 CRC。
+    ///
+    /// 返回 `(解析结果, 是否本来就已校验)`。
+    fn parse_entry_cached<'a>(
+        &self,
+        entry: &'a [u8],
+        seg_id: u32,
+        offset: u64,
+        len: u32,
+    ) -> Result<(ParsedVlogEntry<'a>, bool), VlogError> {
+        // 小值不查集合：CRC 本身就只要约 10ns，查集合（锁 + 哈希）反而更亏。
+        if len >= SKIP_CRC_MIN_LEN && self.verified.contains(seg_id, offset) {
+            return Ok((parse_entry_verified(entry, 0)?, true));
+        }
+        Ok((parse_entry(entry, 0)?, false))
+    }
+
+    /// 设置已验证集合的容量（0 = 关闭）。必须在开始读之前调用。
+    pub fn set_verified_capacity(&mut self, capacity: usize) {
+        self.verified = VerifiedSet::new(capacity);
+    }
+
+    /// 因已校验而跳过 CRC 的次数。
+    pub fn crc_skipped(&self) -> u64 {
+        self.verified.skipped()
+    }
+
+    /// 已验证集合的条目数。
+    pub fn verified_len(&self) -> usize {
+        self.verified.len()
+    }
+
+    /// 从映射里读一条 entry。返回 `Ok(None)` 表示**映射不够长**（应回退 pread），
+    /// 其余错误照常上抛。
+    fn read_mapped(
+        &self,
+        map: &Arc<dyn MappedBytes>,
+        seg_id: u32,
+        offset: u64,
+        len: u32,
+    ) -> Result<Option<Vec<u8>>, VlogError> {
+        let Ok(off) = usize::try_from(offset) else {
+            return Ok(None);
+        };
+        let Some(hdr) = map.slice(off, VLOG_HEADER_SIZE) else {
+            return Ok(None);
+        };
+        let klen = u16::from_le_bytes([hdr[5], hdr[6]]) as usize;
+        let vlen = u32::from_le_bytes([hdr[7], hdr[8], hdr[9], hdr[10]]) as usize;
+        if vlen as u32 != len {
+            return Err(VlogError::Corrupt(format!(
+                "seg {seg_id} off {offset}: ValueRef.len={len} 与 entry vlen={vlen} 不一致"
+            )));
+        }
+        let total = VLOG_HEADER_SIZE + klen + vlen + padding_for(klen, vlen);
+        let Some(entry) = map.slice(off, total) else {
+            return Ok(None); // 映射短了，回退 pread
+        };
+        let (parsed, already) = self.parse_entry_cached(entry, seg_id, offset, len)?;
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        self.read_bytes.fetch_add(total as u64, Ordering::Relaxed);
+        let value = parsed.value.to_vec();
+        if !already {
+            self.verified.insert(seg_id, offset);
+        }
+        Ok(Some(value))
+    }
+
+    /// 连 key 一起读（GC 扫描用）。
+    pub fn get_entry(&self, seg_id: u32, offset: u64) -> Result<(Vec<u8>, Vec<u8>), VlogError> {
+        let file = self.open_segment(seg_id)?;
+        let header = file.pread(offset, VLOG_HEADER_SIZE)?;
+        if header.len() < VLOG_HEADER_SIZE {
+            return Err(VlogError::Corrupt(format!(
+                "seg {seg_id} off {offset}: entry 头不足"
+            )));
+        }
+        let klen = u16::from_le_bytes([header[5], header[6]]) as usize;
+        let vlen = u32::from_le_bytes([header[7], header[8], header[9], header[10]]) as usize;
+        let total = 4 + 7 + klen + vlen + padding_for(klen, vlen);
+        let buf = file.pread_all(offset, total)?;
+        let parsed = parse_entry(&buf, 0)?;
+        Ok((parsed.key.to_vec(), parsed.value.to_vec()))
+    }
+
+    /// 顺序遍历一个段（GC 的"收集 live offsets"阶段用）。
+    ///
+    /// 返回 `(offset, key, value)` 列表；遇到无法解析的 entry 就停在最后一个
+    /// 完整 entry（与 WAL 的尾部处理一致）。
+    pub fn scan_segment(
+        &self,
+        seg_id: u32,
+        committed_len: u64,
+    ) -> Result<Vec<RawEntry>, VlogError> {
+        let file = self.open_segment(seg_id)?;
+        let mut out = Vec::new();
+        let mut off = 0u64;
+        while off + VLOG_HEADER_SIZE as u64 <= committed_len {
+            let header = match file.pread(off, VLOG_HEADER_SIZE) {
+                Ok(h) if h.len() == VLOG_HEADER_SIZE => h,
+                _ => break,
+            };
+            let klen = u16::from_le_bytes([header[5], header[6]]) as usize;
+            let vlen = u32::from_le_bytes([header[7], header[8], header[9], header[10]]) as usize;
+            let total = (4 + 7 + klen + vlen + padding_for(klen, vlen)) as u64;
+            if off + total > committed_len {
+                break; // 尾部不完整
+            }
+            let buf = match file.pread(off, total as usize) {
+                Ok(b) if b.len() as u64 == total => b,
+                _ => break,
+            };
+            match parse_entry(&buf, 0) {
+                Ok(e) => {
+                    out.push((off, e.key.to_vec(), e.value.to_vec()));
+                    off += total;
+                }
+                Err(_) => break, // CRC 错：后续不可信
+            }
+        }
+        Ok(out)
+    }
+
+    /// 流式扫描：逐条回调，**不把整段读进内存**。
+    ///
+    /// `scan_segment` 会把整段所有 key+value 收进 `Vec`；对 512MB 的段就是
+    /// 512MB 峰值内存，GC 一跑就顶满 RSS（长稳实测 3MB → 331MB）。GC 只需要
+    /// 「逐条判定存活」与「把存活条目搬到新段」，因此改成回调式：峰值内存
+    /// = 单条 entry 大小。
+    ///
+    /// 返回扫描到的条目数。遇到 CRC 错或尾部不完整即停止（与 `scan_segment` 一致）。
+    pub fn scan_segment_streaming<F>(
+        &self,
+        seg_id: u32,
+        committed_len: u64,
+        mut f: F,
+    ) -> Result<u64, VlogError>
+    where
+        F: FnMut(u64, &[u8], &[u8]) -> Result<(), VlogError>,
+    {
+        let file = self.open_segment(seg_id)?;
+        let mut count = 0u64;
+        let mut off = 0u64;
+        while off + VLOG_HEADER_SIZE as u64 <= committed_len {
+            let header = match file.pread(off, VLOG_HEADER_SIZE) {
+                Ok(h) if h.len() == VLOG_HEADER_SIZE => h,
+                _ => break,
+            };
+            let klen = u16::from_le_bytes([header[5], header[6]]) as usize;
+            let vlen = u32::from_le_bytes([header[7], header[8], header[9], header[10]]) as usize;
+            let total = (4 + 7 + klen + vlen + padding_for(klen, vlen)) as u64;
+            if off + total > committed_len {
+                break; // 尾部不完整
+            }
+            let buf = match file.pread(off, total as usize) {
+                Ok(b) if b.len() as u64 == total => b,
+                _ => break,
+            };
+            match parse_entry(&buf, 0) {
+                Ok(e) => {
+                    f(off, e.key, e.value)?;
+                    count += 1;
+                    off += total;
+                }
+                Err(_) => break, // CRC 错：后续不可信
+            }
+        }
+        Ok(count)
+    }
+
+    /// 按已知长度读回单条 entry，返回 `(key, value)`。
+    ///
+    /// GC 分批拷贝用：第一遍流式扫描只留下 `(off, total)` 这类**元数据**，
+    /// 第二遍再按需把存活条目的 value 读进来，峰值内存 = 一批的大小。
+    pub fn read_entry_raw(
+        &self,
+        seg_id: u32,
+        off: u64,
+        total: usize,
+    ) -> Result<(Vec<u8>, Vec<u8>), VlogError> {
+        let file = self.open_segment(seg_id)?;
+        let buf = file.pread(off, total).map_err(VlogError::Io)?;
+        if buf.len() != total {
+            return Err(VlogError::Corrupt(format!(
+                "段 {seg_id} 偏移 {off} 读回 {} 字节，期望 {total}",
+                buf.len()
+            )));
+        }
+        let e = parse_entry(&buf, 0)?;
+        Ok((e.key.to_vec(), e.value.to_vec()))
+    }
+
+    /// 丢掉某个段的缓存句柄（段被删除后调用）。
+    pub fn drop_segment(&self, seg_id: u32) {
+        self.cache
+            // LOCK-ORDER: L5 vlog-read
+            .lock()
+            .expect("vlog cache 锁中毒")
+            .remove(&seg_id);
+        // **映射必须一起清**：段 id 会被 GC 归还并复用（`release_seg_id`），
+        // 若留着旧段的映射，下一个同 id 的新段会读到**旧文件的内容** ——
+        // 实测表现为 `ValueRef.len 与 entry vlen 不一致`（读到垃圾 vlen）。
+        // LOCK-ORDER: L5 vlog-read
+        if let Ok(mut maps) = self.maps.lock() {
+            maps.remove(&seg_id);
+        }
+        // 段 id 会被复用 ⇒ 已验证记录也必须清，否则新段的内容会被误认为已校验。
+        self.verified.drop_segment(seg_id);
+    }
+
+    /// 已缓存的段数（诊断用）。
+    pub fn cached_segments(&self) -> usize {
+        // LOCK-ORDER: L5 vlog-read
+        self.cache.lock().map(|c| c.len()).unwrap_or(0)
+    }
+
+    /// `(读取次数, 读取字节数)`。
+    pub fn stats(&self) -> (u64, u64) {
+        (
+            self.reads.load(Ordering::Relaxed),
+            self.read_bytes.load(Ordering::Relaxed),
+        )
+    }
+
+    /// 取（必要时建立）该段的只读映射；后端不支持时返回 `None`。
+    fn map_of(&self, seg_id: u32) -> Option<Arc<dyn MappedBytes>> {
+        {
+            // LOCK-ORDER: L5 vlog-read
+            let maps = self.maps.lock().expect("vlog maps 锁中毒");
+            if let Some(m) = maps.get(&seg_id) {
+                return Some(Arc::clone(m));
+            }
+        }
+        let file = self.open_segment(seg_id).ok()?;
+        let m = file.map_readonly().ok().flatten()?;
+        // LOCK-ORDER: L5 vlog-read
+        let mut maps = self.maps.lock().expect("vlog maps 锁中毒");
+        // 并发下可能已被别人插入，复用先到的那个。
+        let entry = maps.entry(seg_id).or_insert_with(|| Arc::clone(&m));
+        Some(Arc::clone(entry))
+    }
+
+    fn open_segment(&self, seg_id: u32) -> Result<Arc<dyn UnifiedFile>, VlogError> {
+        {
+            // LOCK-ORDER: L5 vlog-read
+            let cache = self.cache.lock().expect("vlog cache 锁中毒");
+            if let Some(f) = cache.get(&seg_id) {
+                return Ok(Arc::clone(f));
+            }
+        }
+        let path = self.dir.join(segment_file_name(seg_id));
+        let file = match self.io.open(&path, OpenOpts::read_only()) {
+            Ok(f) => f,
+            Err(e) if e.kind == IoErrorKind::NotFound => {
+                return Err(VlogError::SegmentMissing(seg_id))
+            }
+            Err(e) => return Err(VlogError::Io(e)),
+        };
+        let arc: Arc<dyn UnifiedFile> = Arc::from(file);
+        self.cache
+            // LOCK-ORDER: L5 vlog-read
+            .lock()
+            .expect("vlog cache 锁中毒")
+            .insert(seg_id, Arc::clone(&arc));
+        Ok(arc)
+    }
+}
+
+/// 判断一个段文件是否存在（GC 与恢复期校验用）。
+pub fn segment_exists(io: &dyn IoBackend, dir: &Path, seg_id: u32) -> bool {
+    io.exists(&dir.join(segment_file_name(seg_id)))
+}
+
+/// 列出目录下所有段文件（恢复期对账用）。
+pub fn list_segments(io: &dyn IoBackend, dir: &Path) -> Result<Vec<u32>, VlogError> {
+    let mut ids: Vec<u32> = io
+        .list_dir(dir)?
+        .iter()
+        .filter_map(|n| super::segment::parse_segment_file_name(n))
+        .collect();
+    ids.sort_unstable();
+    Ok(ids)
+}
+
+/// 段状态是否允许读（供上层在打开前快速判断）。
+pub fn is_readable_state(state: crate::types::version_edit::SegmentState) -> bool {
+    SegmentPolicy::is_readable(state)
+}

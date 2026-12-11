@@ -1,0 +1,281 @@
+//! **db_bench 兼容**的对比 harness（用于 Ebony ↔ RocksDB+BlobDB 的 KPI 对比）。
+//!
+//! 为什么单独写一个而不是复用 `main.rs` 的 W1~W5：KPI 是**比值**，两边必须跑
+//! **语义相同**的负载。db_bench 的 workload 定义（fillseq / readrandom /
+//! readmissing / seekrandom）是既有事实标准，所以这里逐条照抄它的语义：
+//!
+//! | benchmark | 语义 |
+//! |---|---|
+//! | `fillseq` | key 从 0 递增顺序写入 `--num` 条 |
+//! | `fillrandom` | key 在 `[0, num)` 里随机写入 `--num` 条（W1 的 write_rand） |
+//! | `readrandom` | 从已存在的 `[0, num)` 里随机取 `--reads` 次（命中） |
+//! | `readmissing` | 从 `[num, 2*num)` 里随机取（**必不命中**，用于 W2 的 get_miss P99） |
+//! | `seekrandom` | 随机 seek 到 `[0, num)` 的某个 key，再顺序读 `--seek_nexts` 条（用于 W3 范围扫描） |
+//!
+//! key 格式与 db_bench 一致：`%016d`（16 字节 ASCII 数字）。
+//!
+//! 输出为单行 TSV，便于脚本直接算比值：
+//! `BENCH\t<name>\tops\t<n>\tsecs\t<f>\tops_per_s\t<f>\tp50_us\t<f>\tp99_us\t<f>\tread_bytes\t<n>\twrite_bytes\t<n>`
+//! 其中 read_bytes/write_bytes 取自 `/proc/self/io`（仅 Linux；其他平台记 0）。
+
+use ebony::{Options, DB};
+use std::path::PathBuf;
+use std::time::Instant;
+
+struct Args {
+    db: PathBuf,
+    benchmarks: String,
+    num: u64,
+    reads: u64,
+    value_size: usize,
+    seek_nexts: u64,
+    use_existing_db: bool,
+    // 与 RocksDB 侧配平的引擎参数
+    inline_max: usize,
+    block_size: usize,
+    target_file_size: u64,
+    write_buffer: usize,
+    bloom_bits: u8,
+    vlog_segment: u64,
+    gc_threshold: f64,
+    compression: i32,
+    sync: bool,
+    /// 已验证集合容量（DD-088）：>0 时跳过已校验 entry 的 CRC。默认 0=关闭。
+    vlog_verify: usize,
+}
+
+impl Default for Args {
+    fn default() -> Self {
+        Args {
+            db: PathBuf::from("/tmp/dbcmp"),
+            benchmarks: "fillseq".into(),
+            num: 1_000_000,
+            reads: 100_000,
+            value_size: 4096,
+            seek_nexts: 256,
+            use_existing_db: false,
+            inline_max: 512,
+            block_size: 16 * 1024,
+            target_file_size: 16 * 1024 * 1024,
+            write_buffer: 64 * 1024 * 1024,
+            bloom_bits: 10,
+            vlog_segment: 256 * 1024 * 1024,
+            gc_threshold: 0.20,
+            compression: 0,
+            vlog_verify: 0,
+            sync: false,
+        }
+    }
+}
+
+fn parse_args() -> Args {
+    let mut a = Args::default();
+    let mut it = std::env::args().skip(1);
+    while let Some(k) = it.next() {
+        let mut v = || it.next().unwrap_or_default();
+        match k.as_str() {
+            "--db" => a.db = PathBuf::from(v()),
+            "--benchmarks" => a.benchmarks = v(),
+            "--num" => a.num = v().parse().unwrap_or(a.num),
+            "--reads" => a.reads = v().parse().unwrap_or(a.reads),
+            "--value_size" => a.value_size = v().parse().unwrap_or(a.value_size),
+            "--seek_nexts" => a.seek_nexts = v().parse().unwrap_or(a.seek_nexts),
+            "--use_existing_db" => a.use_existing_db = v().parse::<u8>().unwrap_or(1) != 0,
+            "--inline_max" => a.inline_max = v().parse().unwrap_or(a.inline_max),
+            "--block_size" => a.block_size = v().parse().unwrap_or(a.block_size),
+            "--target_file_size" => a.target_file_size = v().parse().unwrap_or(a.target_file_size),
+            "--write_buffer" => a.write_buffer = v().parse().unwrap_or(a.write_buffer),
+            "--bloom_bits" => a.bloom_bits = v().parse().unwrap_or(a.bloom_bits),
+            "--vlog_segment" => a.vlog_segment = v().parse().unwrap_or(a.vlog_segment),
+            "--gc_threshold" => a.gc_threshold = v().parse().unwrap_or(a.gc_threshold),
+            "--compression" => a.compression = v().parse().unwrap_or(a.compression),
+            "--sync" => a.sync = v().parse::<u8>().unwrap_or(1) != 0,
+            "--vlog_verify" => a.vlog_verify = v().parse().unwrap_or(a.vlog_verify),
+            other => {
+                eprintln!("未知参数: {other}");
+                std::process::exit(2);
+            }
+        }
+    }
+    a
+}
+
+/// 与 db_bench 相同的 16 字节 key（`%016d`）。
+fn key_of(i: u64) -> Vec<u8> {
+    format!("{i:016}").into_bytes()
+}
+
+/// 确定性伪随机（xorshift64*），保证可复现。
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        if n == 0 {
+            0
+        } else {
+            self.next() % n
+        }
+    }
+}
+
+/// 读 `/proc/self/io` 的某个计数（Linux；其他平台返回 0）。
+fn proc_io(field: &str) -> u64 {
+    let Ok(s) = std::fs::read_to_string("/proc/self/io") else {
+        return 0;
+    };
+    for line in s.lines() {
+        if let Some(rest) = line.strip_prefix(field) {
+            return rest.trim_start_matches(':').trim().parse().unwrap_or(0);
+        }
+    }
+    0
+}
+
+fn percentile(mut xs: Vec<u64>, p: f64) -> f64 {
+    if xs.is_empty() {
+        return 0.0;
+    }
+    xs.sort_unstable();
+    let i = (((xs.len() - 1) as f64) * p).round() as usize;
+    xs[i] as f64
+}
+
+fn opts(a: &Args) -> Options {
+    let mut o = Options::new(&a.db);
+    o.write_buffer_bytes = a.write_buffer;
+    o.block_bytes = a.block_size;
+    o.bloom_bits_per_key = a.bloom_bits.max(1);
+    o.inline_max_bytes = a.inline_max;
+    o.vlog_enabled = a.inline_max < a.value_size; // value 超过阈值才需要 vLog
+    o.sync_writes = a.sync;
+    o.target_file_bytes = a.target_file_size;
+    o.vlog_segment_bytes = a.vlog_segment;
+    o.vlog_gc_threshold = a.gc_threshold;
+    o.vlog_gc_min_bytes = 8 * 1024 * 1024;
+    o.io_rate_limit_bytes_per_sec = 0;
+    // 与 RocksDB 的 `--compression_type=none` 配平
+    o.level_compression = vec![a.compression; 8];
+    o.vlog_verify_entries = a.vlog_verify;
+    o
+}
+
+fn main() {
+    let a = parse_args();
+    let value = vec![0x5Au8; a.value_size];
+
+    let w0 = proc_io("write_bytes");
+    let r0 = proc_io("read_bytes");
+    let t0 = Instant::now();
+
+    let (ops, lat) = match a.benchmarks.as_str() {
+        "fillseq" => {
+            // 与 db_bench 的 --use_existing_db=true 对齐：覆写实验（P0，见
+            // docs/plans/2026-12-09-extreme-perf-plan.md M0）第 2、3 遍要复用
+            // 已有库，只有第 1 遍才删库重建。
+            if !a.use_existing_db {
+                let _ = std::fs::remove_dir_all(&a.db);
+            }
+            let db = DB::open(opts(&a)).expect("打开 DB 失败");
+            let mut lat = Vec::with_capacity(a.num as usize);
+            for i in 0..a.num {
+                let k = key_of(i);
+                let s = Instant::now();
+                db.put(&k, &value).expect("put 失败");
+                lat.push(s.elapsed().as_nanos() as u64);
+            }
+            db.flush().expect("flush 失败");
+            // close() 会再 flush + fsync（DD-064）：让 /proc/self/io 的 write_bytes
+            // 包含真正落盘的量，才能和 db_bench（退出时关库）的 WA 口径对齐。
+            db.close().expect("close 失败");
+            (a.num, lat)
+        }
+        "fillrandom" => {
+            if !a.use_existing_db {
+                let _ = std::fs::remove_dir_all(&a.db);
+            }
+            let db = DB::open(opts(&a)).expect("打开 DB 失败");
+            let mut rng = Rng(0xA5A5_5A5A_C3C3_3C3C);
+            let mut lat = Vec::with_capacity(a.num as usize);
+            for _ in 0..a.num {
+                let k = key_of(rng.below(a.num));
+                let s = Instant::now();
+                db.put(&k, &value).expect("put 失败");
+                lat.push(s.elapsed().as_nanos() as u64);
+            }
+            db.flush().expect("flush 失败");
+            // close() 会再 flush + fsync（DD-064）：让 /proc/self/io 的 write_bytes
+            // 包含真正落盘的量，才能和 db_bench（退出时关库）的 WA 口径对齐。
+            db.close().expect("close 失败");
+            (a.num, lat)
+        }
+        "readrandom" | "readmissing" => {
+            assert!(a.use_existing_db, "读测试需要 --use_existing_db 1");
+            let db = DB::open(opts(&a)).expect("打开 DB 失败");
+            let mut rng = Rng(0xDEAD_BEEF_1234_5678);
+            let mut lat = Vec::with_capacity(a.reads as usize);
+            let mut hit = 0u64;
+            for _ in 0..a.reads {
+                // readmissing：从 [num, 2*num) 取，必不命中
+                let idx = if a.benchmarks == "readmissing" {
+                    a.num + rng.below(a.num)
+                } else {
+                    rng.below(a.num)
+                };
+                let k = key_of(idx);
+                let s = Instant::now();
+                let got = db.get(&k).expect("get 失败");
+                lat.push(s.elapsed().as_nanos() as u64);
+                if got.is_some() {
+                    hit += 1;
+                }
+            }
+            eprintln!("# 命中 {hit}/{}", a.reads);
+            (a.reads, lat)
+        }
+        "seekrandom" => {
+            assert!(a.use_existing_db, "读测试需要 --use_existing_db 1");
+            let db = DB::open(opts(&a)).expect("打开 DB 失败");
+            let mut rng = Rng(0x1234_5678_9ABC_DEF0);
+            let mut lat = Vec::with_capacity(a.reads as usize);
+            let mut got = 0u64;
+            for _ in 0..a.reads {
+                let start = rng.below(a.num);
+                let s = Instant::now();
+                // 顺序读 seek_nexts 条：用 scan_range 表达"从某 key 起的一段"
+                let lo = key_of(start);
+                let hi = key_of((start + a.seek_nexts).min(a.num));
+                let rows = db.scan_range(&lo, &hi).expect("scan_range 失败");
+                got += rows.len() as u64;
+                lat.push(s.elapsed().as_nanos() as u64);
+            }
+            eprintln!("# 扫描到 {got} 条（目标 {}）", a.reads * a.seek_nexts);
+            (a.reads, lat)
+        }
+        other => {
+            eprintln!("不支持的 benchmark: {other}");
+            std::process::exit(2);
+        }
+    };
+
+    let secs = t0.elapsed().as_secs_f64().max(1e-9);
+    let w1 = proc_io("write_bytes");
+    let r1 = proc_io("read_bytes");
+    println!(
+        "BENCH\t{}\tops\t{}\tsecs\t{:.3}\tops_per_s\t{:.0}\tp50_us\t{:.1}\tp99_us\t{:.1}\tread_bytes\t{}\twrite_bytes\t{}",
+        a.benchmarks,
+        ops,
+        secs,
+        ops as f64 / secs,
+        percentile(lat.clone(), 0.50) / 1000.0,
+        percentile(lat, 0.99) / 1000.0,
+        r1.saturating_sub(r0),
+        w1.saturating_sub(w0),
+    );
+}

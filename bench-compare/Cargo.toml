@@ -1,0 +1,16 @@
+[package]
+name = "bench-compare"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+publish = false
+description = "Ebony W1~W5 端到端 KPI harness（11 篇 §9）"
+
+[dependencies]
+# 合并为单 crate 后，harness 只依赖 `ebony`；`fault-inject` 提供 `io::FaultyFs`
+# 用于**独立于引擎内部计数**的 IO 字节对账（10 篇 224）。
+ebony = { path = "../ebony", features = ["fault-inject"] }
+
+# M5 后续：与纯 Rust LevelDB（rusty-leveldb）对比的基准二进制 ldb 用。
+[dependencies.rusty-leveldb]
+version = "1"

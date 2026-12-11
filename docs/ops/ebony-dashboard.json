@@ -1,0 +1,54 @@
+{
+  "title": "Ebony",
+  "uid": "ebony-main",
+  "schemaVersion": 39,
+  "refresh": "10s",
+  "panels": [
+    {
+      "id": 1,
+      "title": "写吞吐与写放大",
+      "description": "端到端写放大 = (flush + compaction + vLog + GC 搬移) / 用户逻辑字节（DD-040）",
+      "targets": [
+        { "expr": "rate(ebony_bytes_written_total[1m])", "legendFormat": "用户逻辑字节/s" },
+        { "expr": "rate(ebony_flush_output_bytes_total[1m])", "legendFormat": "flush 写出/s" },
+        { "expr": "rate(ebony_compaction_output_bytes_total[1m])", "legendFormat": "compaction 写出/s" },
+        { "expr": "rate(ebony_vlog_write_bytes_total[1m])", "legendFormat": "vLog 追加/s" }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "读路径",
+      "description": "点查探测层数中位数应 ≤ 2（07 篇 §11）；命中率低说明 bloom 或缓存配置有问题",
+      "targets": [
+        { "expr": "rate(ebony_gets_total[1m])", "legendFormat": "点查/s" },
+        { "expr": "ebony_get_levels_probed_median", "legendFormat": "探测层数中位数" },
+        {
+          "expr": "rate(ebony_block_cache_hits_total[1m]) / clamp_min(rate(ebony_block_cache_hits_total[1m]) + rate(ebony_block_cache_misses_total[1m]), 0.000001)",
+          "legendFormat": "block cache 命中率"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "层级与停顿",
+      "description": "L0 逼近 l0_stop_files 时应看到 stall；stop 计数非零说明写入被拒绝过（DD-058）",
+      "targets": [
+        { "expr": "ebony_l0_files", "legendFormat": "L0 文件数" },
+        { "expr": "rate(ebony_stall_slow_total[1m])", "legendFormat": "slow 水位/s" },
+        { "expr": "rate(ebony_stall_stop_total[1m])", "legendFormat": "stop 水位/s" },
+        { "expr": "ebony_live_versions", "legendFormat": "存活 Version" }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "vLog 与 GC",
+      "description": "垃圾字节应随 GC 收敛；live_error 长期非零说明计量在漂移（DD-059）",
+      "targets": [
+        { "expr": "ebony_vlog_live_bytes", "legendFormat": "存活字节" },
+        { "expr": "ebony_vlog_garbage_bytes", "legendFormat": "垃圾字节" },
+        { "expr": "rate(ebony_vlog_gc_moved_bytes_total[1m])", "legendFormat": "GC 搬移/s" },
+        { "expr": "rate(ebony_vlog_live_error_bytes_total[1m])", "legendFormat": "计量偏差/s" }
+      ]
+    }
+  ]
+}

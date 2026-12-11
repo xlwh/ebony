@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = ["ebony", "bench-compare"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+# 1.80：aarch64 的 `__crc32cd`/`__crc32cb` 内建函数自 1.80 稳定（DD-086）。
+# 若不抬高，在 1.75 上编 aarch64 目标会直接失败 —— 那比抬 MSRV 更糟。
+rust-version = "1.80"
+license = "MIT OR Apache-2.0"
+
+[profile.release]
+debug = 1
+
+[profile.bench]
+debug = 1

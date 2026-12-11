@@ -1,0 +1,57 @@
+# Ebony 锁序（12 篇 §11 第 6 项）
+
+## 并发模型（M0 多语言改造后）
+
+`DB` 是**读侧并发 + 写侧单写者**：
+
+```text
+DB { core: RwLock<Core>, dir: PathBuf }
+     ├── 读（get / multi_get / scan / scan_range / 各类统计）→ core.read()  ⇒ 多读并发
+     └── 写（put / delete / write / flush / compact_range / gc_once）→ core.write() ⇒ 串行
+```
+
+**为什么不用一把全局 `Mutex`**：那会把读也串起来，`scan` 持锁期间所有读阻塞。
+`ebony/tests/concurrency.rs::long_scan_does_not_block_point_reads` 就是这条的守卫
+—— 把 `DB::r()` 改成也取写锁，该用例立刻失败（已验证过）。
+
+写锁是**短临界区**（写入 12.8µs 级，见 `docs/bench/2026-12-09-rocksdb-comparison.md`）。
+`Core` 内部还有若干**局部锁**（缓存、限速器、缓冲池），都只包住一次容器访问。
+
+即便如此，仍显式规定层级：**只允许从低层号向高层号获取**，反向获取即死锁风险。
+每个真实加锁调用都在上一行用 `// LOCK-ORDER: L<n> <名字>` 标注，
+`ebony/tests/api_contract.rs::lock_order_is_annotated_and_monotonic` 会校验
+「标注完整」+「同一函数内层号非递减」。
+
+> **注意**：该扫描器按字面量识别加锁调用。因此注释与文档里不要写出该调用的字面
+> 形式，否则会被误判为未标注站点（这个坑已经踩过一次）。需要提到它时用
+> "加锁调用"指代，或把加锁收拢到一个改名后的辅助函数里
+> （`TableCache::acquire` 就是这么做的：全文件只剩一处真实加锁站点）。
+
+| 层号 | 名字 | 位置 | 说明 |
+|---|---|---|---|
+| L0 | `faulty-config` | `ebony/src/io/faulty.rs` | 故障注入配置/文件表（仅测试构建启用） |
+| L1 | `buf-pool` | `ebony/src/io/buf_pool.rs` | 对齐缓冲池的分桶空闲表 |
+| L2 | `db-core` | `ebony/src/db.rs` | `DB` 的 `RwLock<Core>`（写锁串行、读锁共享） |
+| L3 | `table-cache` | `ebony/src/lsm/cache.rs` | `TableCache` 的句柄 LRU（内部 `Mutex`） |
+| L4 | `block-cache` | `ebony/src/lsm/cache.rs` | `BlockCache` 的分片 LRU |
+| L5 | `vlog-read` | `ebony/src/vlog/reader.rs` | vLog 段句柄缓存与读计数 |
+| L6 | `rate-limit` | `ebony/src/io/rate_limit.rs` | 令牌桶 |
+| L7 | `uring` | `ebony/src/io/uring.rs` | io_uring 提交/完成队列 |
+| L9 | `test-sink` | `*/mod tests` 内的计数器 | 测试专用，不参与生产路径 |
+
+嵌套关系（低 → 高）：`db-core` → `table-cache` → `block-cache`；
+`db-core` → `vlog-read`；`db-core` → `rate-limit`。
+
+## 临界区纪律
+
+- 临界区内**不得做 IO、不得调用外部闭包**。典型正例：`TableCache::get` 未命中时
+  **先放锁做 open**，再重新加锁双检插入（否则会出现"持锁 fsync"这类长临界区）。
+- **两把锁不嵌套**：`TableCache::remove` 先放 `table-cache` 锁，再拿 `block-cache`
+  锁清块 —— 严格分离，因此不存在 L3 → L4 的实际嵌套路径。
+- 锁中毒不 `unwrap`：`DB` 用 `into_inner()` 继续服务（数据在磁盘上，重启可恢复；
+  把库变成"永久不可用"比继续服务更糟），`TableCache` 返回 `Corrupt` 错误。
+
+## 变更纪律
+
+新增加锁必须：① 在本文档登记层级；② 在站点上一行加 `// LOCK-ORDER: L<n> <名字>`；
+③ 临界区内不得做 IO 或调用外部闭包；④ 优先收拢到单一辅助函数（减少站点数）。
