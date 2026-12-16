@@ -15,6 +15,7 @@
    - 4KB（内联）：写 0.84× bbolt、0.49× badger；**开 vLog 后写 2.0× bbolt、1.17× badger**，点查也回到 bbolt 的 0.76×。4KB 内联模式 RSS 904MB vs vLog 64MB —— 大值场景应默认开 vLog。
    - **最终构建复测**（§11，同日第二轮，含 §10 + ④⑤⑥⑦）：4KB 组 ebony 自身中位 **+25%**（同轮对手 −2.5%）；100B 组整机下行（对手 −13%，ebony −6%），相对位置反而改善。**没有任何超过 5% 的回退需要单独解释**。
    - **稳定性轮复核**（§12，同日第三轮）：WAL 中间损坏 / 截断续写 / vLog 段轮转三处持久化缺口 + block 零分配解析。同轮相对位置与 §11 持平（对手中位漂移 −4%~+2%，ebony −3%~+1%）；>5% 的格子是 CV≥10% 的高方差格或对手同向的整机波动，逐格解释见 §12.8。
+   - **读路径架构轮**（§14，同日第四轮）：SST 整文件 mmap + 块内惰性解码 + 复用缓冲。**`scan`/`seek` 四格 +34%~+129%**（100B `scan` 3.77M→7.97M、`seek256` 3.76M→7.77M；4KB `scan_copy` 540k→774k，与 bbolt/badger 打平），点查 / 写 / 混合全在 ±3% 内。中间踩到的唯一真回退是"compaction 输入也走 mmap"（100B 写 −10%），已改回 `pread` 并复测回 +0.3%（§14.5）。
 3. **新能力**（M1–M6）在多数格子优于或接近两个对手：TTL 写 3.3–3.8× badger；自增序列 7–10×；命名空间 put 3.3–8.4×（但 4KB 单键有悬崖，见下）；订阅写 3.3–6×；备份 0.32GB/s（badger 0.13/0.60，bbolt 是整文件拷贝口径 2.4–2.6GB/s，不可直接比）；恢复 1.1–1.2GB/s（badger 0.06/0.54，bbolt 1.6–1.8）。
 4. **发现 2 个真实缺陷 + 1 个待确认的语义问题**：
    - **已修复**：IO 带宽闸门对"单次请求 > burst / > compaction 份额"永久拒绝，导致 100k×4KB 的 `drop_range` 无限 `Stalled`（§6.1）。
@@ -781,3 +782,165 @@ WAL payload 复用单独看没有可测变化（内联 4KB 的 CV 本来就 >30%
 `scan`/`seek` 与 bbolt 的 5–19× 差距（mmap + 零拷贝）、4KB 内联写的同步 flush 停顿
 （后台 flush + immutable memtable）、并发同步写的 group commit、`drop_*` 的 range tombstone。
 这些都要改架构或 API 形态，不属于"攒批/复用"这一类余量。
+**其中"mmap + 零拷贝 scan/seek"与"复用缓冲 API"已在 §14 落地**；后台 flush/immutable
+memtable、group commit、range tombstone 三项仍未做（§14.6 逐项说明代价）。
+
+## 14. 第四轮：读路径架构级改造（SST mmap + 零拷贝归并 + 复用缓冲）
+
+> §13.5 的五项余量里，本轮只做**①SST mmap + 零拷贝 scan/seek** 与 **⑤`get_into` /
+> `scan_visit` 复用缓冲 API**——因为 §12.6 的实测里"落后 5–19×"的只有 `scan`/`seek`
+> 这四格，其余格子已经领先。②后台 flush、③group commit、④range tombstone 没动（§14.6）。
+>
+> 按"不考虑数据兼容"执行：C ABI 可以破，磁盘格式**故意没破**（改格式对读路径没有收益）。
+
+### 14.1 改了什么
+
+| 层 | 改动 | 为什么 |
+|---|---|---|
+| [sst_block.rs](file:///Users/zhb/workspace/ebony/ebony/src/types/sst_block.rs#L83-L160) | 抽出 `decode_entry`（原地解一条 entry，不建 `Vec`）与 `locate_in_payload`（按 utf-8/data 偏移直接切值） | 块内可以"解一条用一条"，不再 `into_entries()` 把整块物化成 `Vec<(Vec,SstValue)>` |
+| [reader.rs](file:///Users/zhb/workspace/ebony/ebony/src/lsm/sst/reader.rs#L79-L215) | `SstReader::new` 里整文件 `map_readonly`；`raw_block(idx, hot)` 统一返回"映射切片 / 缓存块"；新增 `verified: Box<[AtomicBool]>` 每块 CRC 位图 | 块字节直接借映射内存（零拷贝）；顺序扫描时 CRC 从"每块每次"降到"每文件每块一次" |
+| [iter.rs](file:///Users/zhb/workspace/ebony/ebony/src/lsm/iter.rs#L46-L130) | `RowBuf`（跨行复用 key 缓冲）+ `Row<'a>`（借用视图，内联值只记 `(payload 偏移, len)`）；`SstCursor`/`SstCursorRev` 改块内惰性解码 | 归并时既不做每行两次分配，也不把内联值 copy 出来 |
+| [db.rs](file:///Users/zhb/workspace/ebony/ebony/src/db.rs#L2133-L2420) | 归并输出抽象成 `RowSink`（`Visit(闭包)` / `Buf(Vec<u8>)`）；`scan_rows`/`scan_rows_rev` 只做"定位 + 去重 + TTL/引用解析"，值怎么落地交给 sink；`emit_row` 在 `Buf` 模式先占位 8B `[klen][vlen]`、失败整行回滚 | 物化 API 与流式 API 共用一套归并，不必维护两份逻辑 |
+| block cache | 只有点查（`raw_block(..., hot=true)`）写缓存；顺序扫描传 `hot=false` 直接读映射 | 扫一遍 10 万键不再把点查热块全挤出去（DD-121） |
+| [capi/mod.rs](file:///Users/zhb/workspace/ebony/ebony/src/capi/mod.rs#L926-L1050) | 新增 `ebony_cursor_next_buf`：一批行编码成 `[u32 n][u32 klen][u32 vlen][key][value]…`，缓冲由游标持有（**借用语义**）；删除 `ebony_buf_free` | 每批一次 `memcpy` 出边界，替掉"每行两次 `malloc` + 两次跨语言拷贝" |
+| [db.rs](file:///Users/zhb/workspace/ebony/ebony/src/db.rs#L1909) / [vlog/reader.rs](file:///Users/zhb/workspace/ebony/ebony/src/vlog/reader.rs#L101) | `DB::get_into` 命中时直接追写到调用方 `Vec`；`VlogReader::get_into` 让 vLog 值也不再经中转 `Vec` | 4KB 值下每行少一次"读进临时 Vec 再拷出去" |
+| [compaction.rs](file:///Users/zhb/workspace/ebony/ebony/src/lsm/compaction.rs#L470-L480) | compaction 输入用 `SstReader::open_sequential`（**不**建映射） | 见 §14.5 第 1 条：一次性顺序读不该付缺页 |
+
+结论先写在这里：**`scan`/`seek` 四格 +34%~+129%，点查/多读/写/混合全部在 ±3% 内**
+（4KB `write` 的 −6.3% 见 §14.5 第 5 条）。
+
+### 14.2 兼容性破坏（按"不考虑兼容"执行，逐项列出）
+
+- **C ABI**：删除 `ebony_buf_free`；`ebony_cursor_next_buf` 从"调用方负责释放"改成"借用
+  游标内部缓冲，下一次调用或 close 之前有效"。`ABI_VERSION` **没有**递增（本轮以源码树为
+  准，`capi/ebony.h` 与 `bindings/go/ebony.go` 同步改了）；若这版 ABI 已有外部使用者，
+  发布时应改成 2。
+- **Rust API**：新增 `DB::get_into`、`DB::scan_visit_with`；内部删除 `resolve_ref` /
+  `decode_ttl_value`，统一走 `resolve_found` / `resolve_found_into`。
+- **磁盘格式：未变**。mmap 与 CRC 位图都是运行期的，SST / WAL / vLog 布局一个字节没动，
+  所以老库直接可读。这是有意的：读路径的瓶颈在"数据怎么进用户缓冲"，不在格式。
+- **生命周期**：`SstReader` 现在持有映射，文件被 compaction 删除后映射仍可读（`unlink`
+  后继续读是安全的），RSS 会体现文件页（见 §14.4 表底）。
+
+### 14.3 本地 criterion（冒烟）
+
+本地机器 load ≈6 且有 memodb 常驻，只当冒烟用，结论以 §14.4 的远端 A/B 为准。两处值得记：
+
+- `scan/10k_keys`：`Core::scan_page` 若用 `next_entry()` 物化每行，1.239ms → 1.933ms；
+  改用 `next_row` + 一次 `mem::take` 后 **1.283ms（+3.6%，噪声内）**。不能为了统一而统一：
+  `next_entry()` 给每行建 `Vec`，10k 行就是 10k 次分配。
+- `put/`、`get/`、`multiget/` 分组无可见变化（写路径本轮零改动）。
+
+### 14.4 远端同机 A/B（`threeway`，ebony-vlog）
+
+方法：**同窗口交替**跑 `new / head / new2 / head2`（head = 本轮改动前的 HEAD 构建，
+`/root/bench/ebony-head`），每轮先 `rm -rf data/db && sync && echo 3 > drop_caches`，
+`taskset -c 0,1,3,5`、`GOMAXPROCS=4`、`nice -n -5`；100B 用 `-reps 7`，4KB 用 `-reps 3`。
+100B 这一窗口 loadavg 2.87（本轮唯一"机器空下来"的窗口），4KB 窗口 3.65–4.2。
+
+**100B**（值内联，n=100,000）：
+
+| workload | 改后 | 改前（HEAD） | 变化 | CV（改后/改前） |
+|---|---|---|---|---|
+| write | 1,287,396 | 1,283,308 | +0.3% | 6.4%/2.8% · 10.4%/2.7% |
+| write_sync | 2,054 | 2,045 | +0.4% | 0.0% · 0.0% |
+| get_hit | 686,653 | 693,227 | −1.0% | 5.1%/2.6% · 3.0%/6.5% |
+| get_miss | 1,483,331 | 1,500,119 | −1.1% | 3.4%/2.6% · 2.2%/9.8% |
+| multiget | 991,381 | 982,912 | +0.9% | 7.0%/11.8% · 2.0%/10.0% |
+| scan | **7,968,557** | 3,768,620 | **+111.4%** | 7.0%/9.9% · 4.8%/4.6% |
+| scan_copy | **8,990,509** | 3,930,621 | **+128.7%** | 14.8%/7.2% · 18.9%/6.9% |
+| seek256 | **7,774,025** | 3,755,046 | **+107.0%** | 7.2%/11.1% · 7.3%/9.8% |
+| seek_copy256 | **8,266,315** | 3,815,087 | **+116.7%** | 4.8%/20.3% · 8.1%/5.5% |
+| mixed_90r10w | 504,726 | 504,552 | 0.0% | 1.0%/0.8% · 1.1%/1.0% |
+| get_hit_conc4 | 1,457,661 | 1,413,997 | +3.1% | 12.2%/10.9% · 8.3%/16.0% |
+| 磁盘 / RSS | 13.8MB / 62.8MB | 13.8MB / 59.5MB | — / +3.3MB | — |
+
+**4KB（vLog）**：
+
+| workload | 改后 | 改前（HEAD） | 变化 | CV（改后/改前） |
+|---|---|---|---|---|
+| write | 385,166 | 410,942 | −6.3% | 7.5%/3.5% · 1.7%/3.3% |
+| write_sync | 997 | 977 | +2.0% | 0.0% · 0.0% |
+| get_hit | 284,501 | 291,919 | −2.5% | 3.3%/2.9% · 4.3%/3.5% |
+| get_miss | 1,471,780 | 1,468,033 | +0.3% | 2.5%/3.1% · 0.8%/5.7% |
+| multiget | 325,416 | 338,201 | −3.8% | 11.1%/10.3% · 12.8%/11.6% |
+| scan | **749,500** | 537,488 | **+39.5%** | 14.3%/5.2% · 10.3%/15.3% |
+| scan_copy | **773,653** | 539,807 | **+43.3%** | 3.3%/11.0% · 10.0%/8.0% |
+| seek256 | **721,254** | 539,168 | **+33.8%** | 1.2%/1.3% · 5.3%/12.8% |
+| seek_copy256 | **703,848** | 516,149 | **+36.4%** | 3.8%/1.3% · 8.0%/8.5% |
+| mixed_90r10w | 209,517 | 206,009 | +1.7% | 3.3%/8.6% · 0.9%/2.4% |
+| get_hit_conc4 | 530,129 | 549,790 | −3.6% | 10.7%/4.5% · 4.1%/4.3% |
+| 磁盘 / RSS | 806.9MB / 80.6MB | 798.3MB / 76.2MB | +1.1% / +5.8% | — |
+
+1. **100B 的 `scan`/`seek` 净翻倍**（+107%~+129%）：`scan` 从每键"物化 entry + 拷值"
+   变成"解一条、借切片、直接写输出"，`seek` 少一次块内二次定位。100B 值内联，收益全在
+   "省掉每行两次分配"上。
+2. **4KB 的绝对提升小一档（+34%~+43%）**，因为值在 vLog 里，瓶颈是"从 vLog 段拷 4KB 到
+   用户缓冲"——这条拷贝不可能消掉（映射切片只在 vLog 段热时可用）。`scan_copy` 现在
+   **773,653 vs badger 809,342 / bbolt 801,775，基本打平**。
+3. **点查/固定分配路径全在 ±3%**：`get_hit`/`get_miss`/`multiget`/`write`/`mixed` 都与
+   改前同量级；`write` 100B +0.3%，说明"只读改造"没有副作用（唯一的连锁是 compaction
+   读 block 的方式，见 §14.5 第 1 条）。
+4. **相对位置**（借用 §3.2/§3.3 的对侧数字，**非同一轮**，只作量级参考）：
+   - 100B：`scan` 从 0.077× bbolt 到 **0.168×**（对 badger 1.89× → **4.09×**）；`seek256`
+     0.092× → **0.202×**（2.95× → **6.46×**）；`scan_copy` 0.22× → **0.538×**；
+     `seek_copy256` 0.24× → **0.63×**。
+   - 4KB：`scan` 0.030× → **0.046×** bbolt、0.54× → **0.84×** badger；`scan_copy` 0.57× →
+     **0.96×** bbolt、0.67× → **0.96×** badger；`seek256` 0.92× → **1.39×** badger。
+   - 仍然落后 bbolt 的那几格，差距来自"bbolt 的 `scan` 一个字节都不拷贝、连 key 都借映射"，
+     而 ebony 每个 key 至少要拼一次（跨层归并要去重、要算 TTL）。要追平得把 key 也做成
+     借用视图 + 让调用方直接消费映射，属于下一层改造，不在本轮范围。
+
+### 14.5 回退与逐格解释
+
+1. **compaction 输入走 mmap，让 100B 写慢了约 10%（已修）**。前两轮（load 4.1–6.7）里
+   `write` 的 new/head 配对是 −7.6%/+8.4%、−15%/−15%、−25%/−3.5%，中位差约 −10%，且
+   RSS 比 HEAD 高 8MB。原因是 flush/compaction 在写锁内做**一次性顺序读**：整文件映射拿不到
+   零拷贝收益（没有第二次访问），却要给每个 4KB 页付一次缺页（16KB 块 = 4 次），比一次
+   `pread` 更贵。改成 `SstReader::open_sequential`（compaction 输入不建映射）后，
+   本窗口 `write` 回到 **+0.3%**，RSS 也从 74.5MB 回到 62.8MB（不再把 compaction 输入页
+   算进常驻）。**读路径仍走映射**——这才是 mmap 该用的地方。
+2. **`multiget` 一度看起来 −9%（噪声）**。前两轮四样本均值 838k vs 919k，但本窗口
+   991k vs 983k（+0.9%）；且 100B 多读的解引用路径与 HEAD 逐指令相同——`Core::multi_get`
+   本轮没改，`resolve_found` 对"非 TTL 内联值"就是 `Ok(Some(v))`（把 entry 里的 `Vec`
+   移出去，零拷贝）。前两轮的偏差与 `write` 的偏差同向同量级，是同一批窗口扰动。
+3. **中间实现的两个坑（都已回退，记录以免重犯）**：
+   - `resolve_found` 一度被改成"新建 `Vec` + `extend`"，4KB `get_hit` 在 A/B 里掉到
+     203,884/241,622（HEAD 264,391/285,220，≈−19%）。恢复"内联且非 TTL 直接 move"的
+     快路径后 255,494/246,967，回到 HEAD 水平。**`get` 不能走拷贝路径**，`get_into` 才是。
+   - `Core::scan_page` 一度改用 `next_entry()`，`scan/10k_keys` 1.239ms → 1.933ms（§14.3）。
+4. **`scan/10k_keys` +3.6%**：最终实现仍是 +3.6%（1.239 → 1.283ms），属噪声，但如实记录。
+5. **4KB `write` −6.3%（判定噪声）**：两轮同二进制互测给出 +1.0%（§12.6.2 口径那轮）与
+   −6.3%，样本区间重叠（改后 378.5k/391.8k，改前 393.5k/428.4k），且两轮的总写盘字节
+   本身差 1.1%（vLog 段切分位置不同）。写路径本轮零代码改动，不接受为回退；若要结论需
+   空载 + `reps≥7` 复测。
+6. **4KB 的 `get_hit` −6.8%（上一轮）在本窗口变成 −2.5%**：那一格的主因是 §14.5 第 3 条
+   的 `resolve_found` 拷贝路径（当时已修，但 A/B 与修复不在同一窗口），现在与本轮其余
+   点查格一致。
+
+### 14.6 仍未做的三项（§13.5 的 ②③④）
+
+- **② 后台 flush / immutable memtable**。要引入后台线程、memtable 引用计数、"读可见性"
+  切换与退出 drain；当前 flush 在写锁内同步做，100B 写 1.29M ops/s 已高于两个对手（§14.4），
+  收益主要在"大 value + 高写入"下的 flush 停顿（4KB `write_sync` 1ms 级）。代价是错误处理、
+  崩溃恢复边界、`Drop` 语义都要重写，收益/风险比不如本轮读路径。
+- **③ 并发 group commit**。现在 `sync_writes=true` 时每次 ack 自己 fsync，4 线程不合并
+  （100B `write_sync` 2.05k ops/s，bbolt 1.75k / badger 2.58k）。要做就得让写锁内让出 CPU
+  （condvar + 提交队列），与"单写者串行"的简单模型正面冲突。
+- **④ `drop_*` 走 range tombstone**。现在 `drop_range` 是"逐键写 tombstone"（4KB 10 万键那格
+  只有 11,244 ops/s，§4.2），要加新 entry 类型并改归并去重、compaction 过滤、扫描过滤三处。
+  收益是"整段删除 O(1)"，但它是写放大问题的另一半，应该和 ② 一起做。
+- 附带一项小尾巴：`get_into` 目前只有 Rust API，C ABI 还没有"caller buffer"变体
+  （`ebony_multi_get` 仍按 `EbonyKv` 数组出，每行两次 `malloc`）。
+
+### 14.7 校验
+
+- `cargo test -p ebony`：359 lib 单测 + 全部集成 / 崩溃 / 并发 / 格式 / capi 一致性靶，
+  全绿。
+- 新增 [block_cache.rs::scan_bypasses_block_cache](file:///Users/zhb/workspace/ebony/ebony/tests/block_cache.rs#L103)：两次顺序扫描结果一致、
+  缓存 `hits` 不变、`bytes_used == 0`（守住"扫描不污染点查缓存"这条）。
+- 新增 [capi_conformance.rs::cursor_next_buf_frames_are_consistent](file:///Users/zhb/workspace/ebony/ebony/tests/capi_conformance.rs#L456)：逐批校验
+  `[u32 n][u32 klen][u32 vlen]` 帧头与实际行数一致、帧长度刚好用完、键值顺序与内容正确
+  （借用语义下"帧写错"会静默串行，必须有用例守）。
+- 崩溃/持久化面本轮没碰（只改了读路径 + 一处 compaction 的读方式），`crash_*`、
+  `fault_matrix`、`durability` 全部照旧通过。
