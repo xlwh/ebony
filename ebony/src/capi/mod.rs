@@ -19,7 +19,7 @@
 //!
 //! FFI 调用开销典型 50–200ns/次。点查命中 9.7µs 时占比 1–2% 无所谓，但**负查询
 //! 只有 0.7µs**，逐条调用的开销占 15–30%。所以本层提供 `ebony_write_batch` /
-//! `ebony_multi_get` / `ebony_cursor_next_n`，**并且刻意不提供"逐条批量循环"的
+//! `ebony_multi_get` / `ebony_cursor_next_buf`，**并且刻意不提供"逐条批量循环"的
 //! 便利函数** —— 避免调用方顺手写成 `for k in keys { get(k) }`。
 //!
 //! # 线程安全
@@ -101,6 +101,8 @@ pub struct EbonyCursor {
     at: Option<Vec<u8>>,
     /// 反向游标（`ebony_cursor_new_v2` 的 `reverse != 0`）。
     reverse: bool,
+    /// 批量输出的复用缓冲（借用给 C，见 [`ebony_cursor_next_buf`]）。
+    buf: Vec<u8>,
     done: bool,
 }
 
@@ -776,6 +778,7 @@ unsafe fn make_cursor(
             after: None,
             at: None,
             reverse,
+            buf: Vec::new(),
             done: false,
         })))
     });
@@ -834,6 +837,7 @@ pub unsafe extern "C" fn ebony_cursor_seek(
 /// 取下一批（最多 `n` 条）。`*out_n == 0` 表示已扫完。
 ///
 /// `*out_kvs` 由 Rust 分配，必须用 [`ebony_kv_array_free`] 归还。
+/// 新代码优先用 [`ebony_cursor_next_buf`]（每批一次拷贝）；本函数保留给既有绑定。
 ///
 /// # Safety
 ///
@@ -909,6 +913,95 @@ pub unsafe extern "C" fn ebony_cursor_next_n(
         // SAFETY: 调用方契约保证出参可写。
         unsafe {
             *out_kvs = Box::into_raw(arr) as *mut EbonyKv;
+            *out_n = count;
+        }
+        Ok(())
+    });
+    match r {
+        Ok(()) => 0,
+        Err(c) => c,
+    }
+}
+
+/// 取下一批（最多 `n` 条），**序列化成一段连续字节**返回。
+///
+/// 布局（小端）：`[u32 n_rows]` + 每行 `[u32 klen][u32 vlen][key…][value…]`，
+/// `*out_n` 是行数，`*out_len` 是字节数；`*out_len == 0` 表示已扫完。
+///
+/// **缓冲归游标所有（借用语义）**：`*out_buf` 指到游标内部可复用的 `Vec`，
+/// 只在**下一次对本游标调用**或 `ebony_cursor_close` 之前有效，调用方不要 free。
+/// 这样每批省掉"分配 + 扩容 + 收缩 + 释放"，4KB 值下每行少两次 memcpy。
+///
+/// 为什么是"一整段"而不是 KV 数组：数组形态要求每行两次 `malloc`、调用方再逐项
+/// 拷贝（每行两次跨语言 memcpy），100B 值下光这一项就吃掉一半扫描吞吐。
+///
+/// # Safety
+///
+/// `cur` 有效（且其 `db` 仍有效）；`out_buf`/`out_len`/`out_n` 可写。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_cursor_next_buf(
+    cur: *mut EbonyCursor,
+    n: usize,
+    out_buf: *mut *mut u8,
+    out_len: *mut usize,
+    out_n: *mut usize,
+    err: *mut EbonyError,
+) -> c_int {
+    let r = guard(err, || {
+        if cur.is_null() {
+            return Err(Error::InvalidOptions("cursor 句柄为 null".into()));
+        }
+        // SAFETY: 调用方契约保证出参可写。
+        unsafe {
+            *out_buf = ptr::null_mut();
+            *out_len = 0;
+            *out_n = 0;
+        }
+        // SAFETY: 调用方契约保证 `cur` 有效。
+        let c = unsafe { &mut *cur };
+        if c.done {
+            return Ok(());
+        }
+        // SAFETY: 游标创建时保证 `db` 有效，且文档要求 cursor 先于 db 释放。
+        let h = unsafe { &*c.db };
+        let limit = n.max(1);
+        // seek 的含起点与 `lo` 取较大者（seek 不能把游标带出区间）。
+        let lo_eff: Option<Vec<u8>> = if c.reverse {
+            c.lo.clone()
+        } else {
+            match (&c.at, &c.lo) {
+                (Some(a), Some(l)) => Some(if a > l { a.clone() } else { l.clone() }),
+                (Some(a), None) => Some(a.clone()),
+                (None, Some(l)) => Some(l.clone()),
+                (None, None) => None,
+            }
+        };
+        // 复用游标自带缓冲：每批只 `clear`，容量沿用上一批（新游标首次给 16KB），
+        // 常见 workload 下这条路径不再有"每批一次分配 + 扩容 + 收缩"。
+        if c.buf.capacity() == 0 {
+            c.buf = Vec::with_capacity(16 * 1024);
+        }
+        let mut last_key: Vec<u8> = Vec::new();
+        let (count, has_more) = h.db.scan_serialize_with(
+            &c.snapshot,
+            lo_eff.as_deref(),
+            c.after.as_deref(),
+            c.hi.as_deref(),
+            limit,
+            c.reverse,
+            &mut c.buf,
+            Some(&mut last_key),
+        )?;
+        if count > 0 {
+            c.after = Some(last_key);
+        }
+        if !has_more {
+            c.done = true;
+        }
+        // SAFETY: 调用方契约保证出参可写；缓冲在下次调用前一直有效。
+        unsafe {
+            *out_buf = c.buf.as_mut_ptr();
+            *out_len = c.buf.len();
             *out_n = count;
         }
         Ok(())
@@ -2192,6 +2285,7 @@ pub unsafe extern "C" fn ebony_snapshot_cursor_new(
             after: None,
             at: None,
             reverse: false,
+            buf: Vec::new(),
             done: false,
         })))
     });

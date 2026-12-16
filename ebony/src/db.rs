@@ -33,7 +33,7 @@ use crate::io::{
 use crate::lsm::cache::{BlockCache, BlockCacheStats, TableCache, TableCacheStats};
 use crate::lsm::compaction::{apply_outcome, run_compaction_filtered};
 use crate::lsm::flush::flush_memtable;
-use crate::lsm::iter::{MergingIter, MergingIterRev};
+use crate::lsm::iter::{MergingIter, MergingIterRev, Row, RowBuf};
 use crate::lsm::manifest::{self, Manifest, ManifestError};
 use crate::lsm::memtable::{MemPayload, MemTable};
 use crate::lsm::picker::{pick, Compaction, LevelOptions, PickReason, StallLevel};
@@ -58,6 +58,18 @@ pub type KeyValue = (Vec<u8>, Vec<u8>);
 
 /// 一次写入操作：`(key, Some(value))` = put，`(key, None)` = delete。
 pub type WriteOp = (Vec<u8>, Option<Vec<u8>>);
+
+/// 扫描行的落地方式（[`Core::scan_rows`] 的唯一出口）。
+///
+/// 两条路径共享同一套归并 / 边界判定 / TTL 过滤循环，只有"值写去哪"不同：
+///
+/// - `Visit`：写进跨行复用的 `scratch`，随后回调一次（Rust 闭包 / 旧 C 接口）；
+/// - `Buf`：**直写**序列化输出缓冲（C ABI 批量接口），值只落地一次 —— 4KB 值
+///   下比"先读进 `RowBuf.value`、再拷进输出缓冲"少一次整行 memcpy。
+pub(crate) enum RowSink<'a> {
+    Visit(&'a mut dyn FnMut(&[u8], &[u8])),
+    Buf(&'a mut Vec<u8>),
+}
 
 /// 批量写入（12 篇 §2）。
 ///
@@ -1889,6 +1901,19 @@ impl Core {
         }
     }
 
+    /// 点查并**追加**进 `out`（不 `clear`，由调用方决定落点）；`true` 表示存在。
+    ///
+    /// 与 [`Self::get`] 的唯一区别是省掉"每查一次分配一个 `Vec`"：
+    /// 批处理、订阅、GC 判活这类热路径复用同一块缓冲即可。
+    /// 语义与 `get` 一致：`false` 权威表示"不存在"（含已删除、TTL 过期）。
+    pub fn get_into(&self, key: &[u8], out: &mut Vec<u8>) -> Result<bool, Error> {
+        Counters::inc(&self.counters.gets);
+        match self.lookup(key)? {
+            None => Ok(false),
+            Some(found) => self.resolve_found_into(found, out),
+        }
+    }
+
     /// 该 key 当前最新版本的引用（GC 判活用，不解析 value 实体）。
     pub fn current_ref(&self, key: &[u8]) -> Result<Option<ValueRef>, Error> {
         Ok(self.lookup(key)?.map(|f| f.value_ref))
@@ -2048,6 +2073,171 @@ impl Core {
         Counters::inc(&self.counters.scans);
         // 续扫起点：`after`（不含）优先于 `lo`（含）—— 游标续扫时 after 恒 ≥ lo。
         let start = after.or(lo);
+        let ssts = self.scan_ssts(snap, lo, after, hi)?;
+        // memtable 用 `iter_from(start)` 直接定位（`SkipIter` 构造后无法原位 seek），
+        // SST 侧用 `MergingIter::seek(start)`。
+        let mem_it = match start {
+            Some(s) => Some(snap.mem.iter_from(s)),
+            None => Some(snap.mem.iter()),
+        };
+        let mut it = MergingIter::new(mem_it, ssts);
+        if let Some(s) = start {
+            it.seek(s)?;
+        }
+        // 物化 API 也走归并行（`next_row`）：值只往输出里落**一次**
+        // （`next_entry` 会先在 `RowBuf` 装一遍、再拷进结果集，等于每行多一次 memcpy）。
+        let mut buf = RowBuf::default();
+        let mut value = Vec::new();
+        let mut stage = Vec::new();
+        let mut out = Vec::new();
+        let mut has_more = false;
+        while let Some(row) = it.next_row(&mut buf)? {
+            if let Some(h) = hi {
+                if row.key >= h {
+                    break; // 键升序 ⇒ 后续都不在区间内
+                }
+            }
+            if let Some(l) = lo {
+                if row.key < l {
+                    continue;
+                }
+            }
+            if let Some(a) = after {
+                if row.key <= a {
+                    continue; // 上一批已经返回过
+                }
+            }
+            // 满一批就先停下，并标记"还有下一行"（游标据此续扫）。
+            if let Some(n) = limit {
+                if out.len() >= n {
+                    has_more = true;
+                    break;
+                }
+            }
+            // TTL 过期的行按 `get` 同一口径丢弃（DD-095）。
+            value.clear();
+            if !self.row_value_into(&row, &mut value, &mut stage)? {
+                continue;
+            }
+            // `mem::take` 把缓冲的所有权交给结果集（空 Vec 不分配，下一行重新按需扩容）。
+            out.push((row.key.to_vec(), std::mem::take(&mut value)));
+        }
+        Ok((out, has_more))
+    }
+
+    /// 正向扫描的公共循环；行的落地方式由 [`RowSink`] 决定。
+    ///
+    /// 语义与 [`Self::scan_page`] 一致（`lo` 含、`after` 不含、`hi` 不含），
+    /// 返回 `(行数, has_more)`。`last_key` 非空时记下**最后一行**的 key（游标续扫用），
+    /// 避免调用方为了一个 key 再解析一遍整批输出缓冲。
+    fn scan_rows(
+        &self,
+        snap: &ScanSnapshot,
+        lo: Option<&[u8]>,
+        after: Option<&[u8]>,
+        hi: Option<&[u8]>,
+        limit: Option<usize>,
+        sink: &mut RowSink<'_>,
+        mut last_key: Option<&mut Vec<u8>>,
+    ) -> Result<(usize, bool), Error> {
+        Counters::inc(&self.counters.scans);
+        // 续扫起点：`after`（不含）优先于 `lo`（含）—— 游标续扫时 after 恒 ≥ lo。
+        let start = after.or(lo);
+        let ssts = self.scan_ssts(snap, lo, after, hi)?;
+        // memtable 用 `iter_from(start)` 直接定位（`SkipIter` 构造后无法原位 seek），
+        // SST 侧用 `MergingIter::seek(start)`。
+        let mem_it = match start {
+            Some(s) => Some(snap.mem.iter_from(s)),
+            None => Some(snap.mem.iter()),
+        };
+        let mut it = MergingIter::new(mem_it, ssts);
+        if let Some(s) = start {
+            it.seek(s)?;
+        }
+        let mut buf = RowBuf::default();
+        let mut scratch = Vec::new();
+        let mut stage = Vec::new();
+        let mut count = 0usize;
+        let mut has_more = false;
+        while let Some(row) = it.next_row(&mut buf)? {
+            if let Some(h) = hi {
+                if row.key >= h {
+                    break; // 键升序 ⇒ 后续都不在区间内
+                }
+            }
+            if let Some(l) = lo {
+                if row.key < l {
+                    continue;
+                }
+            }
+            if let Some(a) = after {
+                if row.key <= a {
+                    continue; // 上一批已经返回过
+                }
+            }
+            // 满一批就先停下，并标记"还有下一行"（游标据此续扫）。
+            if let Some(n) = limit {
+                if count >= n {
+                    has_more = true;
+                    break;
+                }
+            }
+            // TTL 过期的行按 `get` 同一口径丢弃（DD-095）。
+            if self.emit_row(sink, &row, &mut scratch, &mut stage)? {
+                count += 1;
+                if let Some(l) = last_key.as_deref_mut() {
+                    l.clear();
+                    l.extend_from_slice(row.key);
+                }
+            }
+        }
+        Ok((count, has_more))
+    }
+
+    /// 把一行按 [`RowSink`] 落地；返回 `false` 表示该行被 TTL 过滤。
+    fn emit_row(
+        &self,
+        sink: &mut RowSink<'_>,
+        row: &Row<'_>,
+        scratch: &mut Vec<u8>,
+        stage: &mut Vec<u8>,
+    ) -> Result<bool, Error> {
+        match sink {
+            RowSink::Visit(f) => {
+                scratch.clear();
+                if !self.row_value_into(row, scratch, stage)? {
+                    return Ok(false);
+                }
+                (**f)(row.key, scratch);
+                Ok(true)
+            }
+            RowSink::Buf(out) => {
+                // 值**直接**写进输出缓冲：vLog 值一次 `get_into`，内联值一次拷贝，
+                // 中间不再有 `RowBuf.value` 那次中转（4KB 值下每行省 4KB memcpy）。
+                let buf: &mut Vec<u8> = out;
+                let start = buf.len();
+                buf.extend_from_slice(&[0u8; 8]); // klen/vlen 占位
+                buf.extend_from_slice(row.key);
+                if !self.row_value_into(row, buf, stage)? {
+                    buf.truncate(start); // 过期行整行回滚
+                    return Ok(false);
+                }
+                let vlen = (buf.len() - start - 8 - row.key.len()) as u32;
+                buf[start..start + 4].copy_from_slice(&(row.key.len() as u32).to_le_bytes());
+                buf[start + 4..start + 8].copy_from_slice(&vlen.to_le_bytes());
+                Ok(true)
+            }
+        }
+    }
+
+    /// 正向扫描的来源收集：按新鲜度排序 + 按 key range 剪枝（DD-076）。
+    fn scan_ssts(
+        &self,
+        snap: &ScanSnapshot,
+        lo: Option<&[u8]>,
+        after: Option<&[u8]>,
+        hi: Option<&[u8]>,
+    ) -> Result<Vec<Arc<SstReader>>, Error> {
         // 1) 先按新鲜度收集 SST 句柄
         let mut ordered: Vec<FileMeta> = snap.version.l0_sorted().into_iter().cloned().collect();
         for level in 1..=self.opts.levels.max_level {
@@ -2089,86 +2279,134 @@ impl Core {
                 true
             });
         }
-
         let mut ssts: Vec<Arc<SstReader>> = Vec::with_capacity(ordered.len());
         for f in ordered {
             // 用**快照版本里的层号**查表缓存：compaction 可能已经把该文件从活版本
             // 摘掉（延迟删除期间仍在磁盘上），此时不能走活版本的 `file()`（DD-108）。
             ssts.push(self.tables.get(f.sst_id, f.level)?);
         }
-
-        // 2) 归并（这一步只借用 &self.mem）
-        // memtable 用 `iter_from(start)` 直接定位（`SkipIter` 构造后无法原位 seek），
-        // SST 侧用 `MergingIter::seek(start)`。
-        let mem_it = match start {
-            Some(s) => Some(snap.mem.iter_from(s)),
-            None => Some(snap.mem.iter()),
-        };
-        let mut it = MergingIter::new(mem_it, ssts);
-        if let Some(s) = start {
-            it.seek(s)?;
-        }
-        let mut out = Vec::new();
-        let mut has_more = false;
-        while let Some(e) = it.next_entry()? {
-            if let Some(h) = hi {
-                if e.key.as_slice() >= h {
-                    break; // 键升序 ⇒ 后续都不在区间内
-                }
-            }
-            if let Some(l) = lo {
-                if e.key.as_slice() < l {
-                    continue;
-                }
-            }
-            if let Some(a) = after {
-                if e.key.as_slice() <= a {
-                    continue; // 上一批已经返回过
-                }
-            }
-            // 满一批就先停下，并标记"还有下一行"（游标据此续扫）。
-            if let Some(n) = limit {
-                if out.len() >= n {
-                    has_more = true;
-                    break;
-                }
-            }
-            match e.inline {
-                Some(v) => {
-                    // 内联 TTL：过期项与 `get` 同一判定（DD-095）。
-                    if e.value_ref.is_expire() {
-                        if let Some(v) = self.decode_ttl_value(e.value_ref, &v) {
-                            out.push((e.key, v));
-                        }
-                    } else {
-                        out.push((e.key, v));
-                    }
-                }
-                None => {
-                    // vLog 引用（含 TTL）：`resolve_ref` 内统一做过期判定。
-                    if let Some(v) = self.resolve_ref(e.value_ref)? {
-                        out.push((e.key, v));
-                    }
-                }
-            }
-        }
-        Ok((out, has_more))
+        Ok(ssts)
     }
 
-    /// 反向分页扫描（M3）：按键**降序**，`hi` 不含（区间上界）、`before` **不含**
-    /// （续扫上界，语义上是"只取 `< before`"）、`lo` 含。
-    ///
-    /// 返回 `(rows, has_more)`；`rows` 内部仍是降序。`before` 优先于 `hi`
-    /// （游标续扫时 `before` 恒 ≤ `hi`，取更紧的那个由调用方保证）。
-    fn scan_page_rev(
+    /// 把一行的值**追加**进 `value`（不 `clear`，由调用方决定落点）；返回 `false`
+    /// 表示 TTL 已过期。
+    fn row_value_into(
+        &self,
+        row: &Row<'_>,
+        value: &mut Vec<u8>,
+        stage: &mut Vec<u8>,
+    ) -> Result<bool, Error> {
+        let Some(inline) = row.value else {
+            return self.append_ref_value(row.value_ref, value, stage);
+        };
+        if row.value_ref.is_expire() {
+            match ttl_body(inline, self.opts.now_ms()) {
+                Some(body) => {
+                    value.extend_from_slice(body);
+                    Ok(true)
+                }
+                None => Ok(false),
+            }
+        } else {
+            value.extend_from_slice(inline);
+            Ok(true)
+        }
+    }
+
+    /// 把 vLog 引用的值追加进 `value`；`stage` 只为"带 TTL 的 vLog 值"做去前缀中转。
+    fn append_ref_value(
+        &self,
+        r: ValueRef,
+        value: &mut Vec<u8>,
+        stage: &mut Vec<u8>,
+    ) -> Result<bool, Error> {
+        if r.kind() == RefKind::Delete {
+            return Ok(false);
+        }
+        if r.is_expire() {
+            stage.clear();
+            self.vlog_reader
+                .get_into(r.seg_id(), r.offset(), r.len(), stage)
+                .map_err(|e| map_vlog_error(e, r))?;
+            match ttl_body(stage, self.opts.now_ms()) {
+                Some(body) => {
+                    value.extend_from_slice(body);
+                    Ok(true)
+                }
+                None => Ok(false),
+            }
+        } else {
+            self.vlog_reader
+                .get_into(r.seg_id(), r.offset(), r.len(), value)
+                .map_err(|e| map_vlog_error(e, r))?;
+            Ok(true)
+        }
+    }
+
+    /// 反向流式扫描（M3）：语义见 [`Self::scan_page_rev`]，返回 `(行数, has_more)`。
+    fn scan_rows_rev(
         &self,
         snap: &ScanSnapshot,
         lo: Option<&[u8]>,
         before: Option<&[u8]>,
         hi: Option<&[u8]>,
         limit: Option<usize>,
-    ) -> Result<(Vec<KeyValue>, bool), Error> {
+        sink: &mut RowSink<'_>,
+        mut last_key: Option<&mut Vec<u8>>,
+    ) -> Result<(usize, bool), Error> {
         Counters::inc(&self.counters.scans);
+        let upper = before.or(hi);
+        let ssts = self.scan_ssts_rev(snap, lo, before, hi)?;
+        // 归并（降序）。memtable 反向迭代器在构造时定位，SST 用 `seek_before`。
+        let mem_it = match upper {
+            Some(u) => Some(snap.mem.iter_before(u)),
+            None => Some(snap.mem.iter_rev()),
+        };
+        let mut it = MergingIterRev::new(mem_it, ssts);
+        it.seek_before(upper)?;
+        let mut buf = RowBuf::default();
+        let mut scratch = Vec::new();
+        let mut stage = Vec::new();
+        let mut count = 0usize;
+        let mut has_more = false;
+        while let Some(row) = it.next_row(&mut buf)? {
+            // 键降序 ⇒ 一旦 < lo 就可以整体结束。
+            if let Some(l) = lo {
+                if row.key < l {
+                    break;
+                }
+            }
+            // 防御：`seek_before` 已保证严格小于 `before`，这里兜住 `hi` 边界。
+            if let Some(u) = upper {
+                if row.key >= u {
+                    continue;
+                }
+            }
+            if let Some(n) = limit {
+                if count >= n {
+                    has_more = true;
+                    break;
+                }
+            }
+            if self.emit_row(sink, &row, &mut scratch, &mut stage)? {
+                count += 1;
+                if let Some(l) = last_key.as_deref_mut() {
+                    l.clear();
+                    l.extend_from_slice(row.key);
+                }
+            }
+        }
+        Ok((count, has_more))
+    }
+
+    /// 反向扫描的来源收集：按新鲜度排序 + 按 key range 剪枝。
+    fn scan_ssts_rev(
+        &self,
+        snap: &ScanSnapshot,
+        lo: Option<&[u8]>,
+        before: Option<&[u8]>,
+        hi: Option<&[u8]>,
+    ) -> Result<Vec<Arc<SstReader>>, Error> {
         let upper = before.or(hi);
         // 1) 按新鲜度收集 SST 句柄（顺序与正向完全一致）。
         let mut ordered: Vec<FileMeta> = snap.version.l0_sorted().into_iter().cloned().collect();
@@ -2203,26 +2441,47 @@ impl Core {
             // 同正向：用快照版本的层号，文件可能已被 compaction 从活版本摘掉（DD-108）。
             ssts.push(self.tables.get(f.sst_id, f.level)?);
         }
+        Ok(ssts)
+    }
 
-        // 3) 归并（降序）。memtable 反向迭代器在构造时定位，SST 用 `seek_before`。
+    /// 反向分页扫描（M3）：按键**降序**，`hi` 不含（区间上界）、`before` **不含**
+    /// （续扫上界，语义上是"只取 `< before`"）、`lo` 含。
+    ///
+    /// 返回 `(rows, has_more)`；`rows` 内部仍是降序。`before` 优先于 `hi`
+    /// （游标续扫时 `before` 恒 ≤ `hi`，取更紧的那个由调用方保证）。
+    fn scan_page_rev(
+        &self,
+        snap: &ScanSnapshot,
+        lo: Option<&[u8]>,
+        before: Option<&[u8]>,
+        hi: Option<&[u8]>,
+        limit: Option<usize>,
+    ) -> Result<(Vec<KeyValue>, bool), Error> {
+        Counters::inc(&self.counters.scans);
+        let upper = before.or(hi);
+        let ssts = self.scan_ssts_rev(snap, lo, before, hi)?;
+        // 归并（降序）。memtable 反向迭代器在构造时定位，SST 用 `seek_before`。
         let mem_it = match upper {
             Some(u) => Some(snap.mem.iter_before(u)),
             None => Some(snap.mem.iter_rev()),
         };
         let mut it = MergingIterRev::new(mem_it, ssts);
         it.seek_before(upper)?;
+        let mut buf = RowBuf::default();
+        let mut value = Vec::new();
+        let mut stage = Vec::new();
         let mut out = Vec::new();
         let mut has_more = false;
-        while let Some(e) = it.next_entry()? {
+        while let Some(row) = it.next_row(&mut buf)? {
             // 键降序 ⇒ 一旦 < lo 就可以整体结束。
             if let Some(l) = lo {
-                if e.key.as_slice() < l {
+                if row.key < l {
                     break;
                 }
             }
             // 防御：`seek_before` 已保证严格小于 `before`，这里兜住 `hi` 边界。
             if let Some(u) = upper {
-                if e.key.as_slice() >= u {
+                if row.key >= u {
                     continue;
                 }
             }
@@ -2232,22 +2491,11 @@ impl Core {
                     break;
                 }
             }
-            match e.inline {
-                Some(v) => {
-                    if e.value_ref.is_expire() {
-                        if let Some(v) = self.decode_ttl_value(e.value_ref, &v) {
-                            out.push((e.key, v));
-                        }
-                    } else {
-                        out.push((e.key, v));
-                    }
-                }
-                None => {
-                    if let Some(v) = self.resolve_ref(e.value_ref)? {
-                        out.push((e.key, v));
-                    }
-                }
+            value.clear();
+            if !self.row_value_into(&row, &mut value, &mut stage)? {
+                continue;
             }
+            out.push((row.key.to_vec(), std::mem::take(&mut value)));
         }
         Ok((out, has_more))
     }
@@ -2964,58 +3212,80 @@ impl Core {
     // ------------------------------------------------------------------
 
     fn resolve_found(&self, found: Found) -> Result<Option<Vec<u8>>, Error> {
+        // 快路径：内联且非 TTL —— entry 里的 `Vec` 直接 move 出去（零拷贝）。
+        // 不能走 `resolve_found_into`：那条路必须"拷进调用方缓冲"，等于多一次分配 + 一次 memcpy。
+        if !found.value_ref.is_expire() {
+            if let Some(v) = found.inline {
+                return Ok(Some(v));
+            }
+        } else if let Some(v) = &found.inline {
+            return Ok(ttl_body(v, self.opts.now_ms()).map(<[u8]>::to_vec));
+        }
+        if found.value_ref.kind() == RefKind::Delete {
+            return Ok(None);
+        }
+        let mut out = Vec::new();
+        let mut stage = Vec::new();
+        Ok(
+            if self.append_ref_value(found.value_ref, &mut out, &mut stage)? {
+                Some(out)
+            } else {
+                None
+            },
+        )
+    }
+
+    /// 把 [`Found`] 解析成 value 实体并**追加**进 `out`；`true` 表示存在。
+    ///
+    /// 供 [`Self::get_into`]（复用调用方缓冲）使用；[`Self::get`] 走上面的
+    /// 零拷贝快路径，不经过这里。
+    fn resolve_found_into(&self, found: Found, out: &mut Vec<u8>) -> Result<bool, Error> {
+        let mut stage = Vec::new();
         if let Some(v) = found.inline {
             // 内联 TTL：payload = [expire_ms][value]（DD-095）。
             if found.value_ref.is_expire() {
-                return Ok(self.decode_ttl_value(found.value_ref, &v));
-            }
-            return Ok(Some(v));
-        }
-        self.resolve_ref(found.value_ref)
-    }
-
-    /// TTL 判定 + 去前缀：`now >= expire_ms` 视为不存在（DD-095）。
-    fn decode_ttl_value(&self, r: ValueRef, payload: &[u8]) -> Option<Vec<u8>> {
-        if payload.len() < crate::types::value_ref::EXPIRY_PREFIX {
-            return None;
-        }
-        let (head, body) = payload.split_at(crate::types::value_ref::EXPIRY_PREFIX);
-        let mut b = [0u8; 8];
-        b.copy_from_slice(head);
-        let expire = u64::from_le_bytes(b);
-        let _ = r;
-        if self.opts.now_ms() >= expire {
-            None
-        } else {
-            Some(body.to_vec())
-        }
-    }
-
-    /// 把引用解析成 value 实体：内联就地返回，vLog 则去读段文件。
-    fn resolve_ref(&self, r: ValueRef) -> Result<Option<Vec<u8>>, Error> {
-        match r.kind() {
-            RefKind::Inline => Ok(Some(Vec::new())), // 内联字节在 entry 里，不会走到这
-            RefKind::ExpireInline => Ok(Some(Vec::new())), // 同上
-            RefKind::Delete => Ok(None),
-            RefKind::Value | RefKind::VLog | RefKind::ExpireVLog => {
-                match self.vlog_reader.get(r.seg_id(), r.offset(), r.len()) {
-                    Ok(v) => {
-                        if r.is_expire() {
-                            Ok(self.decode_ttl_value(r, &v))
-                        } else {
-                            Ok(Some(v))
-                        }
+                return Ok(match ttl_body(&v, self.opts.now_ms()) {
+                    Some(body) => {
+                        out.extend_from_slice(body);
+                        true
                     }
-                    Err(VlogError::SegmentMissing(id)) => Err(Error::Corrupt(format!(
-                        "vLog 段 {id} 缺失（ref seg={} off={} len={}）",
-                        r.seg_id(),
-                        r.offset(),
-                        r.len()
-                    ))),
-                    Err(e) => Err(Error::Vlog(e)),
-                }
+                    None => false,
+                });
             }
+            out.extend_from_slice(&v);
+            return Ok(true);
         }
+        self.append_ref_value(found.value_ref, out, &mut stage)
+    }
+}
+
+/// TTL 判定 + 去前缀（DD-095）：`now >= expire_ms` ⇒ `None`，否则返回值体。
+///
+/// 返回的切片借用入参，扫描热路径因此可以把它直接追加进输出缓冲，不复制两次。
+fn ttl_body(payload: &[u8], now_ms: u64) -> Option<&[u8]> {
+    if payload.len() < crate::types::value_ref::EXPIRY_PREFIX {
+        return None;
+    }
+    let (head, body) = payload.split_at(crate::types::value_ref::EXPIRY_PREFIX);
+    let mut b = [0u8; 8];
+    b.copy_from_slice(head);
+    if now_ms >= u64::from_le_bytes(b) {
+        None
+    } else {
+        Some(body)
+    }
+}
+
+/// vLog 读错误 → 引擎错误（段文件缺失时补上引用坐标，便于定位）。
+fn map_vlog_error(e: VlogError, r: ValueRef) -> Error {
+    match e {
+        VlogError::SegmentMissing(id) => Error::Corrupt(format!(
+            "vLog 段 {id} 缺失（ref seg={} off={} len={}）",
+            r.seg_id(),
+            r.offset(),
+            r.len()
+        )),
+        e => Error::Vlog(e),
     }
 }
 
@@ -3316,6 +3586,11 @@ impl DB {
         self.r().get(key)
     }
 
+    /// 点查并**追加**进 `out`（不 `clear`）；`true` 表示存在。
+    pub fn get_into(&self, key: &[u8], out: &mut Vec<u8>) -> Result<bool, Error> {
+        self.r().get_into(key, out)
+    }
+
     pub fn current_ref(&self, key: &[u8]) -> Result<Option<ValueRef>, Error> {
         self.r().current_ref(key)
     }
@@ -3409,6 +3684,84 @@ impl DB {
     ) -> Result<(Vec<KeyValue>, bool), Error> {
         self.r()
             .scan_page(snapshot, lo, after, hi, Some(limit.max(1)))
+    }
+
+    /// 流式一批扫描：每行回调一次 `f(key, value)`，不物化结果集。
+    ///
+    /// 语义与 [`Self::scan_page_with`] 完全一致（`lo` 含、`after` 不含、`hi` 不含），
+    /// `reverse != 0` 时按键降序（此时 `after` 的含义是"只取 `< after`"的续扫上界）。
+    /// 返回 `(行数, has_more)`。
+    ///
+    /// **热路径请优先用 [`Self::scan_serialize_with`]**：它把值直接写进输出缓冲，
+    /// 省掉"每行一次 `scratch` 中转 + 两次跨语言拷贝"。
+    pub fn scan_visit_with<F>(
+        &self,
+        snapshot: &ScanSnapshot,
+        lo: Option<&[u8]>,
+        after: Option<&[u8]>,
+        hi: Option<&[u8]>,
+        limit: usize,
+        reverse: bool,
+        f: &mut F,
+    ) -> Result<(usize, bool), Error>
+    where
+        F: FnMut(&[u8], &[u8]),
+    {
+        let limit = Some(limit.max(1));
+        if reverse {
+            self.r()
+                .scan_rows_rev(snapshot, lo, after, hi, limit, &mut RowSink::Visit(f), None)
+        } else {
+            self.r()
+                .scan_rows(snapshot, lo, after, hi, limit, &mut RowSink::Visit(f), None)
+        }
+    }
+
+    /// 流式一批扫描并**直接序列化**进 `out`（C ABI 批量游标的底层）。
+    ///
+    /// 布局（小端）：`[u32 n_rows]` + 每行 `[u32 klen][u32 vlen][key…][value…]`。
+    /// `out` 由调用方跨批复用（本方法只做一次 `clear`），因此每批的开销是
+    /// "值从 vLog/SST 直接落到 `out`"这一次拷贝，没有中转缓冲、没有逐行分配。
+    ///
+    /// 返回 `(行数, has_more)`；`last_key` 若给出则被覆写为**最后一行**的 key
+    /// （游标据此续扫，省掉解析整批缓冲）。
+    pub(crate) fn scan_serialize_with(
+        &self,
+        snapshot: &ScanSnapshot,
+        lo: Option<&[u8]>,
+        after: Option<&[u8]>,
+        hi: Option<&[u8]>,
+        limit: usize,
+        reverse: bool,
+        out: &mut Vec<u8>,
+        last_key: Option<&mut Vec<u8>>,
+    ) -> Result<(usize, bool), Error> {
+        let limit = Some(limit.max(1));
+        out.clear();
+        out.extend_from_slice(&0u32.to_le_bytes()); // 行数占位
+        let (count, has_more) = if reverse {
+            self.r().scan_rows_rev(
+                snapshot,
+                lo,
+                after,
+                hi,
+                limit,
+                &mut RowSink::Buf(out),
+                last_key,
+            )
+        } else {
+            self.r().scan_rows(
+                snapshot,
+                lo,
+                after,
+                hi,
+                limit,
+                &mut RowSink::Buf(out),
+                last_key,
+            )
+        }?;
+        out[0..4].copy_from_slice(&(count as u32).to_le_bytes());
+        Ok((count, has_more))
     }
 
     /// 扫描快照（O(1)：两次 `Arc` 引用计数 +1）。

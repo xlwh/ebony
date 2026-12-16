@@ -350,6 +350,23 @@ int32_t ebony_cursor_next_n(ebony_cursor_t *cur, size_t n, ebony_kv_t **out_kvs,
                             size_t *out_n, ebony_error_t *err);
 
 /*
+ * 取下一批（最多 n 条），把整批**序列化成一段连续字节**返回。
+ *
+ * 这是扫描/遍历的推荐接口：每批只做一次跨语言拷贝（ebony_cursor_next_n 是
+ * 每行两次）。*out_len == 0 表示已扫完。
+ *
+ * *out_buf 指向**游标内部**的复用缓冲：归游标所有，调用方不要 free，且只在下
+ * 一次对本游标调用 ebony_cursor_next_buf / ebony_cursor_seek 之前有效
+ * （需要长期持有请自行拷贝）。
+ *
+ * 布局（全部小端）：
+ *     [u32 n_rows][u32 klen][u32 vlen][key…][value…] × n_rows
+ */
+int32_t ebony_cursor_next_buf(ebony_cursor_t *cur, size_t n, uint8_t **out_buf,
+                              size_t *out_len, size_t *out_n,
+                              ebony_error_t *err);
+
+/*
  * 创建游标（v2：支持反向）。语义同 ebony_cursor_new，另外：
  *
  *   reverse == 0  正向：结果键升序，区间 [lo, hi)，ebony_cursor_seek 定位到

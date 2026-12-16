@@ -10,9 +10,9 @@
 
 use ebony::capi::{
     ebony_abi_version, ebony_cursor_free, ebony_cursor_is_done, ebony_cursor_new,
-    ebony_cursor_next_n, ebony_db_free, ebony_db_open, ebony_delete, ebony_error_free, ebony_flush,
-    ebony_get, ebony_kv_array_free, ebony_multi_get, ebony_put, ebony_write_batch, EbonyCursor,
-    EbonyDb, EbonyError, EbonyKv, EbonyOp, EbonySlice,
+    ebony_cursor_next_buf, ebony_cursor_next_n, ebony_db_free, ebony_db_open, ebony_delete,
+    ebony_error_free, ebony_flush, ebony_get, ebony_kv_array_free, ebony_multi_get, ebony_put,
+    ebony_write_batch, EbonyCursor, EbonyDb, EbonyError, EbonyKv, EbonyOp, EbonySlice,
 };
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -439,6 +439,90 @@ fn cursor_is_done_is_consistent_with_empty_batch() {
         unsafe { ebony_kv_array_free(kvs, n) };
     }
     assert_eq!(total, 5);
+
+    // SAFETY: 各自只释放一次。
+    unsafe {
+        ebony_cursor_free(cur);
+        ebony_db_free(db, &mut err);
+        ebony_error_free(&mut err);
+    }
+}
+
+/// `ebony_cursor_next_buf` 的帧格式、顺序与借用语义。
+///
+/// 这条路径是"每批只 memcpy 一次"的批量出参（见 §14），绑定侧直接按
+/// `[u32 n][u32 klen][u32 vlen]` 切片消费，所以帧头写错会静默串行。
+#[test]
+fn cursor_next_buf_frames_are_consistent() {
+    let tmp = TempDir::new("nextbuf");
+    let dir = tmp.path.to_string_lossy().into_owned().into_bytes();
+    let mut err = zero_err();
+    // SAFETY: 有效入参。
+    let db = unsafe { ebony_db_open(dir.as_ptr(), dir.len(), 0, 64 * 1024, &mut err) };
+    assert!(!db.is_null());
+
+    const N_KEYS: usize = 60;
+    for i in 0..N_KEYS {
+        let k = format!("k{i:03}");
+        let v = vec![b'a' + (i % 26) as u8; 100];
+        // SAFETY: 有效入参。
+        let rc = unsafe { ebony_put(db, k.as_ptr(), k.len(), v.as_ptr(), v.len(), &mut err) };
+        assert_ok(rc, &err, "put");
+    }
+
+    let mut lo: Vec<u8> = Vec::new();
+    let mut hi: Vec<u8> = Vec::new();
+    // SAFETY: 有效入参。
+    let cur = unsafe {
+        ebony_cursor_new(
+            db,
+            lo.as_mut_ptr(),
+            lo.len(),
+            hi.as_mut_ptr(),
+            hi.len(),
+            &mut err,
+        )
+    };
+    assert!(!cur.is_null());
+
+    let batch = 7usize;
+    let mut got: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    loop {
+        let mut buf: *mut u8 = ptr::null_mut();
+        let mut len: usize = 0;
+        let mut rows: usize = 0;
+        // SAFETY: cur 有效；出参可写。
+        let rc =
+            unsafe { ebony_cursor_next_buf(cur, batch, &mut buf, &mut len, &mut rows, &mut err) };
+        assert_ok(rc, &err, "next_buf");
+        if len == 0 {
+            assert_eq!(rows, 0, "空批必须同时给出 0 行");
+            break;
+        }
+        assert!(rows <= batch, "返回行数不能超过批大小");
+        // SAFETY: 借用语义：这块内存在下一次调用该游标之前有效。
+        let bytes = unsafe { std::slice::from_raw_parts(buf, len) };
+        let declared = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
+        assert_eq!(declared, rows, "帧头行数必须与实际一致");
+        let mut off = 4usize;
+        for _ in 0..rows {
+            let klen = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
+            let vlen = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap()) as usize;
+            off += 8;
+            got.push((
+                bytes[off..off + klen].to_vec(),
+                bytes[off + klen..off + klen + vlen].to_vec(),
+            ));
+            off += klen + vlen;
+        }
+        assert_eq!(off, len, "帧必须刚好用完，不能有尾巴");
+    }
+
+    assert_eq!(got.len(), N_KEYS, "扫描条数不符");
+    for (i, (k, v)) in got.iter().enumerate() {
+        assert_eq!(k, format!("k{i:03}").as_bytes(), "第 {i} 行键不符");
+        assert_eq!(v, &vec![b'a' + (i % 26) as u8; 100], "第 {i} 行值不符");
+    }
 
     // SAFETY: 各自只释放一次。
     unsafe {

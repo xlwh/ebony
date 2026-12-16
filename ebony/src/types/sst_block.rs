@@ -75,12 +75,12 @@ pub struct OwnedBlockEntry {
 /// key 不再作为返回值：前缀压缩意味着 key 必须由"上一条 key"重建，把重建结果写回
 /// 调用方传入的缓冲即是原位更新（`key.truncate(shared)` + 追加 delta），
 /// 顺序扫描/点查/二分定位都**只在缓冲里滚动，不再逐条分配**。
-type DecodedEntry<'a> = (ValueRef, Option<&'a [u8]>, usize);
+pub(crate) type DecodedEntry<'a> = (ValueRef, Option<&'a [u8]>, usize);
 
 /// 解码 `data[off..]` 处的一条 entry，并把重建后的完整 key 写回 `key`。
 ///
 /// 调用方约定：进入时 `key` 保存上一条 entry 的完整 key（首条为空）。
-fn decode_entry<'a>(
+pub(crate) fn decode_entry<'a>(
     data: &'a [u8],
     off: usize,
     key: &mut Vec<u8>,
@@ -416,6 +416,25 @@ impl<'a> Block<'a> {
         &self.payload[..self.entries_end]
     }
 
+    /// entries 区字节数（payload 去掉 restart 表后的长度）。
+    #[inline]
+    pub fn entries_end(&self) -> usize {
+        self.entries_end
+    }
+
+    /// 取出整段 payload（entries + restart 表），必要时把解压结果带走。
+    ///
+    /// 零拷贝游标用它把"压缩块解压一次"的结果存进游标自己的缓冲里。
+    pub(crate) fn into_payload(self) -> Vec<u8> {
+        self.payload.into_owned()
+    }
+
+    /// restart 偏移表。
+    #[inline]
+    pub fn restarts(&self) -> &[u32] {
+        &self.restarts
+    }
+
     /// 顺序迭代。
     pub fn iter(&self) -> BlockIter<'_> {
         BlockIter {
@@ -491,23 +510,40 @@ impl<'a> Block<'a> {
 
     /// 二分 restart 表，返回线性扫描的起点偏移（最后一个 restart_key <= target 的 entry）。
     fn locate(&self, target: &[u8]) -> Result<usize, DecodeError> {
-        let mut lo = 0usize;
-        let mut hi = self.restarts.len();
         let mut scratch = Vec::with_capacity(64);
-        while lo < hi {
-            let mid = (lo + hi) / 2;
-            let off = self.restarts[mid] as usize;
-            // restart 点的 entry 必然 `shared=0`，原位解码等价于整条重建。
-            decode_entry(self.data(), off, &mut scratch)?;
-            if scratch.as_slice() <= target {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        let start_idx = lo.saturating_sub(1);
-        Ok(self.restarts[start_idx] as usize)
+        locate_in_payload(self.data(), &self.restarts, target, &mut scratch)
     }
+}
+
+/// 在**裸 payload**（entries + restart 表）上做 restart 二分。
+///
+/// 与 [`Block::locate`] 算法完全一致，但不需要 trailer：零拷贝游标手里只有 payload，
+/// 若每次定位都先 `Block::parse` 一遍就会反复分配 restart 数组。
+/// `scratch` 是 key 重建缓冲，由调用方复用。
+pub(crate) fn locate_in_payload(
+    data: &[u8],
+    restarts: &[u32],
+    target: &[u8],
+    scratch: &mut Vec<u8>,
+) -> Result<usize, DecodeError> {
+    if restarts.is_empty() {
+        return Ok(0);
+    }
+    let mut lo = 0usize;
+    let mut hi = restarts.len();
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let off = restarts[mid] as usize;
+        // restart 点的 entry 必然 `shared=0`，原位解码等价于整条重建。
+        decode_entry(data, off, scratch)?;
+        if scratch.as_slice() <= target {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let start_idx = lo.saturating_sub(1);
+    Ok(restarts[start_idx] as usize)
 }
 
 /// block 顺序迭代器。

@@ -95,8 +95,12 @@ fn disabled_cache_never_hits() {
     assert_eq!(db.block_cache_hit_ratio(), 0.0);
 }
 
+/// 顺序扫描**不走** block cache（DD-121）。
+///
+/// 扫描每块只碰一次，且走的是 mmap 零拷贝：把块再 memcpy 进缓存既没有复用收益，
+/// 还会把点查攒下的热块全部冲刷掉（一次全表扫描 ≈ 一遍全量拷贝）。
 #[test]
-fn scan_also_uses_cache() {
+fn scan_bypasses_block_cache() {
     let d = TempDir::new("scan");
     let mut db = DB::open(opts(d.dir(), 8 * MB)).unwrap();
     seed(&mut db, 300);
@@ -107,13 +111,9 @@ fn scan_also_uses_cache() {
     let st2 = db.block_cache_stats();
 
     assert_eq!(first.len(), second.len());
-    assert_eq!(first, second, "缓存不应影响扫描结果");
-    assert!(
-        st2.hits > st1.hits,
-        "第二次扫描应有缓存命中：{} → {}",
-        st1.hits,
-        st2.hits
-    );
+    assert_eq!(first, second, "扫描结果必须与读路径无关");
+    assert_eq!(st2.hits, st1.hits, "扫描不应产生缓存命中");
+    assert_eq!(st2.bytes_used, 0, "扫描不应把块塞进缓存");
 }
 
 #[test]

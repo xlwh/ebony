@@ -450,7 +450,8 @@ struct FileCursor {
 impl FileCursor {
     fn open(io: &dyn IoBackend, dir: &Path, f: &FileMeta) -> Result<Self, CompactionError> {
         let path = dir.join(format!("{:08}.sst", f.sst_id));
-        let reader = SstReader::open(io, &path).map_err(|e| match e {
+        // 顺序消费者：不建整文件映射（见 `SstReader::open_sequential` 的说明）。
+        let reader = SstReader::open_sequential(io, &path).map_err(|e| match e {
             SstError::NotFound => CompactionError::MissingInput(f.sst_id),
             other => CompactionError::Sst(other),
         })?;

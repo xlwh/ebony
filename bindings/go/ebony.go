@@ -33,6 +33,7 @@ import "C"
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -727,9 +728,10 @@ type KV struct {
 	Value []byte
 }
 
-// cursorOuts 是 ebony_cursor_next_n 的出参，**必须放 C 内存**（`kvs` 是指针字段）。
+// cursorOuts 是 ebony_cursor_next_buf 的出参，**必须放 C 内存**（含指针字段）。
 type cursorOuts struct {
-	kvs *C.ebony_kv_t
+	buf *C.uint8_t
+	len C.size_t
 	cnt C.size_t
 }
 
@@ -747,6 +749,12 @@ func newCursorOuts() *cursorOuts {
 // NextBatch 取下一批（最多 n 条）。返回空切片表示已扫完。
 //
 // 峰值内存与 n 成正比，与区间大小无关 —— 这是游标相对全量 Scan 的核心价值。
+//
+// 每批只有**一次**跨语言拷贝：返回的 Key/Value 都是同一段批次缓冲的切片，
+// 不做逐行分配（100B 值下这是扫描吞吐的主要来源）。因此这些切片是**只读**的，
+// 且只要还持有其中任意一项，整批缓冲就不会被回收。
+//
+// Rust 侧的批次缓冲由游标自己复用（下次调用即失效），所以这里拷到 Go 堆一次。
 func (c *Cursor) NextBatch(n int) ([]KV, error) {
 	if c.ptr == nil {
 		return nil, errors.New("ebony: 游标已关闭")
@@ -754,31 +762,33 @@ func (c *Cursor) NextBatch(n int) ([]KV, error) {
 	if n < 1 {
 		n = 1
 	}
-	// 出参放 C 内存：`&kvs` 是"Go 指针的指针"，C 写入绕过写屏障。
+	// 出参放 C 内存：`&buf` 是"Go 指针的指针"，C 写入绕过写屏障。
 	outs := newCursorOuts()
 	defer cursorOutsPool.Put(outs)
 
 	eb := newErrBuf()
 	defer eb.free()
-	code := C.ebony_cursor_next_n(c.ptr, C.size_t(n), &outs.kvs, &outs.cnt, eb.c)
+	code := C.ebony_cursor_next_buf(c.ptr, C.size_t(n), &outs.buf, &outs.len, &outs.cnt, eb.c)
 	if err := eb.take(int32(code)); err != nil {
 		return nil, err
 	}
-	kvs, cnt := outs.kvs, outs.cnt
-	if cnt == 0 {
+	if outs.cnt == 0 || outs.buf == nil {
 		return nil, nil
 	}
+	// 布局（小端）：[u32 n_rows] + 每行 [u32 klen][u32 vlen][key][value]
+	// 把 C 缓冲整段拷进 Go 一次，随后按偏移切片（`outs.buf` 归游标所有，不 free）。
+	raw := C.GoBytes(unsafe.Pointer(outs.buf), C.int(outs.len))
 
-	// 把 C 数组转成 Go 切片，逐项拷贝后整体归还。
-	cSlice := unsafe.Slice(kvs, int(cnt))
-	out := make([]KV, int(cnt))
-	for i, kv := range cSlice {
-		out[i] = KV{
-			Key:   C.GoBytes(unsafe.Pointer(kv.key), C.int(kv.key_len)),
-			Value: C.GoBytes(unsafe.Pointer(kv.value), C.int(kv.value_len)),
-		}
+	count := int(binary.LittleEndian.Uint32(raw[0:4]))
+	out := make([]KV, count)
+	off := 4
+	for i := 0; i < count; i++ {
+		klen := int(binary.LittleEndian.Uint32(raw[off : off+4]))
+		vlen := int(binary.LittleEndian.Uint32(raw[off+4 : off+8]))
+		off += 8
+		out[i] = KV{Key: raw[off : off+klen], Value: raw[off+klen : off+klen+vlen]}
+		off += klen + vlen
 	}
-	C.ebony_kv_array_free(kvs, cnt)
 	return out, nil
 }
 

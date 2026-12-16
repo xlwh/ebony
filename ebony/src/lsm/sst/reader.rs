@@ -10,7 +10,7 @@
 //! 二分**。bloom 判否时**一次 IO 都不做**，这是 KV 分离下点读的主要加速点。
 
 use super::SstError;
-use crate::io::{IoBackend, OpenOpts, UnifiedFile};
+use crate::io::{IoBackend, MappedBytes, OpenOpts, UnifiedFile};
 use crate::lsm::cache::{BlockCache, CachedBlock};
 use crate::types::bloom::BloomFilter;
 use crate::types::sst_block::Block;
@@ -19,7 +19,30 @@ use crate::types::sst_index::{parse_index, upper_bound};
 use crate::types::sst_meta::{BlockHandle, Footer, MetaBlock, FOOTER_SIZE};
 use crate::types::value_ref::ValueRef;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+/// 一个 data block 的原始字节（含 14B trailer）。
+///
+/// 读路径不再"先 `pread` 到 `Vec` 再解析"：有 mmap 时直接借用映射页，
+/// 扫描/定位全程零拷贝、零 syscall；没有 mmap（故障注入后端、内存后端）或
+/// 命中 block cache 时仍走自有字节。
+pub(crate) enum RawBlock<'a> {
+    /// 借用只读映射（`off` 是它在文件中的偏移，供零拷贝游标按区间重取）。
+    Mapped { bytes: &'a [u8], off: u64 },
+    /// 自有字节：block cache 命中或无 mmap 时的 `pread` 结果。
+    Owned(Arc<Vec<u8>>),
+}
+
+impl RawBlock<'_> {
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        match self {
+            RawBlock::Mapped { bytes, .. } => bytes,
+            RawBlock::Owned(v) => v.as_slice(),
+        }
+    }
+}
 
 /// 从 SST 读到的一条记录。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +69,14 @@ pub struct SstReader {
     sst_id: u64,
     /// 可选的 block cache；`None` 表示不走缓存（compaction、verify 等顺序读）。
     cache: Option<Arc<BlockCache>>,
+    /// 整文件只读映射。可用时 data block 直接借用它（零拷贝），否则回退 `pread`。
+    map: Option<Arc<dyn MappedBytes>>,
+    /// 每个 data block 是否已通过 CRC（`Block::verify`）。
+    ///
+    /// 取代"块缓存命中即已校验"的隐式不变量：mmap 路径压根不进缓存，
+    /// 但 16KB 块算一次 CRC 要 ≈6.6µs，重复校验纯属浪费，故按块记一个标志位
+    /// （每块 1 字节，10 万块也才 100KB）。
+    verified: Box<[AtomicBool]>,
 }
 
 impl std::fmt::Debug for SstReader {
@@ -71,6 +102,26 @@ impl SstReader {
         path: &Path,
         sst_id: u64,
         cache: Option<Arc<BlockCache>>,
+    ) -> Result<Self, SstError> {
+        Self::open_inner(io, path, sst_id, cache, true)
+    }
+
+    /// 打开并校验，**不**建整文件映射。
+    ///
+    /// 给 compaction 这类"每个 block 只读一次"的顺序消费者用：此时整文件映射拿不到
+    /// 零拷贝收益（没有第二次访问），却要为每个 4KB 页付一次缺页（16KB 块 = 4 次），
+    /// 比一次 `pread` 把 16KB 搬进缓冲更贵。实测 100B 写（flush/compaction 在写锁内）
+    /// 因此慢约 10%，换回 `pread` 后回到基线（§14.3）。
+    pub fn open_sequential(io: &dyn IoBackend, path: &Path) -> Result<Self, SstError> {
+        Self::open_inner(io, path, 0, None, false)
+    }
+
+    fn open_inner(
+        io: &dyn IoBackend,
+        path: &Path,
+        sst_id: u64,
+        cache: Option<Arc<BlockCache>>,
+        want_map: bool,
     ) -> Result<Self, SstError> {
         let file = io.open(path, OpenOpts::read_only())?;
         let size = file.size()?;
@@ -107,6 +158,14 @@ impl SstReader {
             .map_err(|e| SstError::Corrupt(format!("meta block 损坏: {e}")))?;
         let meta = MetaBlock::decode(meta_payload)?;
 
+        // 整文件映射：失败或后端不支持时返回 None，读路径自动回退 pread。
+        // 这里**不**把失败当错误：内存后端/故障注入后端本来就不支持 mmap。
+        let map = match file.map_readonly() {
+            Ok(m) if want_map => m,
+            _ => None,
+        };
+        let verified = index.iter().map(|_| AtomicBool::new(false)).collect();
+
         Ok(SstReader {
             file,
             path: path.to_path_buf(),
@@ -118,39 +177,93 @@ impl SstReader {
             size,
             sst_id,
             cache,
+            map,
+            verified,
         })
     }
 
-    /// 读第 `idx` 个 data block 的**解压后字节**，优先走 block cache。
+    /// 取一个 data block 的原始字节，并告知**它是否已通过 CRC 校验**（DD-121）。
     ///
-    /// 缓存里存的是原始字节（不解析），所以语义与不走缓存完全一致。
-    /// 取一个 data block 的原始字节，并告知**它是否已通过 CRC 校验**。
+    /// 三条路径：
+    /// 1. block cache 命中 ⇒ 自有字节、零拷贝（`Arc` 克隆）；
+    /// 2. 有 mmap ⇒ **借用映射页，零拷贝、零 syscall**；
+    /// 3. 其余（内存/故障注入后端）⇒ `pread`。
     ///
-    /// 缓存不变量：**缓存里只存已校验的块**（插入前校验一次）。于是命中缓存时
-    /// `verified = true`，调用方用 `parse_assuming_valid` 跳过重复 CRC —— 16KB 块的
-    /// CRC 即使 slicing-by-8 也要 ≈6.6µs，而点查会反复读同一块（DD-075）。
-    /// 缓存关闭时返回 `verified = false`，调用方照常校验（正确性不受影响）。
-    fn block_raw(&self, idx: usize) -> Result<(Arc<Vec<u8>>, bool), SstError> {
+    /// 校验状态一律记在 `verified` 位图里，不再依赖"进缓存前已校验"的隐式不变量：
+    /// 16KB 块的 CRC 要 ≈6.6µs，重复校验纯属浪费。
+    ///
+    /// `hot` 表示"这次访问很可能被重复"（点查）。只有热块才写进 block cache：
+    /// 顺序扫描每块只碰一次，写缓存等于把整份数据 memcpy 一遍再把缓存冲刷掉。
+    pub(crate) fn raw_block(
+        &self,
+        idx: usize,
+        hot: bool,
+    ) -> Result<(RawBlock<'_>, bool), SstError> {
         let handle = self
             .index
             .get(idx)
             .ok_or_else(|| SstError::Corrupt(format!("block 下标越界: {idx}")))?
             .1;
+        let verified = self
+            .verified
+            .get(idx)
+            .map(|f| f.load(Ordering::Relaxed))
+            .unwrap_or(false);
         if let Some(c) = &self.cache {
             if let Some(b) = c.get(self.sst_id, idx) {
-                return Ok((Arc::clone(&b.raw), true)); // 命中：零拷贝 + 已校验
+                return Ok((RawBlock::Owned(Arc::clone(&b.raw)), verified));
             }
-            let raw = Arc::new(read_block(&*self.file, handle)?);
-            // 插入前校验一次，把"已校验"变成缓存不变量。
-            Block::verify(&raw)?;
-            c.insert(
-                self.sst_id,
-                idx,
-                Arc::new(CachedBlock::new(Arc::clone(&raw))),
-            );
-            return Ok((raw, true));
         }
-        Ok((Arc::new(read_block(&*self.file, handle)?), false))
+        if let Some(m) = &self.map {
+            if let Some(bytes) = m.slice(handle.offset as usize, handle.len as usize) {
+                if hot {
+                    if let Some(c) = &self.cache {
+                        // 拷一次进缓存，后续同一块的读就完全不用碰映射页。
+                        let owned = Arc::new(bytes.to_vec());
+                        c.insert(
+                            self.sst_id,
+                            idx,
+                            Arc::new(CachedBlock::new(Arc::clone(&owned))),
+                        );
+                    }
+                }
+                return Ok((
+                    RawBlock::Mapped {
+                        bytes,
+                        off: handle.offset,
+                    },
+                    verified,
+                ));
+            }
+        }
+        let raw = Arc::new(read_block(&*self.file, handle)?);
+        if hot {
+            if let Some(c) = &self.cache {
+                c.insert(
+                    self.sst_id,
+                    idx,
+                    Arc::new(CachedBlock::new(Arc::clone(&raw))),
+                );
+            }
+        }
+        Ok((RawBlock::Owned(raw), verified))
+    }
+
+    /// 标记某块已校验（mmap 路径下避免重复算 CRC）。
+    pub(crate) fn mark_verified(&self, idx: usize) {
+        if let Some(f) = self.verified.get(idx) {
+            f.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// 按区间借用 mmap 字节（零拷贝游标用）。
+    pub(crate) fn mapped_slice(&self, off: u64, len: usize) -> Option<&[u8]> {
+        self.map.as_ref()?.slice(off as usize, len)
+    }
+
+    /// 是否成功建立了整文件映射。
+    pub fn has_map(&self) -> bool {
+        self.map.is_some()
     }
 
     pub fn path(&self) -> &Path {
@@ -202,11 +315,13 @@ impl SstReader {
         let Some(idx) = upper_bound(&self.index, user_key) else {
             return Ok(None);
         };
-        let (raw, verified) = self.block_raw(idx)?;
+        let (raw, verified) = self.raw_block(idx, true)?;
         let block = if verified {
-            Block::parse_assuming_valid(&raw)?
+            Block::parse_assuming_valid(raw.as_slice())?
         } else {
-            Block::parse(&raw)?
+            Block::verify(raw.as_slice())?;
+            self.mark_verified(idx); // 一块只校验一次
+            Block::parse_assuming_valid(raw.as_slice())?
         };
         Ok(block.get(user_key)?.map(|e| SstValue {
             value_ref: e.value_ref,
@@ -216,11 +331,13 @@ impl SstReader {
 
     /// 顺序读取某个 data block 的全部条目（compaction/verify 用）。
     pub fn read_block_entries(&self, idx: usize) -> Result<Vec<(Vec<u8>, SstValue)>, SstError> {
-        let (raw, verified) = self.block_raw(idx)?;
+        let (raw, verified) = self.raw_block(idx, false)?;
         let block = if verified {
-            Block::parse_assuming_valid(&raw)?
+            Block::parse_assuming_valid(raw.as_slice())?
         } else {
-            Block::parse(&raw)?
+            Block::verify(raw.as_slice())?;
+            self.mark_verified(idx);
+            Block::parse_assuming_valid(raw.as_slice())?
         };
         let mut it = block.iter();
         let mut out = Vec::new();

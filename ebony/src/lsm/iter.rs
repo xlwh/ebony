@@ -22,7 +22,9 @@
 //! 因此归并的内存占用与"总数据量"无关，只与"来源数 × 单块大小"有关。
 
 use crate::lsm::memtable::{Entry, SkipIter, SkipIterRev};
+use crate::lsm::sst::reader::RawBlock;
 use crate::lsm::sst::{SstError, SstReader, SstValue};
+use crate::types::sst_block::{decode_entry, locate_in_payload, Block, COMPRESSION_NONE};
 use crate::types::value_ref::ValueRef;
 use std::sync::Arc;
 
@@ -36,44 +38,114 @@ pub struct MergedEntry {
     pub is_deletion: bool,
 }
 
-/// memtable 游标：缓冲一条 peek 结果（跳表迭代器本身不可 Clone）。
-struct MemCursor<I> {
-    it: I,
-    peeked: Option<MergedEntry>,
+/// 归并输出的**复用缓冲**：扫描热路径用它做到"每行零分配"。
+///
+/// 旧实现每输出一行都要新建 `key: Vec` + `inline: Vec`（100B 值一趟 10 万行 =
+/// 20 万次分配），这些分配在 scan/seek 里占了大头；现在两块缓冲跨行复用。
+#[derive(Debug, Default)]
+pub struct RowBuf {
+    pub key: Vec<u8>,
+    pub value: Vec<u8>,
+    /// 本行最新版本的引用。
+    pub value_ref: Option<ValueRef>,
+    /// `value` 里是否已装好内联值（vLog 值需要调用方另行解析）。
+    pub has_value: bool,
 }
 
-impl<'a, I: Iterator<Item = Entry<'a>>> MemCursor<I> {
+impl RowBuf {
+    #[inline]
+    pub fn key(&self) -> &[u8] {
+        &self.key
+    }
+
+    #[inline]
+    pub fn value(&self) -> &[u8] {
+        &self.value
+    }
+}
+
+/// [`MergingIter::next_row`] 借出的单行视图（借用自 [`RowBuf`]）。
+pub struct Row<'a> {
+    pub key: &'a [u8],
+    /// 内联值字节；`None` 表示要按 `value_ref` 去 vLog 取。
+    pub value: Option<&'a [u8]>,
+    pub value_ref: ValueRef,
+}
+
+/// memtable 游标：缓冲一条 peek 结果（跳表迭代器本身不可 Clone）。
+///
+/// 缓冲的是 [`Entry`]（纯引用 + `Copy`），因此 peek 直接返回跳表内存里的 key，
+/// 不做任何拷贝。
+struct MemCursor<'a, I> {
+    it: I,
+    peeked: Option<Entry<'a>>,
+}
+
+impl<'a, I: Iterator<Item = Entry<'a>>> MemCursor<'a, I> {
     fn ensure(&mut self) {
         if self.peeked.is_none() {
-            self.peeked = self.it.next().map(|e: Entry<'_>| MergedEntry {
-                key: e.user_key().to_vec(),
-                value_ref: e.value_ref,
-                inline: e.inline.map(|v| v.to_vec()),
-                is_deletion: e.is_deletion(),
-            });
+            self.peeked = self.it.next();
         }
     }
 
     fn peek_key(&mut self) -> Option<&[u8]> {
         self.ensure();
-        self.peeked.as_ref().map(|e| e.key.as_slice())
+        self.peeked.as_ref().map(|e| e.user_key())
     }
 
-    fn take(&mut self) -> Option<MergedEntry> {
+    /// 吐掉当前条目；`want_value = false` 表示它已被更新的版本覆盖，不必复制值。
+    fn take_into(&mut self, out: &mut RowBuf, want_value: bool) {
         self.ensure();
-        self.peeked.take()
+        let Some(e) = self.peeked.take() else {
+            return;
+        };
+        if !want_value {
+            return;
+        }
+        out.value_ref = Some(e.value_ref);
+        out.value.clear();
+        out.has_value = false;
+        if let Some(v) = e.inline {
+            out.value.extend_from_slice(v);
+            out.has_value = true;
+        }
     }
 }
 
-/// SST 游标：一次只驻留一个 block。
+/// 当前 block 的 payload（entries + restart 表）来源。
+enum BlockSrc {
+    /// 还没有加载块。
+    None,
+    /// 未压缩块：payload 是映射文件里的连续一段，**零拷贝**。
+    Mapped { off: u64, len: usize },
+    /// 自有 payload：压缩块解压结果，或没有 mmap 时的 `pread` 结果。
+    Owned { bytes: Arc<Vec<u8>>, len: usize },
+}
+
+/// SST 正向游标：一次只驻留一个 block，**块内逐条惰性解码**。
 ///
-/// `block` 用 [`std::vec::IntoIter`] 而不是 `Vec + pos`：取条目时 `next()` 直接
-/// **移动**所有权，不再 clone。旧实现 `block[pos].clone()` 会把 key 和 value
-/// 各复制一遍——4KB 内联值下等于每条记录多一次 4KB memcpy（scan 家族的主要浪费）。
+/// 旧实现每进一个块就把整块条目物化成 `Vec<(Vec<u8>, SstValue)>`：每条一次 key
+/// 分配 + 一次内联值分配，4KB 值下等于每次扫描多两次 4KB memcpy。现在只保留
+/// "当前条目的 key"（复用缓冲）与内联值的**偏移区间**，值字节在真正要输出时才
+/// 从映射页拷一次。
 struct SstCursor {
     reader: Arc<SstReader>,
-    block_idx: usize,
-    block: std::vec::IntoIter<(Vec<u8>, SstValue)>,
+    /// 下一个要加载的块下标。
+    next_block: usize,
+    src: BlockSrc,
+    /// 当前块 restart 表（跨块复用同一个 `Vec`）。
+    restarts: Vec<u32>,
+    /// 当前块 entries 区长度（payload 内偏移）。
+    entries_end: usize,
+    /// 下一个待解码条目在 payload 内的偏移。
+    cur: usize,
+    /// 当前条目的 key（复用缓冲）。
+    key: Vec<u8>,
+    value_ref: ValueRef,
+    /// 当前条目内联值的 `(payload 内偏移, 长度)`；`None` 表示走 vLog。
+    inline: Option<(usize, usize)>,
+    /// `key/value_ref/inline` 是否已装好一条待产出的条目。
+    ready: bool,
     done: bool,
 }
 
@@ -81,64 +153,187 @@ impl SstCursor {
     fn new(reader: Arc<SstReader>) -> Self {
         SstCursor {
             reader,
-            block_idx: 0,
-            block: Vec::new().into_iter(),
+            next_block: 0,
+            src: BlockSrc::None,
+            restarts: Vec::new(),
+            entries_end: 0,
+            cur: 0,
+            key: Vec::new(),
+            value_ref: ValueRef::TOMBSTONE,
+            inline: None,
+            ready: false,
             done: false,
+        }
+    }
+
+    /// 当前块 payload（不含 trailer）。
+    #[inline]
+    fn payload(&self) -> &[u8] {
+        match &self.src {
+            BlockSrc::Mapped { off, len } => self.reader.mapped_slice(*off, *len).unwrap_or(&[]),
+            BlockSrc::Owned { bytes, len } => &bytes[..*len],
+            BlockSrc::None => &[],
+        }
+    }
+
+    /// 加载一个块：CRC 一次性校验 + 解析 restart 表 + 选定零拷贝来源。
+    fn load_block(&mut self, idx: usize) -> Result<(), SstError> {
+        // 顺序扫描不写 block cache：每块只碰一次，写缓存只会把缓存冲刷一遍。
+        let (raw, verified) = self.reader.raw_block(idx, false)?;
+        if !verified {
+            Block::verify(raw.as_slice())?;
+            self.reader.mark_verified(idx); // 一块只校验一次
+        }
+        let mut payload: Option<Vec<u8>> = None;
+        {
+            let blk = Block::parse_assuming_valid(raw.as_slice())?;
+            self.restarts.clear();
+            self.restarts.extend_from_slice(blk.restarts());
+            self.entries_end = blk.entries_end();
+            if blk.compression() != COMPRESSION_NONE {
+                // 压缩块无法借用映射页：解压一次，块内仍然零分配。
+                payload = Some(blk.into_payload());
+            }
+        }
+        self.cur = 0;
+        self.src = match (payload, raw) {
+            (Some(bytes), _) => BlockSrc::Owned {
+                len: bytes.len(),
+                bytes: Arc::new(bytes),
+            },
+            (None, RawBlock::Mapped { off, .. }) => BlockSrc::Mapped {
+                off,
+                len: self.entries_end,
+            },
+            (None, RawBlock::Owned(bytes)) => BlockSrc::Owned {
+                len: self.entries_end,
+                bytes,
+            },
+        };
+        Ok(())
+    }
+
+    /// 解码 `cur` 处条目写入当前状态，并把 `cur` 推进到下一条。
+    fn decode_cur(&mut self) -> Result<bool, SstError> {
+        let Self {
+            reader,
+            src,
+            entries_end,
+            cur,
+            key,
+            value_ref,
+            inline,
+            ..
+        } = self;
+        let data: &[u8] = match src {
+            BlockSrc::Mapped { off, len } => reader.mapped_slice(*off, *len).unwrap_or(&[]),
+            BlockSrc::Owned { bytes, len } => &bytes[..*len],
+            BlockSrc::None => return Ok(false),
+        };
+        if *cur >= *entries_end {
+            return Ok(false);
+        }
+        let (r, inl, next) = decode_entry(data, *cur, key)?;
+        *value_ref = r;
+        *inline = inl.map(|v| (v.as_ptr() as usize - data.as_ptr() as usize, v.len()));
+        *cur = next;
+        Ok(true)
+    }
+
+    /// 保证游标停在一条有效记录上（或标记读完）。
+    fn ensure(&mut self) -> Result<(), SstError> {
+        loop {
+            if self.ready || self.done {
+                return Ok(());
+            }
+            if self.decode_cur()? {
+                self.ready = true;
+                return Ok(());
+            }
+            if self.next_block >= self.reader.block_count() {
+                self.done = true;
+                return Ok(());
+            }
+            let idx = self.next_block;
+            self.next_block += 1;
+            self.load_block(idx)?;
         }
     }
 
     /// 定位到第一条 `key >= target` 的 entry（DD-076）。
     ///
-    /// 先用 index 的 `upper_bound` 找到候选 block（**不再从第 0 块开始**），
-    /// 再在块内线性推进。修复前范围扫描是 O(总键数)：1M 键下每次 seek 要 154ms。
+    /// 先用 index 的 `upper_bound` 找到候选 block，再在块内做 restart 二分 +
+    /// 线性推进；与旧实现相比省掉了"整块物化"。
     fn seek(&mut self, target: &[u8]) -> Result<(), SstError> {
         let Some(idx) = self.reader.block_index_for(target) else {
             // 目标超出本文件的 key 上界 ⇒ 该来源已读完
-            self.block = Vec::new().into_iter();
-            self.block_idx = self.reader.block_count();
             self.done = true;
+            self.ready = false;
             return Ok(());
         };
-        self.block = self.reader.read_block_entries(idx)?.into_iter();
-        self.block_idx = idx + 1;
+        self.next_block = idx + 1;
         self.done = false;
-        while let Some((k, _)) = self.block.as_slice().first() {
-            if k.as_slice() >= target {
-                break;
-            }
-            self.block.next();
-        }
-        self.ensure()
+        self.ready = false;
+        self.load_block(idx)?;
+        self.seek_in_block(target)
     }
 
-    /// 保证游标停在一条有效记录上（或标记读完）。
-    fn ensure(&mut self) -> Result<(), SstError> {
-        while self.block.as_slice().is_empty() && !self.done {
-            if self.block_idx >= self.reader.block_count() {
-                self.done = true;
-                break;
-            }
-            self.block = self.reader.read_block_entries(self.block_idx)?.into_iter();
-            self.block_idx += 1;
-        }
+    fn seek_in_block(&mut self, target: &[u8]) -> Result<(), SstError> {
+        let Self {
+            reader,
+            src,
+            restarts,
+            cur,
+            key,
+            ..
+        } = self;
+        let data: &[u8] = match src {
+            BlockSrc::Mapped { off, len } => reader.mapped_slice(*off, *len).unwrap_or(&[]),
+            BlockSrc::Owned { bytes, len } => &bytes[..*len],
+            BlockSrc::None => return Ok(()),
+        };
+        // 块内二分：先按 restart 表跳到最近的锚点，再线性推进到 `>= target`。
+        let mut scratch = std::mem::take(key);
+        let start = locate_in_payload(data, restarts, target, &mut scratch)?;
+        *key = scratch;
+        *cur = start;
         Ok(())
     }
 
     fn peek_key(&mut self) -> Result<Option<&[u8]>, SstError> {
         self.ensure()?;
-        Ok(self.block.as_slice().first().map(|(k, _)| k.as_slice()))
+        Ok(if self.ready {
+            Some(self.key.as_slice())
+        } else {
+            None
+        })
     }
 
-    fn take(&mut self) -> Result<Option<(Vec<u8>, SstValue)>, SstError> {
+    /// 吐掉当前条目；`want_value = false` 表示值已被覆盖，只解码不复制。
+    fn take_into(&mut self, out: &mut RowBuf, want_value: bool) -> Result<(), SstError> {
         self.ensure()?;
-        Ok(self.block.next())
+        if !self.ready {
+            return Ok(());
+        }
+        self.ready = false;
+        if want_value {
+            out.value_ref = Some(self.value_ref);
+            out.value.clear();
+            out.has_value = false;
+            if let Some((off, len)) = self.inline {
+                let data = self.payload();
+                out.value.extend_from_slice(&data[off..off + len]);
+                out.has_value = true;
+            }
+        }
+        Ok(())
     }
 }
 
 /// SST 反向游标（M3）：一次驻留一个 block，块内从尾部往前取。
 ///
-/// 与正向游标同理，取条目走 `pop()`（移动所有权），只有 `seek_before` 时
-/// `truncate` 到前驱位置。
+/// 反向遍历需要随机定位（块内任意位置），无法像正向那样惰性解码，因此仍物化
+/// 单块条目；`take_into` 走 `pop()`（移动所有权），不复制。
 struct SstCursorRev {
     reader: Arc<SstReader>,
     /// 当前块下标。
@@ -221,16 +416,27 @@ impl SstCursorRev {
         Ok(self.block.last().map(|(k, _)| k.as_slice()))
     }
 
-    fn take(&mut self) -> Result<Option<(Vec<u8>, SstValue)>, SstError> {
+    fn take_into(&mut self, out: &mut RowBuf, want_value: bool) -> Result<(), SstError> {
         self.ensure()?;
-        Ok(self.block.pop())
+        let Some((_, v)) = self.block.pop() else {
+            return Ok(());
+        };
+        if want_value {
+            out.value_ref = Some(v.value_ref);
+            out.value.clear();
+            out.has_value = v.inline.is_some();
+            if let Some(b) = v.inline {
+                out.value.extend_from_slice(&b);
+            }
+        }
+        Ok(())
     }
 }
 
 /// 一个来源的游标。
 enum Cursor<'a> {
-    Mem(MemCursor<SkipIter<'a>>),
-    MemRev(MemCursor<SkipIterRev<'a>>),
+    Mem(MemCursor<'a, SkipIter<'a>>),
+    MemRev(MemCursor<'a, SkipIterRev<'a>>),
     Sst(SstCursor),
     SstRev(SstCursorRev),
 }
@@ -245,22 +451,18 @@ impl Cursor<'_> {
         }
     }
 
-    fn take(&mut self) -> Result<Option<MergedEntry>, SstError> {
+    fn take_into(&mut self, out: &mut RowBuf, want_value: bool) -> Result<(), SstError> {
         match self {
-            Cursor::Mem(c) => Ok(c.take()),
-            Cursor::MemRev(c) => Ok(c.take()),
-            Cursor::Sst(c) => Ok(c.take()?.map(|(k, v)| MergedEntry {
-                key: k,
-                value_ref: v.value_ref,
-                inline: v.inline,
-                is_deletion: v.value_ref.is_tombstone(),
-            })),
-            Cursor::SstRev(c) => Ok(c.take()?.map(|(k, v)| MergedEntry {
-                key: k,
-                value_ref: v.value_ref,
-                inline: v.inline,
-                is_deletion: v.value_ref.is_tombstone(),
-            })),
+            Cursor::Mem(c) => {
+                c.take_into(out, want_value);
+                Ok(())
+            }
+            Cursor::MemRev(c) => {
+                c.take_into(out, want_value);
+                Ok(())
+            }
+            Cursor::Sst(c) => c.take_into(out, want_value),
+            Cursor::SstRev(c) => c.take_into(out, want_value),
         }
     }
 }
@@ -268,9 +470,6 @@ impl Cursor<'_> {
 /// 合并迭代器。
 pub struct MergingIter<'a> {
     cursors: Vec<Cursor<'a>>,
-    /// 复用缓冲区：每轮找最小 key 时不再新分配一个 `Vec`
-    /// （旧实现每条输出记录一次 `k.to_vec()`，10 万条 = 10 万次分配）。
-    key_buf: Vec<u8>,
 }
 
 impl<'a> MergingIter<'a> {
@@ -283,10 +482,7 @@ impl<'a> MergingIter<'a> {
         for r in ssts {
             cursors.push(Cursor::Sst(SstCursor::new(r)));
         }
-        MergingIter {
-            cursors,
-            key_buf: Vec::new(),
-        }
+        MergingIter { cursors }
     }
 
     /// 把所有 **SST** 游标定位到第一条 `key >= target`（DD-076）。
@@ -302,25 +498,20 @@ impl<'a> MergingIter<'a> {
         Ok(())
     }
 
-    /// 取下一条（跳过被覆盖的旧版本与墓碑）。
-    pub fn next_entry(&mut self) -> Result<Option<MergedEntry>, SstError> {
-        // 复用 key 缓冲区；出错时也要放回去（否则每遇一次 IO 错就退化成新分配）。
-        let mut key = std::mem::take(&mut self.key_buf);
-        let r = self.next_entry_with(&mut key);
-        self.key_buf = key;
-        r
-    }
-
-    fn next_entry_with(&mut self, key: &mut Vec<u8>) -> Result<Option<MergedEntry>, SstError> {
+    /// 取下一条可用记录，写进调用方的复用缓冲并借出视图（跳墓碑与旧版本）。
+    ///
+    /// 这是扫描热路径的零分配入口：`key`/`value` 都写进 `out` 里跨行复用的两块
+    /// `Vec`，每行只做必要的 memcpy，不再新建任何 `Vec`。
+    pub fn next_row<'b>(&mut self, out: &'b mut RowBuf) -> Result<Option<Row<'b>>, SstError> {
         loop {
             // 1) 找当前最小 key
-            key.clear();
+            out.key.clear();
             let mut found = false;
             for c in self.cursors.iter_mut() {
                 if let Some(k) = c.peek_key()? {
-                    if !found || k < key.as_slice() {
-                        key.clear();
-                        key.extend_from_slice(k);
+                    if !found || k < out.key.as_slice() {
+                        out.key.clear();
+                        out.key.extend_from_slice(k);
                         found = true;
                     }
                 }
@@ -334,28 +525,49 @@ impl<'a> MergingIter<'a> {
             // 注意：**同一个游标里也可能有多条同 key 记录**（memtable 保留了同一
             // user_key 的多个 seqno 版本），所以每个游标要一直取到 key 变化为止，
             // 否则旧版本会在下一轮被当成新 key 再输出一次。
-            let mut winner: Option<MergedEntry> = None;
+            out.value_ref = None;
+            out.has_value = false;
+            let mut winner = false;
             for c in self.cursors.iter_mut() {
                 loop {
-                    let hit = c.peek_key()?.map(|k| k == key.as_slice()).unwrap_or(false);
+                    let hit = matches!(c.peek_key()?, Some(k) if k == out.key.as_slice());
                     if !hit {
                         break;
                     }
-                    let entry = c.take()?.expect("peek 命中后 take 必然成功");
-                    if winner.is_none() {
-                        winner = Some(entry);
-                    }
+                    c.take_into(&mut *out, !winner)?;
+                    winner = true;
                     // 其余同 key 条目都是旧版本，直接丢弃
                 }
             }
-
-            match winner {
-                Some(e) if !e.is_deletion => return Ok(Some(e)),
-                // 墓碑：该 key 不产出，继续下一个 key
-                Some(_) => continue,
-                None => continue,
+            if !winner {
+                continue;
             }
+            if out.value_ref.map(|r| r.is_tombstone()).unwrap_or(true) {
+                // 墓碑：该 key 不产出，继续下一个 key
+                continue;
+            }
+            let value_ref = out.value_ref.expect("winner 必然写过 value_ref");
+            return Ok(Some(Row {
+                key: &out.key,
+                value: if out.has_value {
+                    Some(&out.value)
+                } else {
+                    None
+                },
+                value_ref,
+            }));
         }
+    }
+
+    /// 取下一条（物化成 [`MergedEntry`]，非热路径用）。
+    pub fn next_entry(&mut self) -> Result<Option<MergedEntry>, SstError> {
+        let mut buf = RowBuf::default();
+        Ok(self.next_row(&mut buf)?.map(|r| MergedEntry {
+            key: r.key.to_vec(),
+            value_ref: r.value_ref,
+            inline: r.value.map(|v| v.to_vec()),
+            is_deletion: false,
+        }))
     }
 
     /// 收集剩余全部（便捷方法，非热路径）。
@@ -377,8 +589,6 @@ impl<'a> MergingIter<'a> {
 ///    **旧**版本 —— 因此赢家是**最后**取到的那条，而不是第一条（见下方注释）。
 pub struct MergingIterRev<'a> {
     cursors: Vec<Cursor<'a>>,
-    /// 同 [`MergingIter::key_buf`]：复用找最大 key 的缓冲区。
-    key_buf: Vec<u8>,
 }
 
 impl<'a> MergingIterRev<'a> {
@@ -393,10 +603,7 @@ impl<'a> MergingIterRev<'a> {
         for r in ssts {
             cursors.push(Cursor::SstRev(SstCursorRev::new(r)));
         }
-        MergingIterRev {
-            cursors,
-            key_buf: Vec::new(),
-        }
+        MergingIterRev { cursors }
     }
 
     /// 把所有 **SST** 游标定位到最后一处 `key < before`（`None` = 文件末尾）。
@@ -409,24 +616,17 @@ impl<'a> MergingIterRev<'a> {
         Ok(())
     }
 
-    /// 取下一条（跳过被覆盖的旧版本与墓碑）。
-    pub fn next_entry(&mut self) -> Result<Option<MergedEntry>, SstError> {
-        let mut key = std::mem::take(&mut self.key_buf);
-        let r = self.next_entry_with(&mut key);
-        self.key_buf = key;
-        r
-    }
-
-    fn next_entry_with(&mut self, key: &mut Vec<u8>) -> Result<Option<MergedEntry>, SstError> {
+    /// 取下一条可用记录（`out` 复用缓冲，语义同 [`MergingIter::next_row`]）。
+    pub fn next_row<'b>(&mut self, out: &'b mut RowBuf) -> Result<Option<Row<'b>>, SstError> {
         loop {
             // 1) 找当前最大 key
-            key.clear();
+            out.key.clear();
             let mut found = false;
             for c in self.cursors.iter_mut() {
                 if let Some(k) = c.peek_key()? {
-                    if !found || k > key.as_slice() {
-                        key.clear();
-                        key.extend_from_slice(k);
+                    if !found || k > out.key.as_slice() {
+                        out.key.clear();
+                        out.key.extend_from_slice(k);
                         found = true;
                     }
                 }
@@ -440,33 +640,52 @@ impl<'a> MergingIterRev<'a> {
             // 赢家规则与前向相反：反向迭代在同一 user_key 上先吐出**旧**版本
             // （内部 key 的 tag 是 `BE(!seqno)`，seqno 越小越靠后），所以同一游标内
             // **最后**取到的那条才是最新版本；且只有**最靠前（最新）的游标**有权定胜负。
-            let mut winner: Option<MergedEntry> = None;
+            out.value_ref = None;
+            out.has_value = false;
             let mut locked = false;
             for c in self.cursors.iter_mut() {
                 let mut got_any = false;
                 loop {
-                    let hit = c.peek_key()?.map(|k| k == key.as_slice()).unwrap_or(false);
+                    let hit = matches!(c.peek_key()?, Some(k) if k == out.key.as_slice());
                     if !hit {
                         break;
                     }
-                    let entry = c.take()?.expect("peek 命中后 take 必然成功");
+                    // 未锁定时每次覆盖 ⇒ 循环结束时留下的正是该游标的最后一条（最新版本）
+                    c.take_into(&mut *out, !locked)?;
                     got_any = true;
-                    if !locked {
-                        winner = Some(entry);
-                    }
                 }
                 if got_any {
                     locked = true;
                 }
             }
-
-            match winner {
-                Some(e) if !e.is_deletion => return Ok(Some(e)),
-                // 墓碑：该 key 不产出，继续下一个 key
-                Some(_) => continue,
-                None => continue,
+            if !locked {
+                continue;
             }
+            if out.value_ref.map(|r| r.is_tombstone()).unwrap_or(true) {
+                continue;
+            }
+            let value_ref = out.value_ref.expect("locked 必然写过 value_ref");
+            return Ok(Some(Row {
+                key: &out.key,
+                value: if out.has_value {
+                    Some(&out.value)
+                } else {
+                    None
+                },
+                value_ref,
+            }));
         }
+    }
+
+    /// 取下一条（物化成 [`MergedEntry`]，非热路径用）。
+    pub fn next_entry(&mut self) -> Result<Option<MergedEntry>, SstError> {
+        let mut buf = RowBuf::default();
+        Ok(self.next_row(&mut buf)?.map(|r| MergedEntry {
+            key: r.key.to_vec(),
+            value_ref: r.value_ref,
+            inline: r.value.map(|v| v.to_vec()),
+            is_deletion: false,
+        }))
     }
 
     /// 收集剩余全部（便捷方法，非热路径），结果按键**降序**。

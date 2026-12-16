@@ -90,14 +90,29 @@ impl VlogReader {
 
     /// 读取 `(seg_id, offset, len)` 处的 value。
     pub fn get(&self, seg_id: u32, offset: u64, len: u32) -> Result<Vec<u8>, VlogError> {
+        let mut out = Vec::new();
+        self.get_into(seg_id, offset, len, &mut out)?;
+        Ok(out)
+    }
+
+    /// 把 `(seg_id, offset, len)` 处的 value **追加**进调用方缓冲。
+    ///
+    /// 扫描热路径用它省掉每行一次 `Vec` 分配：值直接拷进跨行复用的输出缓冲。
+    pub fn get_into(
+        &self,
+        seg_id: u32,
+        offset: u64,
+        len: u32,
+        out: &mut Vec<u8>,
+    ) -> Result<(), VlogError> {
         // **快路径：直接从内存映射读**（N1，见 DD-087）。
         //
         // 为什么这是最大的一笔：实测随机位 pread(4KB) ≈ 959ns，而 mmap 之后
         // 同一次读只是内存访问 ≈ 100ns。零拷贝（省掉那次 `to_vec`）只值 42ns，
         // 所以真正该做的是 mmap，而不是零拷贝。
         if let Some(map) = self.map_of(seg_id) {
-            if let Some(v) = self.read_mapped(&map, seg_id, offset, len)? {
-                return Ok(v);
+            if self.read_mapped_into(&map, seg_id, offset, len, out)? {
+                return Ok(());
             }
             // 映射没覆盖到（活跃段刚追加）⇒ 落到 pread 路径，保证正确性。
         }
@@ -148,11 +163,11 @@ impl VlogReader {
         }
         self.reads.fetch_add(1, Ordering::Relaxed);
         self.read_bytes.fetch_add(total as u64, Ordering::Relaxed);
-        let value = parsed.value.to_vec();
+        out.extend_from_slice(parsed.value);
         if !already {
             self.verified.insert(seg_id, offset);
         }
-        Ok(value)
+        Ok(())
     }
 
     /// 解析 entry：值够大且**已经校验过**就跳过 CRC。
@@ -187,20 +202,21 @@ impl VlogReader {
         self.verified.len()
     }
 
-    /// 从映射里读一条 entry。返回 `Ok(None)` 表示**映射不够长**（应回退 pread），
+    /// 从映射里读一条 entry，映射没覆盖到时返回 `Ok(false)`（应回退 pread），
     /// 其余错误照常上抛。
-    fn read_mapped(
+    fn read_mapped_into(
         &self,
         map: &Arc<dyn MappedBytes>,
         seg_id: u32,
         offset: u64,
         len: u32,
-    ) -> Result<Option<Vec<u8>>, VlogError> {
+        out: &mut Vec<u8>,
+    ) -> Result<bool, VlogError> {
         let Ok(off) = usize::try_from(offset) else {
-            return Ok(None);
+            return Ok(false);
         };
         let Some(hdr) = map.slice(off, VLOG_HEADER_SIZE) else {
-            return Ok(None);
+            return Ok(false);
         };
         let klen = u16::from_le_bytes([hdr[5], hdr[6]]) as usize;
         let vlen = u32::from_le_bytes([hdr[7], hdr[8], hdr[9], hdr[10]]) as usize;
@@ -211,16 +227,16 @@ impl VlogReader {
         }
         let total = VLOG_HEADER_SIZE + klen + vlen + padding_for(klen, vlen);
         let Some(entry) = map.slice(off, total) else {
-            return Ok(None); // 映射短了，回退 pread
+            return Ok(false); // 映射短了，回退 pread
         };
         let (parsed, already) = self.parse_entry_cached(entry, seg_id, offset, len)?;
         self.reads.fetch_add(1, Ordering::Relaxed);
         self.read_bytes.fetch_add(total as u64, Ordering::Relaxed);
-        let value = parsed.value.to_vec();
+        out.extend_from_slice(parsed.value);
         if !already {
             self.verified.insert(seg_id, offset);
         }
-        Ok(Some(value))
+        Ok(true)
     }
 
     /// 连 key 一起读（GC 扫描用）。
