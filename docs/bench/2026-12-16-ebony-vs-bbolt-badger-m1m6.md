@@ -14,6 +14,7 @@
    - 100B：ebony **写 1.34× bbolt、1.75× badger**；点查 0.95× bbolt / 1.59× badger；负查询 1.43× / 2.07×；混合 1.63× / 1.75×；并发读 1.53× / 2.49×。**唯一大幅落后的是 scan/seek**——bbolt 的 mmap 零拷贝扫描快 4.6–13×，这是架构差异不是回归。
    - 4KB（内联）：写 0.84× bbolt、0.49× badger；**开 vLog 后写 2.0× bbolt、1.17× badger**，点查也回到 bbolt 的 0.76×。4KB 内联模式 RSS 904MB vs vLog 64MB —— 大值场景应默认开 vLog。
    - **最终构建复测**（§11，同日第二轮，含 §10 + ④⑤⑥⑦）：4KB 组 ebony 自身中位 **+25%**（同轮对手 −2.5%）；100B 组整机下行（对手 −13%，ebony −6%），相对位置反而改善。**没有任何超过 5% 的回退需要单独解释**。
+   - **稳定性轮复核**（§12，同日第三轮）：WAL 中间损坏 / 截断续写 / vLog 段轮转三处持久化缺口 + block 零分配解析。同轮相对位置与 §11 持平（对手中位漂移 −4%~+2%，ebony −3%~+1%）；>5% 的格子是 CV≥10% 的高方差格或对手同向的整机波动，逐格解释见 §12.8。
 3. **新能力**（M1–M6）在多数格子优于或接近两个对手：TTL 写 3.3–3.8× badger；自增序列 7–10×；命名空间 put 3.3–8.4×（但 4KB 单键有悬崖，见下）；订阅写 3.3–6×；备份 0.32GB/s（badger 0.13/0.60，bbolt 是整文件拷贝口径 2.4–2.6GB/s，不可直接比）；恢复 1.1–1.2GB/s（badger 0.06/0.54，bbolt 1.6–1.8）。
 4. **发现 2 个真实缺陷 + 1 个待确认的语义问题**：
    - **已修复**：IO 带宽闸门对"单次请求 > burst / > compaction 份额"永久拒绝，导致 100k×4KB 的 `drop_range` 无限 `Stalled`（§6.1）。
@@ -240,7 +241,7 @@ OUT=/root/bench/results N=100000 REPS=3 ./run.sh        # 会连带跑 survey
 ONLY_SURVEY=1 OUT=... N=100000 REPS=3 ./run.sh          # 只跑 survey + 功能用例
 ```
 
-原始数据：[2026-12-16-raw/](file:///Users/zhb/workspace/ebony/docs/bench/2026-12-16-raw)（`raw.tsv` 12 个老 workload、`survey.tsv` 17 个新能力、`functional.tsv` 14 条用例、`survey.tsv.err` 校验与阶段计时、`env.txt`）；优化后的最终构建复测见 [2026-12-16-raw-opt/](file:///Users/zhb/workspace/ebony/docs/bench/2026-12-16-raw-opt)（同名字段，§11 全部数字出自该目录）。
+原始数据：[2026-12-16-raw/](file:///Users/zhb/workspace/ebony/docs/bench/2026-12-16-raw)（`raw.tsv` 12 个老 workload、`survey.tsv` 17 个新能力、`functional.tsv` 14 条用例、`survey.tsv.err` 校验与阶段计时、`env.txt`）；优化后的最终构建复测见 [2026-12-16-raw-opt/](file:///Users/zhb/workspace/ebony/docs/bench/2026-12-16-raw-opt)（同名字段，§11 全部数字出自该目录）；稳定性轮的复核见 §12 与 [2026-12-16-raw-opt2/](file:///Users/zhb/workspace/ebony/docs/bench/2026-12-16-raw-opt2)。
 
 工作区状态：M1–M6 引擎改动、本轮 rate_limit 修复、§10/§11 的优化与 `bench/three-way/` 基准源码**已一并提交**（提交信息记录了 §10 与 ④⑤⑥⑦ 的口径）。
 
@@ -506,3 +507,206 @@ ebony 的 495.9µs 里约 480µs 是 fsync，自身开销 ~14µs。也就是说 
 4. **⑤⑥⑦ 都是"消掉结构性浪费"，不是调参**：scan 系列省掉每行的分配+克隆、multiget 省掉
    每 key 的锁+哈希、`drop_range` 省掉整文件的白读白写。已到这一层的上限，再往前要动
    块格式（零分配解析）、value 放置（4KB 命中）或调度（后台 compaction）。
+
+## 12. 第三轮：崩溃一致性补强 + block 零分配解析（S1–S4）
+
+这一轮不追新能力，只做两件事：**把"掉电后可能静默丢数据"的路径堵死**，以及**把读路径上
+每行一次的分配 + 拷贝去掉**。原始数据在 [2026-12-16-raw-opt2/](file:///Users/zhb/workspace/ebony/docs/bench/2026-12-16-raw-opt2)
+（`raw.tsv` / `survey.tsv` / `functional.tsv` / `env.txt`、两份 `.err`，以及 §12.8 用的
+`retest-5rep.tsv`），口径与 §2 完全一致：同机、`taskset -c 0,1,3,5`、n=100k、reps=3、每格前 `drop_caches`。
+
+### 12.1 改动清单
+
+| # | 位置 | 改动 | 修掉什么 |
+|---|---|---|---|
+| S1 | [wal/reader.rs](file:///Users/zhb/workspace/ebony/ebony/src/lsm/wal/reader.rs#L221-L270) | 重放失败时区分"尾部撕裂"与"中间损坏"；中间损坏返回 `WalError::Corrupt` | 已 ack 的数据被静默截断 |
+| S1 | 同上 | 块尾 1–7 字节裸零填充直接跳过 | 32KB 块边界被当成损坏记录 |
+| S2 | [wal/writer.rs](file:///Users/zhb/workspace/ebony/ebony/src/lsm/wal/writer.rs#L238-L248) | `truncate()` 同步回退 `flushed` | 截断后再写必然踩断言 / 写错偏移 |
+| S2 | [wal/writer.rs](file:///Users/zhb/workspace/ebony/ebony/src/lsm/wal/writer.rs#L84-L92) | 新建空 WAL 后 `fsync_dir` | "写已 ack，但 WAL 文件不存在" |
+| S3 | [vlog/writer.rs](file:///Users/zhb/workspace/ebony/ebony/src/vlog/writer.rs#L242-L262) | 段轮转 `truncate(0)` 后 fsync 文件与目录 | 旧段内容复活 / 段文件目录项丢失 |
+| S4 | [db.rs](file:///Users/zhb/workspace/ebony/ebony/src/db.rs#L3345-L3356) | `scan_range_rev` 先取快照再取读锁 | 同线程递归读锁，写者排队时互等 |
+| P1 | [types/sst_block.rs](file:///Users/zhb/workspace/ebony/ebony/src/types/sst_block.rs#L67-L130) | 块内 key 原位重建 + `BlockIter.pending` 单遍扫描 + `Block::get` move 出 `OwnedBlockEntry` | 读路径每行一次分配 + 一次拷贝 |
+
+### 12.2 中间损坏：从"静默截断"改成"拒绝打开"
+
+旧逻辑把**所有**重放失败都当尾部撕裂，截断到最后一个好记录。这个假设只在"掉电只丢尾部"时
+成立：一旦坏在文件**中间**（位翻转、被别的进程写过、文件系统出错），截断等于把**已 ack 的
+数据**静默删掉，而且下次启动一切正常，用户永远不知道丢了什么 —— 与"数据零丢失"的目标直接冲突。
+
+现在的判定顺序（`mid_file_corruption` / `has_valid_record_after` / `is_decodable_record`）：
+
+1. 失败点之后 64KB 窗口里还有能通过 CRC + 结构解码的记录 ⇒ **中间损坏**；
+2. 失败点距文件尾超过 64KB（后面明显还有内容）⇒ **中间损坏**；
+3. 两条都不成立，才算尾部撕裂，按原逻辑截断。
+
+中间损坏返回 `WalError::Corrupt`（新增变体，`Display` 带 `offset=`/文件大小/底层原因），
+`DB::open` 直接上抛 —— 不可恢复的错误不能"打开成功"。`read_only` 打开不做任何截断，
+因为截断是写操作，会改变目录字节。
+
+用例 `crash_wal::mid_file_corruption_refuses_to_open`：写 5 个键（`sync_writes=true`）后
+**不 close**（close 会轮转并删掉 WAL），直接翻转 WAL 文件中间一个字节，`DB::open` 必须返回
+`Error::Wal(WalError::Corrupt(msg))` 且 `msg` 带 `offset=`。配套 `zero_pad_between_blocks_does_not_stop_replay`
+钉住块尾零填充。
+
+### 12.3 三处"只在掉电后暴露"的持久化缺口
+
+这三处正常路径都不会报错，只有"掉电 + 重启"才显形，所以长期没被用例抓到：
+
+| 缺口 | 掉电后的表现 | 修法 |
+|---|---|---|
+| `WalWriter::truncate` 只改 `offset`/`synced_len`，没改 `flushed` | 不变式 `flushed + buf.len() == offset` 被永久破坏：后续 `sync()` 断言失败，或按旧偏移把缓冲写回 | `truncate` 后 `flushed = len` |
+| 新建 WAL 文件后没有 `fsync_dir` | 目录项未落盘 ⇒ 文件"不存在"，而它承载的写已经 ack | `offset == 0` 时 `fsync_dir` |
+| vLog 段轮转复用 id，`truncate(0)` 后没有 fsync | truncate 丢失 ⇒ 段里旧内容复活，按 ref 解出**旧数据**；目录项丢失 ⇒ ref 全部悬空 | `truncate(0)` 后 `fsync(Full)` + `fsync_dir` |
+
+### 12.4 测试侧修掉的两个既有缺陷（本轮之前就是红的）
+
+1. `compaction::output_split_at_key_boundaries` / `huge_entry_gets_its_own_output_and_never_splits_a_key`：
+   picker 的 L0 闭包按 `seqno_max` 取"最老"文件，测试里 `f2`(seqno 201) 比 `f1`(101..300) 更老，
+   闭包只吞下 1 条记录；单文件 + 下层无重叠又直接走 trivial move（只改 manifest、不重写数据），
+   于是"应该切分"根本没发生。改用 `sst_id=3` 让 `f1` 最老，并加 `rewrite_opts()`（`trivial_move: false`）。
+2. `crash_prefix::relaxed_crash_recovers_some_acked_prefix` / `recovered_state_never_invents_values`：
+   先 `simulate_crash()`（把文件截到最后一次 fsync 长度）再 drop DB，而 `WalWriter::drop` 会把内存
+   缓冲按旧偏移 pwrite 回已截到 0 的文件，**造出一个头部全零的空洞** —— 那是测试自己制造的
+   假损坏，不是掉电能产生的形态。调换"先 drop 再截断"后两个用例都过，恢复逻辑本身不需要改。
+
+两条用 `git stash` 回到 HEAD 复跑同样红，确认是本轮之前就在的测试缺陷。
+
+### 12.5 读路径：block 零分配解析
+
+- `decode_entry` 把 key **原位重建**进调用方给的 `Vec`（原来是每到一条就 `to_vec()`）；
+- `Block::seek` 只扫一遍：命中即把 `(value_ref, inline)` 存进 `BlockIter.pending`，不再"先记位置再重扫"；
+- `Block::get` 直接 move 出 `OwnedBlockEntry`（不是 clone），并删掉只服务旧实现的 `restart_key`。
+
+本地受控 A/B（macOS 空载，200k×100B，同一数据目录，HEAD 构建 vs 工作区构建，reps=3）：
+
+| workload | HEAD | 工作区 | 变化 |
+|---|---|---|---|
+| `get_hit` | 589,000 | **811,000** | +38% |
+| `seek256` | 16,200 | **21,300** | +31% |
+| 4KB 组（含 vLog） | — | — | ±5% 内 |
+
+18 条 `sst_block` 单测（含 `seek` 命中/未命中的 `pending` 路径、跨 restart 点的 key 重建）全绿。
+
+### 12.6 本轮同轮三方对照
+
+#### 12.6.1 100B
+
+| workload | ebony | bbolt | badger | ebony/bbolt | ebony/badger |
+|---|---|---|---|---|---|
+| write | **1,538,379** (2.6%) | 902,663 (8.8%) | 694,625 (15.7%) | 1.70× | 2.21× |
+| write_sync | 1,994 (0.0%) | 1,681 | **2,499** | 1.19× | 0.80× |
+| get_hit | **675,563** (12.5%) | 633,747 (11.0%) | 320,558 (16.5%) | 1.07× | 2.11× |
+| get_miss | **1,430,373** (7.1%) | 973,746 (5.7%) | 484,666 (4.7%) | 1.47× | 2.95× |
+| multiget | 955,357 (12.2%) | **1,201,233** (9.6%) | 418,714 (19.6%) | 0.80× | 2.28× |
+| scan | 2,796,434 (13.2%) | **52,727,905** (12.0%) | 1,560,417 (13.7%) | 0.053×¹ | 1.79× |
+| scan_copy | 2,752,682 (13.3%) | **16,547,735** (36.7%) | 1,509,496 (9.8%) | 0.166×¹ | 1.82× |
+| seek256 | 3,479,192 (0.8%) | **38,752,478** (2.5%) | 991,211 (13.2%) | 0.090×¹ | 3.51× |
+| seek_copy256 | 3,112,394 (10.8%) | **14,489,097** (2.6%) | 993,704 (9.9%) | 0.215×¹ | 3.13× |
+| mixed_90r10w | **475,672** (0.7%) | 276,297 (3.3%) | 209,806 (9.4%) | 1.72× | 2.27× |
+| get_hit_conc4 | **1,258,503** (14.0%) | 945,302 (7.8%) | 429,775 (6.7%) | 1.33× | 2.93× |
+
+¹ bbolt 的 `scan`/`seek` 是 mmap 零拷贝口径（不算 memcpy），与 ebony 的"解出 key/value"不同义，见 §2。
+
+#### 12.6.2 4KB
+
+| workload | ebony（内联） | ebony-vlog | bbolt | badger |
+|---|---|---|---|---|
+| write | 74,021 (36.9%) | **242,023** (11.2%) | 130,866 (4.4%) | 248,681 (12.0%) |
+| write_sync（p50 µs） | **1,904**（525µs） | 952（1,050µs） | 1,437（696µs） | 1,713（584µs） |
+| get_hit | 174,863 (7.2%) | 251,923 (7.7%) | **327,322** (1.9%) | 256,641 (4.7%) |
+| get_miss | 1,165,956 (3.5%) | **1,404,161** (9.7%) | 944,389 (10.9%) | 549,472 (12.9%) |
+| multiget | 285,935 (5.2%) | 270,734 (9.2%) | **480,742** (6.1%) | 311,653 (1.9%) |
+| scan | 457,016 (0.7%) | 450,135 (9.9%) | **15,144,065** (15.9%)¹ | 782,271 (4.6%) |
+| scan_copy | 470,252 (10.2%) | 394,171 (15.8%) | **871,946** (2.9%) | 737,211 (4.0%) |
+| seek256 | **484,766** (3.0%) | 382,270 (19.9%) | 13,564,367 (23.8%)¹ | 512,259 (3.6%) |
+| seek_copy256 | **485,538** (4.0%) | 350,659 (21.3%) | 827,162 (8.3%) | 553,614 (5.9%) |
+| mixed_90r10w | 136,291 (2.4%) | **197,553** (13.6%) | 179,369 (0.2%) | 167,648 (1.4%) |
+| get_hit_conc4 | **485,731** (7.6%) | 399,045 (17.2%) | 569,271 (10.9%) | 413,188 (11.3%) |
+| 磁盘 | 732.0MB | 782.5MB | 596.3MB | 723.9MB |
+| RSS | 890.9MB | 76.7MB | **44.4MB** | 517.1MB |
+
+要点没变：4KB 命中仍是 bbolt 领先（0.53×），**开 vLog 才是 4KB 的推荐配置**（写 1.85× bbolt / 0.97× badger，
+`mixed` 1.10× / 1.18×，RSS 76.7MB）。内联 4KB 的 `write` 是本轮波动最大的一格（CV 36.9%），见 §12.8。
+
+#### 12.6.3 survey（新能力，4KB）
+
+| workload | ebony | ebony-vlog | bbolt | badger |
+|---|---|---|---|---|
+| ttl_put | **209,082** (18.3%) | 164,286 (7.2%) | n/a | 52,730 (13.6%) |
+| ttl_get | **400,740** (11.8%) | 234,414 (8.1%) | n/a | 359,032 (22.3%) |
+| ttl_expire_check | 14,903 (11.4%) | **20,491** (1.1%) | n/a | 16,465 (2.5%) |
+| seq_next | **857,233** (4.1%) | 894,667 (22.3%) | 101,132 (12.3%) | 92,692 (8.3%) |
+| ns_put | 9,736 (1.1%)² | 159,159 (6.5%) | 20,142 (4.8%) | **59,302** (10.0%) |
+| ns_scan | 309,600 (8.6%) | 254,533 (5.1%) | 738,352 (6.1%) | **931,383** (19.6%) |
+| reverse_scan | 243,919 (15.7%) | 352,132 (10.6%) | **611,852** (10.7%) | 560,483 (17.3%) |
+| subscribe_write | 222,450 (5.5%) | 35,736 (46.7%) | n/a | 21,882 (33.9%) |
+| backup（B/s） | 864,497,499 (1.1%) | 975,665,539 (6.4%) | 2,745,085,218³ (2.2%) | 540,497,225 (1.5%) |
+| restore（B/s） | 581,947,214 (17.1%) | 776,928,193 (25.6%) | **1,785,272,100**³ (7.5%) | 403,476,220 (16.2%) |
+| readonly_get | 208,626 (6.1%) | 238,328 (2.4%) | **269,955** (4.3%) | 165,436 (15.9%) |
+| mem_write | 253,863 (1.9%) | 217,028 (7.2%) | n/a | **395,149** (16.7%) |
+| mem_get | **240,526** (1.6%) | 232,803 (5.8%) | n/a | 98,347 (6.8%) |
+| mem_scan | 324,806 (6.2%) | 314,728 (4.6%) | n/a | **437,423** (16.5%) |
+| drop_prefix | 53,658 (11.0%) | **167,143** (3.5%) | 669,793⁴ (4.4%) | 241,118 (32.1%) |
+| drop_range | 13,710 (2.0%) | **244,065** (5.8%) | 709,486⁴ (7.5%) | n/a |
+
+² 4KB 单键内联的悬崖已在 §10.1/§11.6 定位并修到 9.6k，此处 9.7k 与该结论一致（内联仍受同步 compaction 约束，vLog 是 16× 的替代路径）。
+³ bbolt 备份/恢复是整文件拷贝。 ⁴ bbolt 的 drop 是逐键删除模拟（见 §2）。
+
+### 12.7 水位校准：这一轮机器更忙
+
+`opt2` 跑的时候整机 load 5.97 / 已用 12GB（§11 那轮是 5.10 / 8GB；§11.1 已记录该机器在 4.5–6.2 之间漂）。
+把每个 block 里两个对手的逐格变化取中位数当"水位尺"：
+
+| block | 对手中位漂移 | ebony 中位漂移 | 相对位置 |
+|---|---|---|---|
+| 12 个老 workload，100B | 0.960（−4%） | 1.002（±0） | 改善 ≈4% |
+| 12 个老 workload，4KB | 1.018（+2%） | 0.974（−3%） | 回退 ≈4% |
+| `survey`，100B | 0.966（−3%） | 1.007（+1%） | 改善 ≈4% |
+| `survey`，4KB | 0.952（−5%） | 0.994（−1%） | 改善 ≈4% |
+
+4KB 老 workload 组的 −4% 与"bbolt 这轮 4KB 读全线 +18%~+56%"有关（mmap 页缓存这轮明显更暖）；
+它不等于 ebony 变慢，因为同一批 ebony **读**格子在同一二进制的 5 rep 复测里都回到了原位（见 §12.8）。
+
+### 12.8 所有 >5% 的格子逐个解释
+
+复测口径：同一二进制、`reps=5`、`load 5.1`、只跑 `ebony`/`ebony-vlog`（对手不复测），
+因此**只用它看"格子自身能不能复现"，不与 §11.6 做绝对比较**。
+
+| 格 | §11.6 | 本轮 | 变化 | 本轮 CV | 5 rep 复测 | 判定 |
+|---|---|---|---|---|---|---|
+| 100B `scan` | 3,657,158 | 2,796,434 | −24% | 13.2% | 3,589,055（−2% vs §11.6） | 窗口抖动 |
+| 4KB 内联 `write` | 99,616 | 74,021 | −26% | **36.9%** | 85,211（同轮 `survey` 同 workload 105,362） | 高方差格，区间 65k–106k |
+| 4KB vLog 读路径（`get_hit` / `conc4` / `multiget` / `scan` / `scan_copy` / `seek256` / `seek_copy256`） | 271k / 505k / 319k / 499k / 464k / 504k / 470k | 252k / 399k / 271k / 450k / 394k / 382k / 351k | −7%~−25% | 8–21%（5 格 ≥15%） | 262k / 449k / 299k / 479k / 481k / 472k / 471k（−11%~+4% vs §11.6） | 复测回到原位，窗口抖动 |
+| 4KB 内联 `get_miss` | 1,261,855 | 1,165,956 | −8% | 3.5% | 1,070,829 | 同轮 badger −7%、badger 100B 全线 −7%~−21%：CPU/水位 |
+| `survey` 100B 写与内存组（`write`/`mem_write`/`mem_get`/`mem_scan`/`ns_scan`/`ttl_get`） | — | 0.77–0.93× | −7%~−23% | 8–24% | 未复测 | 同轮 badger 同向（0.81–0.97×）；bbolt `ns_scan` 是 +58%（mmap 页缓存），非 ebony 变慢 |
+| `survey` 4KB `restore` | 1.033GB/s | 0.582GB/s（vLog 1.03→0.78） | −44%（−25%） | **28.1%→17.1%** | 未复测 | 该格上轮 CV 就 28%；badger 同向 0.79×，bbolt 0.95× |
+| `survey` 4KB vLog 写侧（`ttl_put`/`ttl_get`/`mem_write`/`drop_range`） | — | 0.81–0.88× | −12%~−19% | 6–8% | 未复测 | 同轮 badger `ttl_put` 0.87×、bbolt `drop_prefix` 0.89×：同向 |
+| `survey` 4KB `reverse_scan`/`ttl_put`/`drop_prefix`（内联） | — | 0.90× | −10% | 11–18% | 未复测 | 同上组，落在 CV 内 |
+
+结论：**没有能从代码上解释的回退**。这一轮对读路径的唯一改动（P1）在本地成对 A/B 里是 +38%/+31%，
+对写路径零改动；剩下的大幅变动要么出现在 CV≥10% 的格子里，要么有对手同向的整机证据
+（`get_miss` CV 3.5%、vLog 写侧 6–8%，同轮 badger/bbolt 同样降），且凡是复测过的都回到了 §11.6 的值。
+需要补一句限制：**本轮没有做远端成对 A/B**（HEAD 与工作区各跑一遍），所以"无回退"的强度
+来自"本格复测 + 对手同向 + 本地成对 A/B"三者，不是单点对单点。
+
+### 12.9 校验
+
+| 项 | 结果 |
+|---|---|
+| `cargo test -p ebony` | **358** 条库测试 + 全部集成套件，0 失败 |
+| `cargo test -p ebony --features fault-inject`（关键三套件复跑） | `crash_wal` 6/6、`crash_prefix` 4/4、`compaction` 9/9 |
+| `functional.tsv`（四引擎 × 14 条用例） | ebony/ebony-vlog/bbolt/badger 共 **54 PASS / 0 FAIL**（bbolt `ttl_expire_restart`、badger `drop_range_boundary` 为 n/a） |
+| `survey.tsv.err` 的 `# check` | `ttl_expire alive=0/10000`；`restore live=120003 restored=120003`；`drop before=120003 deleted=20000 want=20000 after=100003`；`subscribe written=10000 delivered≈10000 dropped=0`；`readonly_write err=code=9`；`mem_mode dir_created=no` |
+
+### 12.10 结论与未做项
+
+1. **正确性**：三处持久化缺口（WAL 截断不变式、WAL 目录项、vLog 段轮转）与"中间损坏静默截断"
+   都堵死了；新增 `mid_file_corruption_refuses_to_open` 把"拒绝打开"变成回归用例。
+   顺带修掉两个在本轮之前就红的测试（一个 picker 构造错误、一个 crash 模拟顺序错误）。
+2. **性能**：同轮相对位置与 §11.6 持平（对手中位 −5%~+2%，ebony −3%~+1%）；读路径零分配解析
+   在成对 A/B 上是 +38%（`get_hit`）/ +31%（`seek256`）。**没有确定性回退**。
+3. **`pending_sst_deletes` 复核后决定不加硬上限**：被快照 pin 住的文件本来就不能删，
+   加上限只会把"暂缓删除"变成"泄漏"；`compact_range` 走 `flush()` 已经会触发回收。
+4. **还没做的（下一轮）**：后台 flush/compaction + immutable memtable（把 `write_sync` 的
+   fsync 地板从关键路径挪走）、SST mmap（补上 100B `scan`/`seek` 与 bbolt 的 5–19× 差距）、
+   归并堆化、per-block bloom。

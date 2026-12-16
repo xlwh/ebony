@@ -1,0 +1,39 @@
+# engine=ebony vsize=100 n=100000 batch=256 reads=100000 conc=4 reps=5 mixed=5s dir=/root/bench/data/db
+# engine	vsize	workload	ops	ops_per_s	p50_us	p99_us	disk_mb	rss_mb	cv_pct
+ebony	100	write	100000	1450876	0.0	0.0	13.8	57.3	2.8
+ebony	100	write_sync	1000	2013	496.9	0.0	0.1	42.6	0.0
+ebony	100	get_hit	100000	650604	1.0	4.0	13.8	57.3	2.6
+ebony	100	get_miss	100000	1386815	0.0	1.0	13.8	57.3	3.7
+ebony	100	multiget	100000	909432	0.0	0.0	13.8	57.3	5.3
+ebony	100	scan	100000	3589055	0.0	0.0	13.8	57.3	4.1
+ebony	100	scan_copy	100000	3729112	0.0	0.0	13.8	57.3	20.6
+ebony	100	seek256	255641	3257348	0.0	0.0	13.8	57.3	9.5
+ebony	100	seek_copy256	255687	3482664	0.0	0.0	13.8	57.3	3.7
+ebony	100	mixed_90r10w	2396348	479270	0.0	0.0	13.8	57.3	1.1
+ebony	100	get_hit_conc4	100000	1278463	0.0	0.0	13.8	57.3	10.6
+# engine=ebony vsize=4096 n=100000 batch=256 reads=100000 conc=4 reps=5 mixed=5s dir=/root/bench/data/db
+# engine	vsize	workload	ops	ops_per_s	p50_us	p99_us	disk_mb	rss_mb	cv_pct
+ebony	4096	write	100000	85211	0.0	0.0	611.5	1342.5	17.9
+ebony	4096	write_sync	1000	1504	664.7	0.0	5.2	1358.9	0.0
+ebony	4096	get_hit	100000	166585	4.0	17.0	611.5	1342.5	4.2
+ebony	4096	get_miss	100000	1070829	0.0	1.0	611.5	1342.5	15.5
+ebony	4096	multiget	100000	283526	0.0	0.0	611.5	1342.5	10.1
+ebony	4096	scan	100000	431660	0.0	0.0	611.5	1342.5	4.7
+ebony	4096	scan_copy	100000	459644	0.0	0.0	611.5	1342.5	19.7
+ebony	4096	seek256	255712	439595	0.0	0.0	611.5	1342.5	15.3
+ebony	4096	seek_copy256	255828	441070	0.0	0.0	611.5	1342.5	14.3
+ebony	4096	mixed_90r10w	665117	133023	0.0	0.0	611.5	1342.5	13.5
+ebony	4096	get_hit_conc4	100000	416249	0.0	0.0	611.5	1342.5	19.1
+# engine=ebony-vlog vsize=4096 n=100000 batch=256 reads=100000 conc=4 reps=5 mixed=5s dir=/root/bench/data/db
+# engine	vsize	workload	ops	ops_per_s	p50_us	p99_us	disk_mb	rss_mb	cv_pct
+ebony-vlog	4096	write	100000	241948	0.0	0.0	774.3	72.3	13.4
+ebony-vlog	4096	write_sync	1000	961	1040.5	0.0	4.0	87.7	0.0
+ebony-vlog	4096	get_hit	100000	261815	3.0	10.0	774.3	72.3	11.9
+ebony-vlog	4096	get_miss	100000	1420096	0.0	1.0	774.3	72.3	10.9
+ebony-vlog	4096	multiget	100000	299433	0.0	0.0	774.3	72.3	8.3
+ebony-vlog	4096	scan	100000	479458	0.0	0.0	774.3	72.3	9.7
+ebony-vlog	4096	scan_copy	100000	481328	0.0	0.0	774.3	72.3	6.6
+ebony-vlog	4096	seek256	255638	471960	0.0	0.0	774.3	72.3	6.5
+ebony-vlog	4096	seek_copy256	255646	470512	0.0	0.0	774.3	72.3	8.1
+ebony-vlog	4096	mixed_90r10w	966530	193306	0.0	0.0	774.3	72.3	1.0
+ebony-vlog	4096	get_hit_conc4	100000	448856	0.0	0.0	774.3	72.3	5.5

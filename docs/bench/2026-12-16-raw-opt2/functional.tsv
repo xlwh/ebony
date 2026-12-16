@@ -1,0 +1,64 @@
+# functional engine=ebony
+# engine	scenario	status	detail
+ebony	ordered_iter	PASS	7 键乱序写入后正/反向扫描与 6 个 seek 边界一致
+ebony	overwrite_delete	PASS	覆盖写取最新值、删除后不可见、重复删除不报错
+ebony	empty_value	PASS	空 value 与键不存在可区分
+ebony	reserved_prefix_keys	PASS	0x00/0x01 前缀被拒（引擎保留前缀，与 bbolt/badger **不兼容**）
+ebony	prefix_boundary	PASS	前缀边界：p / p\x00 / p1 均入区间，q 不入
+ebony	drop_prefix_isolated	PASS	前缀 p/ 下 2 键不可见，q/c 与 r 完好
+ebony	drop_range_boundary	PASS	[b,d) 内 2 键删除，a 与 d 保留
+ebony	ttl_expire_restart	PASS	TTL 2s：立即可见、过期不可见、重启后不复活（badger 精度为秒）
+ebony	seq_persist	PASS	前三次 [1 2 3]（严格递增=true），重启后 4
+ebony	backup_restore_equal	PASS	200 键（含 1MB value 与二进制 key）备份→恢复后逐键 sha256 一致
+ebony	readonly_rejects_write	PASS	只读打开可读、写入被拒且未生效
+ebony	concurrent_read_consistency	PASS	8 goroutine × 500 次读，值长度与内容自校验无撕裂
+ebony	batch_last_wins	PASS	同一批内重复键以最后一条为准
+ebony	large_value_roundtrip	PASS	4MB value 写入后 sha256 一致
+# functional engine=ebony-vlog
+# engine	scenario	status	detail
+ebony-vlog	ordered_iter	PASS	7 键乱序写入后正/反向扫描与 6 个 seek 边界一致
+ebony-vlog	overwrite_delete	PASS	覆盖写取最新值、删除后不可见、重复删除不报错
+ebony-vlog	empty_value	PASS	空 value 与键不存在可区分
+ebony-vlog	reserved_prefix_keys	PASS	0x00/0x01 前缀被拒（引擎保留前缀，与 bbolt/badger **不兼容**）
+ebony-vlog	prefix_boundary	PASS	前缀边界：p / p\x00 / p1 均入区间，q 不入
+ebony-vlog	drop_prefix_isolated	PASS	前缀 p/ 下 2 键不可见，q/c 与 r 完好
+ebony-vlog	drop_range_boundary	PASS	[b,d) 内 2 键删除，a 与 d 保留
+ebony-vlog	ttl_expire_restart	PASS	TTL 2s：立即可见、过期不可见、重启后不复活（badger 精度为秒）
+ebony-vlog	seq_persist	PASS	前三次 [1 2 3]（严格递增=true），重启后 4
+ebony-vlog	backup_restore_equal	PASS	200 键（含 1MB value 与二进制 key）备份→恢复后逐键 sha256 一致
+ebony-vlog	readonly_rejects_write	PASS	只读打开可读、写入被拒且未生效
+ebony-vlog	concurrent_read_consistency	PASS	8 goroutine × 500 次读，值长度与内容自校验无撕裂
+ebony-vlog	batch_last_wins	PASS	同一批内重复键以最后一条为准
+ebony-vlog	large_value_roundtrip	PASS	4MB value 写入后 sha256 一致
+# functional engine=bbolt
+# engine	scenario	status	detail
+bbolt	ordered_iter	PASS	7 键乱序写入后正/反向扫描与 6 个 seek 边界一致
+bbolt	overwrite_delete	PASS	覆盖写取最新值、删除后不可见、重复删除不报错
+bbolt	empty_value	PASS	空 value 与键不存在可区分
+bbolt	reserved_prefix_keys	PASS	0x00/0x01 前缀可用（ebony 会拒绝这类 key）
+bbolt	prefix_boundary	PASS	前缀边界：p / p\x00 / p1 均入区间，q 不入
+bbolt	drop_prefix_isolated	PASS	前缀 p/ 下 2 键不可见，q/c 与 r 完好
+bbolt	drop_range_boundary	PASS	[b,d) 内 2 键删除，a 与 d 保留
+bbolt	ttl_expire_restart	n/a	-
+bbolt	seq_persist	PASS	前三次 [1 2 3]（严格递增=true），重启后 4
+bbolt	backup_restore_equal	PASS	200 键（含 1MB value 与二进制 key）备份→恢复后逐键 sha256 一致
+bbolt	readonly_rejects_write	PASS	只读打开可读、写入被拒且未生效
+bbolt	concurrent_read_consistency	PASS	8 goroutine × 500 次读，值长度与内容自校验无撕裂
+bbolt	batch_last_wins	PASS	同一批内重复键以最后一条为准
+bbolt	large_value_roundtrip	PASS	4MB value 写入后 sha256 一致
+# functional engine=badger
+# engine	scenario	status	detail
+badger	ordered_iter	PASS	7 键乱序写入后正/反向扫描与 6 个 seek 边界一致
+badger	overwrite_delete	PASS	覆盖写取最新值、删除后不可见、重复删除不报错
+badger	empty_value	PASS	空 value 与键不存在可区分
+badger	reserved_prefix_keys	PASS	0x00/0x01 前缀可用（ebony 会拒绝这类 key）
+badger	prefix_boundary	PASS	前缀边界：p / p\x00 / p1 均入区间，q 不入
+badger	drop_prefix_isolated	PASS	前缀 p/ 下 2 键不可见，q/c 与 r 完好
+badger	drop_range_boundary	n/a	-
+badger	ttl_expire_restart	PASS	TTL 2s：立即可见、过期不可见、重启后不复活（badger 精度为秒）
+badger	seq_persist	PASS	前三次 [0 1 2]（严格递增=true），重启后 3
+badger	backup_restore_equal	PASS	200 键（含 1MB value 与二进制 key）备份→恢复后逐键 sha256 一致
+badger	readonly_rejects_write	PASS	只读打开可读、写入被拒且未生效
+badger	concurrent_read_consistency	PASS	8 goroutine × 500 次读，值长度与内容自校验无撕裂
+badger	batch_last_wins	PASS	同一批内重复键以最后一条为准
+badger	large_value_roundtrip	PASS	4MB value 写入后 sha256 一致
