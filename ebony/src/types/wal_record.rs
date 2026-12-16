@@ -370,18 +370,32 @@ impl WriteBatch {
         self
     }
 
+    /// 逻辑 payload 的字节数（无需先编码就能做上限校验）。
+    pub fn encoded_len(&self) -> usize {
+        12 + self.ops.iter().map(WalOp::encoded_len).sum::<usize>()
+    }
+
     /// 编码为逻辑 payload。
     pub fn encode(&self) -> Vec<u8> {
-        let cap = 12 + self.ops.iter().map(WalOp::encoded_len).sum::<usize>();
-        let mut out = Vec::with_capacity(cap);
+        let mut out = Vec::with_capacity(self.encoded_len());
+        self.encode_into(&mut out);
+        out
+    }
+
+    /// 编码进调用方的复用缓冲（清空后写入）。
+    ///
+    /// WAL 写入器按批调用本方法：4KB×256 的批 payload ≈ 1MB，每批新分配一次
+    /// （超过 malloc 的 mmap 阈值）会把分配/缺页成本摊到每个 op 上。
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        out.clear();
+        out.reserve(self.encoded_len());
         let mut hdr = [0u8; 12];
         put_u64(&mut hdr, 0, self.seq);
         put_u32(&mut hdr, 8, self.ops.len() as u32);
         out.extend_from_slice(&hdr);
         for op in &self.ops {
-            op.encode_into(&mut out);
+            op.encode_into(out);
         }
-        out
     }
 
     /// 从逻辑 payload 解码。要求**恰好**消费完整个 payload。

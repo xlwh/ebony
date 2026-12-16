@@ -85,6 +85,50 @@ fn bench_put(c: &mut Criterion) {
     g.finish();
 }
 
+/// 批量写（batch=256，three-way 口径）：把"每条 value 一次 pwrite"的
+/// syscall 成本放大到可测的程度。
+///
+/// 单条 put 的基准被 on-put 的 `format!`/锁开销掩盖，看不到 vLog 写入路径
+/// 的真实差异；这里预构造 ops、复用同一个批次，只测引擎内部。
+fn bench_batch_write(c: &mut Criterion) {
+    let value = vec![9u8; 4096];
+    let ops: Vec<(Vec<u8>, Option<Vec<u8>>)> = (0..256u32)
+        .map(|i| {
+            (
+                format!("k{i:08}").into_bytes(),
+                Some(value.as_slice().to_vec()),
+            )
+        })
+        .collect();
+
+    let mut g = c.benchmark_group("batch_write");
+    g.sample_size(10);
+    g.throughput(Throughput::Elements(256));
+
+    // vLog：memtable 只存 ref，测量期不会触发 flush。
+    let d = TempDir::new("batch-vlog");
+    let mut o = opts(&d.path, true);
+    o.write_buffer_bytes = 1024 * 1024 * 1024;
+    o.levels.base_level_bytes = 4 * 1024 * 1024 * 1024;
+    let db = DB::open(o).unwrap();
+    g.bench_function("vlog_4KB_x256", |b| {
+        b.iter(|| black_box(db.write(black_box(&ops)).unwrap()))
+    });
+    drop(db);
+
+    // 内联：4KB×256 = 1MB/批，缓冲给到 2GB 避免测量期 flush（flush 另测）。
+    let d2 = TempDir::new("batch-inline");
+    let mut o2 = opts(&d2.path, false);
+    o2.write_buffer_bytes = 2 * 1024 * 1024 * 1024;
+    o2.levels.base_level_bytes = 8 * 1024 * 1024 * 1024;
+    let db2 = DB::open(o2).unwrap();
+    g.bench_function("inline_4KB_x256", |b| {
+        b.iter(|| black_box(db2.write(black_box(&ops)).unwrap()))
+    });
+    drop(db2);
+    g.finish();
+}
+
 fn bench_get(c: &mut Criterion) {
     let mut g = c.benchmark_group("get");
     g.sample_size(10);
@@ -170,5 +214,12 @@ fn bench_scan(c: &mut Criterion) {
     g.finish();
 }
 
-criterion_group!(benches, bench_put, bench_get, bench_vlog_get, bench_scan);
+criterion_group!(
+    benches,
+    bench_put,
+    bench_batch_write,
+    bench_get,
+    bench_vlog_get,
+    bench_scan
+);
 criterion_main!(benches);

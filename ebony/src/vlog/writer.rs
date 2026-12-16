@@ -32,6 +32,12 @@ use std::sync::Arc;
 /// 段内保留空间：单条 entry 上限 = `seg_size - 4KB`（01 篇 §5.3）。
 pub const RESERVED_TAIL: u64 = 4096;
 
+/// 攒批写的上限：达到后立刻 pwrite 一次。
+///
+/// 单次 `DB::write` 结束前一定会 `flush`，所以正常情况下缓冲只装一个批次的
+/// value；这个阈值只用来兜住"调用方自己循环 append"的 GC/工具路径。
+const WRITE_BUF_BYTES: usize = 1 << 20;
+
 /// 当前活跃段。
 struct Active {
     seg_id: u32,
@@ -40,6 +46,10 @@ struct Active {
     reserved: u64,
     /// 已 fsync 偏移。
     committed: u64,
+    /// 已编码、尚未 pwrite 的字节（从 `buf_base` 开始连续）。
+    buf: Vec<u8>,
+    /// `buf[0]` 在段文件里的偏移。
+    buf_base: u64,
 }
 
 /// vLog 写入器。
@@ -56,10 +66,6 @@ pub struct VlogWriter {
     /// 累计追加次数与字节数（指标用）。
     appends: u64,
     bytes_written: u64,
-    /// **追加编码的复用缓冲**（M3/P1）：旧实现每条 entry 都
-    /// `Vec::with_capacity(4KB+)` 新分配一次，fillseq 200k 次 op 就是
-    /// 20 万次 4KB 分配；复用后只在容量不足时增长。
-    scratch: Vec<u8>,
 }
 
 impl std::fmt::Debug for VlogWriter {
@@ -94,7 +100,6 @@ impl VlogWriter {
             sealed: Vec::new(),
             appends: 0,
             bytes_written: 0,
-            scratch: Vec::new(),
         }
     }
 
@@ -128,6 +133,10 @@ impl VlogWriter {
     /// 追加一条 value，返回指向它的 `ValueRef`。
     ///
     /// 返回的引用 `kind = Value`；GC 搬迁时会改成 `VLog`（语义不变，只影响统计）。
+    ///
+    /// **写入先攒批**：同一批次（一次 `DB::write`）的 value 编码进活跃段的
+    /// `buf`，由调用方在批次末尾 `flush()` 一次 pwrite 落盘；否则 4KB 值就是
+    /// 每条一次 syscall，写吞吐被 pwrite 卡在 ~80K ops/s。
     pub fn append(&mut self, key: &[u8], value: &[u8]) -> Result<ValueRef, VlogError> {
         let need = encoded_len(key.len(), value.len()) as u64;
         let limit = self.seg_size - RESERVED_TAIL;
@@ -147,31 +156,50 @@ impl VlogWriter {
             self.rotate()?;
         }
 
-        // M3：编码缓冲从成员里换出来复用，避免与 active 的可变借用冲突，
-        // 也免掉每条 entry 一次 4KB 堆分配。
-        let mut buf = std::mem::take(&mut self.scratch);
-        buf.clear();
-        buf.reserve(need as usize);
-        append_entry(&mut buf, key, value, 0);
-        debug_assert_eq!(buf.len() as u64, need);
         let (seg_id, offset) = {
             let a = self.active.as_mut().expect("rotate 之后必然有 active");
             let offset = a.reserved;
-            a.file.pwrite_all(offset, &buf)?;
+            let before = a.buf.len();
+            append_entry(&mut a.buf, key, value, 0);
+            debug_assert_eq!(a.buf.len() - before, need as usize);
             a.reserved += need;
             (a.seg_id, offset)
         };
-        // 容量保留给下一条 entry；只在出错路径上才会丢（重建即可）。
-        self.scratch = buf;
         self.appends += 1;
         self.bytes_written += need;
+        // 兜底：调用方不按批 flush（GC 之外的裸用）也不会把内存撑爆。
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|a| a.buf.len() >= WRITE_BUF_BYTES)
+        {
+            self.flush()?;
+        }
         Ok(ValueRef::vlog(seg_id, offset, value.len() as u32))
+    }
+
+    /// 把攒批缓冲 pwrite 到段文件（**不** fsync）。
+    ///
+    /// 必须在"这些 ref 可能被读到"之前调用：写路径在更新 memtable 之前 flush，
+    /// 保证进程内读者能立刻读到刚写的大 value（不必等 fsync）。
+    pub fn flush(&mut self) -> Result<(), VlogError> {
+        let Some(a) = self.active.as_mut() else {
+            return Ok(());
+        };
+        if a.buf.is_empty() {
+            return Ok(());
+        }
+        a.file.pwrite_all(a.buf_base, &a.buf)?;
+        a.buf_base += a.buf.len() as u64;
+        a.buf.clear();
+        Ok(())
     }
 
     /// `fdatasync` 当前活跃段，推进 `committed`。
     ///
     /// **这是 vLog 的持久化承诺点**：ack 之前必须调用过它（DD-008）。
     pub fn sync(&mut self) -> Result<(), VlogError> {
+        self.flush()?;
         if let Some(a) = self.active.as_mut() {
             if a.committed == a.reserved {
                 return Ok(());
@@ -240,6 +268,9 @@ impl VlogWriter {
 
     /// 开新段（必要时截断复用文件）。
     fn rotate(&mut self) -> Result<(), VlogError> {
+        // 防御：正常路径（`seal_active`）已经把缓冲 sync 下去了，这里再兜一次，
+        // 免得以后有人直接调 rotate 时把未落盘的缓冲丢掉。
+        self.flush()?;
         let seg_id = self.next_id();
         let path = self.dir.join(segment_file_name(seg_id));
         let file = self.io.open(&path, OpenOpts::create_rw())?;
@@ -255,6 +286,8 @@ impl VlogWriter {
             file,
             reserved: 0,
             committed: 0,
+            buf: Vec::new(),
+            buf_base: 0,
         });
         Ok(())
     }
@@ -313,6 +346,22 @@ mod tests {
         assert_eq!(
             reader.get(r2.seg_id(), r2.offset(), r2.len()).unwrap(),
             b"value-two-longer"
+        );
+    }
+
+    #[test]
+    fn flush_makes_buffered_entries_readable_before_sync() {
+        let d = TempDir::new("flush");
+        let mut w = VlogWriter::create(Arc::new(SyncIo::new()), &d.path, 1 << 20, 1);
+        let r = w.append(b"k", b"buffered-value").unwrap();
+        let reader = VlogReader::new(Arc::new(SyncIo::new()), &d.path);
+        // 还没 flush：字节只在内存缓冲里，文件读不到（这条不变式让"崩溃即丢"成立）。
+        assert!(reader.get(r.seg_id(), r.offset(), r.len()).is_err());
+        // flush 之后（仍未 fsync）：进程内可读。
+        w.flush().unwrap();
+        assert_eq!(
+            reader.get(r.seg_id(), r.offset(), r.len()).unwrap(),
+            b"buffered-value"
         );
     }
 

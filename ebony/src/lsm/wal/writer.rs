@@ -47,6 +47,9 @@ pub struct WalWriter {
     buf: Vec<u8>,
     /// `buf` 在文件里的起点。不变式：`flushed + buf.len() == offset`。
     flushed: u64,
+    /// 批次逻辑 payload 的复用缓冲：4KB×256 的批约 1MB，逐批新分配会触发
+    /// mmap/缺页，成本摊到每个 op 上。
+    payload: Vec<u8>,
 }
 
 /// WAL 缓冲的攒批阈值：达到即一次 pwrite 落盘（不 fsync）。
@@ -100,6 +103,7 @@ impl WalWriter {
             limit: limit.max(WAL_FILE_BYTES_MIN),
             buf: Vec::new(),
             flushed: offset,
+            payload: Vec::new(),
         })
     }
 
@@ -125,6 +129,7 @@ impl WalWriter {
             limit: WAL_FILE_BYTES_MIN,
             buf: Vec::new(),
             flushed: offset,
+            payload: Vec::new(),
         })
     }
 
@@ -155,22 +160,27 @@ impl WalWriter {
     ///
     /// 不 fsync：调用方攒够一批后调用 [`Self::sync`]。
     pub fn add_batch(&mut self, batch: &WriteBatch) -> Result<u64, WalError> {
-        let payload = batch.encode();
+        // 先按"逻辑长度"做上限校验，避免为注定失败的批分配/编码。
+        let payload_len = batch.encoded_len();
         // 两种情况必须区分开（否则调用方会误以为"总量超了"，而实际是单批太大）：
         //   a) 单批本身就超过上限 ⇒ 无论怎么 flush 都写不进去，只能报错；
         //   b) 累计偏移超过上限 ⇒ 调用方应先 flush（写路径已自动处理）。
-        if payload.len() as u64 > self.limit {
+        if payload_len as u64 > self.limit {
             return Err(WalError::BatchTooLarge {
-                size: payload.len() as u64,
+                size: payload_len as u64,
                 limit: self.limit,
             });
         }
-        if self.offset + payload.len() as u64 > self.limit {
+        if self.offset + payload_len as u64 > self.limit {
             return Err(WalError::TooLarge {
-                size: self.offset + payload.len() as u64,
+                size: self.offset + payload_len as u64,
                 limit: self.limit,
             });
         }
+        // 编码进复用缓冲（换出来用，避免与 `self.buf` 的可变借用冲突）。
+        let mut payload = std::mem::take(&mut self.payload);
+        batch.encode_into(&mut payload);
+        debug_assert_eq!(payload.len(), payload_len);
         let block_off = (self.offset % WAL_BLOCK_SIZE as u64) as usize;
         let plan = plan_fragments(payload.len(), block_off);
         let mut cursor = 0usize;
@@ -196,6 +206,7 @@ impl WalWriter {
             }
         }
         debug_assert_eq!(cursor, payload.len(), "切分未覆盖全部 payload");
+        self.payload = payload;
         self.offset += (self.buf.len() - start) as u64;
         if self.buf.len() >= WAL_BUF_FLUSH_BYTES {
             self.flush_buf()?;

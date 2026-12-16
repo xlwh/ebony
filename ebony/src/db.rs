@@ -1363,6 +1363,10 @@ impl Core {
 
         // 1) vLog 先落盘：WAL 里的 ref 绝不能指向未落盘的 vLog 位置（DD-008）
         if shapes.iter().any(|s| matches!(s, Some(Some(_)))) {
+            // **先 pwrite 攒批缓冲**：条目在 append 时只进了内存缓冲，
+            // 不 flush 会有两个问题：① C1 的语义（"已写、未 fsync"）不成立；
+            // ② 进程内读者在 memtable 更新后读同一段会读到空洞。
+            self.vlog_writer.flush()?;
             // C1：vLog 数据已 append、尚未 fsync
             self.io.crash_point(CrashPoint::BeforeVlogSync)?;
             // **只在承诺持久化时 fsync**（DD-074）。
