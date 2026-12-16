@@ -4,9 +4,11 @@
 //!
 //! - **幂等**：同一文件重复重放产生同样的 batch 序列；调用方把结果写进 memtable
 //!   时按 `seqno` 去重，因此"重放两遍"与"重放一遍"结果相同。
-//! - **尾部不可信**：遇到 CRC 错、长度越界、非法 tag、逻辑记录撕裂，一律**停止**
-//!   并把 `valid_end` 停在最后一个成功解析的物理记录末尾 —— 恢复流程据此
-//!   `truncate`（01 篇 §4.3）。绝不跳过坏记录继续往后解析，否则会把垃圾当数据。
+//! - **尾部不可信、中间不放过**：遇到 CRC 错、长度越界、非法 tag、逻辑记录撕裂，
+//!   一律**停止**解析。若失败点之后仍能扫到有效记录（或非零数据超过一个扫描窗口），
+//!   判定为**中间损坏**并返回 [`WalError::Corrupt`] —— 绝不静默截断已 ack 的数据；
+//!   只有确认是尾部撕裂时，才把 `valid_end` 停在最后一个成功解析的物理记录末尾，
+//!   由恢复流程 `truncate`（01 篇 §4.3）。绝不跳过坏记录继续往后解析，否则会把垃圾当数据。
 //! - **Fragment 与零填充不是错误**：`rec_type=0` 与 block 尾部的全零是正常填充，
 //!   跳到下一 block 边界继续。
 //! - **`min_seqno` 过滤**：只返回"最后一条 seqno > min_seqno"的批（manifest 里已
@@ -15,8 +17,10 @@
 use super::{wal_file_name, WalError};
 use crate::io::{IoBackend, OpenOpts};
 use crate::types::wal_record::{
-    is_zeroed, parse_phys_record, LogicalAssembler, WriteBatch, WAL_PHYS_HEADER_SIZE,
+    is_zeroed, parse_phys_record, LogicalAssembler, RecordType, WriteBatch, WAL_BLOCK_SIZE,
+    WAL_PHYS_HEADER_SIZE,
 };
+use crate::types::DecodeError;
 use std::path::{Path, PathBuf};
 
 /// 重放结果。
@@ -114,6 +118,18 @@ pub fn replay(
         if off >= data_end {
             break; // 纯零填充，正常结束
         }
+        // block 尾部连一个 record 头都放不下时，writer 用裸零填充换 block
+        // （`plan_fragments::ZeroPad`，1~7 字节）。这段零**不是记录**：crc 字段为 0
+        // 与真实 CRC 不符，不显式跳过就会被当成损坏点，把填充之后的已提交数据
+        // 全部误判为"未提交尾部"并截掉（实测丢批的根因）。
+        let block_rem = WAL_BLOCK_SIZE - off % WAL_BLOCK_SIZE;
+        if block_rem <= WAL_PHYS_HEADER_SIZE {
+            let end = (off + block_rem).min(data.len());
+            if data[off..end].iter().all(|&b| b == 0) {
+                off = end;
+                continue;
+            }
+        }
         // 剩余不足一个 record 头（且该区非全零）→ 撕裂尾部。
         if data.len() - off < WAL_PHYS_HEADER_SIZE {
             had_tail_error = true;
@@ -138,14 +154,20 @@ pub fn replay(
                                 }
                             }
                         }
-                        Err(_) => {
+                        Err(e) => {
+                            if mid_file_corruption(&data, off, data_end) {
+                                return Err(corrupt_at(off, size, &e));
+                            }
                             had_tail_error = true;
                             break;
                         }
                     },
                     // 中间片：本记录完整，但逻辑记录还没结束，不推进 valid_end。
                     Ok(None) => {}
-                    Err(_) => {
+                    Err(e) => {
+                        if mid_file_corruption(&data, off, data_end) {
+                            return Err(corrupt_at(off, size, &e));
+                        }
                         had_tail_error = true;
                         break;
                     }
@@ -157,7 +179,10 @@ pub fn replay(
                 had_tail_error = !is_zeroed(&data, off);
                 break;
             }
-            Err(_) => {
+            Err(e) => {
+                if mid_file_corruption(&data, off, data_end) {
+                    return Err(corrupt_at(off, size, &e));
+                }
                 had_tail_error = true;
                 break;
             }
@@ -190,6 +215,57 @@ fn last_seqno(b: &WriteBatch) -> Option<u64> {
     } else {
         Some(b.seq + b.ops.len() as u64 - 1)
     }
+}
+
+/// 损坏点之后能扫描多远去找"下一条有效记录"。
+const HOLE_SCAN_LIMIT: usize = 64 * 1024;
+
+/// 判断 `off` 处的解析失败是**中间损坏**还是崩溃留下的**尾部撕裂**。
+///
+/// 判据（与 manifest 的 `has_valid_record_after` 同一策略）：
+/// 1. 失败点之后还有超过 [`HOLE_SCAN_LIMIT`] 的非零数据 ⇒ 后面必然还有内容，
+///    不可能是"最后一条没写完"；
+/// 2. 否则在窗口内按字节扫描，只要能解析出一条完整记录（CRC 通过）⇒ 中间损坏。
+///
+/// 中间损坏绝不能按 `valid_end` 截断：那会把损坏点之后**已 ack 的数据**静默丢掉。
+fn mid_file_corruption(data: &[u8], off: usize, data_end: usize) -> bool {
+    if data_end.saturating_sub(off) > HOLE_SCAN_LIMIT {
+        return true;
+    }
+    has_valid_record_after(data, off)
+}
+
+/// `off` 之后（同一扫描窗口内）是否存在一条 CRC 可验证的记录。
+fn has_valid_record_after(data: &[u8], off: usize) -> bool {
+    let end = data.len().min(off.saturating_add(HOLE_SCAN_LIMIT));
+    ((off + 1)..end).any(|at| is_decodable_record(data, at))
+}
+
+/// `at` 处是否是一条真记录：先用类型字节做廉价的假阳性过滤，再验 CRC。
+fn is_decodable_record(data: &[u8], at: usize) -> bool {
+    if at + WAL_PHYS_HEADER_SIZE > data.len() {
+        return false;
+    }
+    // 类型字节位于 [crc(4) | len(2) | type(1)] 的第 7 个字节。
+    let ty = data[at + 6];
+    if !(RecordType::Full as u8..=RecordType::Last as u8).contains(&ty) {
+        return false;
+    }
+    match parse_phys_record(data, at) {
+        Ok(Some(rec)) => match rec.rec_type {
+            // 整条记录：还要求 payload 能解成一个合法批次。
+            RecordType::Full => WriteBatch::decode(rec.payload).is_ok(),
+            // 分片无法单独解码；CRC 通过（随机数据约 2^-32）即认为是真记录。
+            RecordType::First | RecordType::Middle | RecordType::Last => true,
+            RecordType::Fragment => false,
+        },
+        _ => false,
+    }
+}
+
+/// 构造中间损坏的错误（带偏移与文件长度，便于人工定位）。
+fn corrupt_at(off: usize, size: u64, e: &DecodeError) -> WalError {
+    WalError::Corrupt(format!("损坏记录 offset={off}，文件 {size} 字节: {e}"))
 }
 
 /// 列出目录下全部 WAL 文件并按 `log_number` 升序返回。
@@ -372,6 +448,69 @@ mod tests {
         let (batches, _, last) = replay_all(&io, &d.path, 2, None).unwrap();
         assert_eq!(batches.len(), 4);
         assert_eq!(last, 5);
+    }
+
+    #[test]
+    fn mid_file_corruption_is_rejected_not_truncated() {
+        // 5 批里翻坏第 2 批：后面还有 3 批已 ack 的数据，必须拒绝打开，
+        // 而不是当作"尾部撕裂"截掉（那会静默丢 3 批）。
+        let d = TempDir::new("midcorrupt");
+        let io = SyncIo::new();
+        write_n(&io, &d.path, 1, 0, 5);
+        let path = d.path.join(wal_file_name(1));
+        let mut raw = std::fs::read(&path).unwrap();
+        // 第 1 批(seq=0) 的 payload 紧跟 7 字节头；翻它必坏，且其后再无有效记录。
+        // 这里改第 2 批，保证损坏点之后还有有效记录。
+        let first_end = WAL_PHYS_HEADER_SIZE + batch(0, b"k0").encode().len();
+        raw[first_end + WAL_PHYS_HEADER_SIZE + 2] ^= 0xFF;
+        std::fs::write(&path, &raw).unwrap();
+
+        match replay(&io, &d.path, 1, None) {
+            Err(WalError::Corrupt(msg)) => {
+                assert!(msg.contains("offset="), "错误信息应带损坏偏移: {msg}");
+            }
+            other => panic!("中间损坏必须返回 Corrupt，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn zero_pad_between_blocks_does_not_stop_replay() {
+        // writer 在 block 尾部不足 7 字节时写裸零填充（ZeroPad）。这段零 crc=0，
+        // 与真实记录不同，必须被识别为填充，否则会把后面的批全丢掉。
+        let d = TempDir::new("zeropad");
+        let io = SyncIo::new();
+
+        let target = WAL_BLOCK_SIZE - 2 * WAL_PHYS_HEADER_SIZE;
+        // 让 payload 长度恰好等于 target（value 长度与编码长度线性，varint 宽度收敛两轮）。
+        let mut vlen = target;
+        let b1 = loop {
+            let mut b = WriteBatch::new(0);
+            b.put(b"k".to_vec(), WalValue::Inline(vec![0xAB; vlen]));
+            let n = b.encode().len();
+            if n == target {
+                break b;
+            }
+            let next = (vlen as i64 + target as i64 - n as i64) as usize;
+            assert!(next != vlen, "value 长度无法让 payload 对齐到 block 尾部");
+            vlen = next;
+        };
+        let p1 = b1.encode();
+        assert_eq!(p1.len(), target, "构造前提：第一条记录结束在 block-7");
+
+        let mut b2 = WriteBatch::new(10);
+        b2.put(b"z".to_vec(), WalValue::Inline(b"tail".to_vec()));
+
+        let mut raw = Vec::new();
+        append_phys_record(&mut raw, RecordType::Full, &p1);
+        raw.extend_from_slice(&[0u8; WAL_PHYS_HEADER_SIZE]); // ZeroPad
+        append_phys_record(&mut raw, RecordType::Full, &b2.encode());
+        std::fs::write(d.path.join(wal_file_name(1)), &raw).unwrap();
+
+        let r = replay(&io, &d.path, 1, None).unwrap();
+        assert_eq!(r.batches.len(), 2, "填充之后的批不能丢");
+        assert!(!r.had_tail_error);
+        assert!(!r.needs_truncate());
+        assert_eq!(r.batches[1].seq, 10);
     }
 
     #[test]

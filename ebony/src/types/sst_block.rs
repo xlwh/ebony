@@ -70,28 +70,31 @@ pub struct OwnedBlockEntry {
     pub inline: Option<Vec<u8>>,
 }
 
-/// 一条 entry 的解码结果：`(重建后的完整 key, 引用, 内联字节, 下一条的偏移)`。
-type DecodedEntry<'a> = (Vec<u8>, ValueRef, Option<&'a [u8]>, usize);
-
-/// 解码 `data[off..]` 处的一条 entry。
+/// 一条 entry 的解码结果：`(引用, 内联字节, 下一条的偏移)`。
 ///
-/// `prev_key` 用于前缀重建。
+/// key 不再作为返回值：前缀压缩意味着 key 必须由"上一条 key"重建，把重建结果写回
+/// 调用方传入的缓冲即是原位更新（`key.truncate(shared)` + 追加 delta），
+/// 顺序扫描/点查/二分定位都**只在缓冲里滚动，不再逐条分配**。
+type DecodedEntry<'a> = (ValueRef, Option<&'a [u8]>, usize);
+
+/// 解码 `data[off..]` 处的一条 entry，并把重建后的完整 key 写回 `key`。
+///
+/// 调用方约定：进入时 `key` 保存上一条 entry 的完整 key（首条为空）。
 fn decode_entry<'a>(
     data: &'a [u8],
     off: usize,
-    prev_key: &[u8],
+    key: &mut Vec<u8>,
 ) -> Result<DecodedEntry<'a>, DecodeError> {
     let shared = get_u16(data, off)? as usize;
     let unshared = get_u16(data, off + 2)? as usize;
-    if shared > prev_key.len() {
+    if shared > key.len() {
         return Err(DecodeError::LengthMismatch {
             declared: shared as u64,
-            actual: prev_key.len() as u64,
+            actual: key.len() as u64,
         });
     }
     let delta = take(data, off + 4, unshared)?;
-    let mut key = Vec::with_capacity(shared + unshared);
-    key.extend_from_slice(&prev_key[..shared]);
+    key.truncate(shared);
     key.extend_from_slice(delta);
     let mut cur = off + 4 + unshared;
 
@@ -104,7 +107,7 @@ fn decode_entry<'a>(
     } else {
         None
     };
-    Ok((key, r, inline, cur))
+    Ok((r, inline, cur))
 }
 
 // ---------------------------------------------------------------------------
@@ -419,6 +422,7 @@ impl<'a> Block<'a> {
             data: self.data(),
             off: 0,
             key: Vec::new(),
+            pending: None,
             done: self.entries_end == 0,
         }
     }
@@ -430,42 +434,29 @@ impl<'a> Block<'a> {
         if self.entries_end == 0 {
             return Ok(self.iter());
         }
-        // 二分：找最后一个 restart_key <= target。
-        let mut lo = 0usize;
-        let mut hi = self.restarts.len();
-        while lo < hi {
-            let mid = (lo + hi) / 2;
-            let rk = self.restart_key(mid)?;
-            if rk.as_slice() <= target {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        let start_idx = lo.saturating_sub(1);
-        let mut off = self.restarts[start_idx] as usize;
-        // restart 点的 entry 必然 `shared=0`，因此重建起点是空 key。
-        let mut prev = Vec::new();
-        // 从 restart 点开始重建 key 并线性扫描。
+        let start_off = self.locate(target)?;
+        let mut key = Vec::with_capacity(64);
+        let mut off = start_off;
+        // 从 restart 点开始重建 key 并线性扫描（key 缓冲原位滚动，不逐条分配）。
         while off < self.entries_end {
-            let (k, _r, _inl, next) = decode_entry(self.data(), off, &prev)?;
-            if k.as_slice() >= target {
-                // 迭代器下一次解码 `off` 处 entry 时所需的"前一个 key"就是 `prev`；
-                // 若这里传空 key，`shared>0` 的 entry 会解出错误的 key。
+            let (r, inl, next) = decode_entry(self.data(), off, &mut key)?;
+            if key.as_slice() >= target {
+                // 命中的这条已经在 `key` 里解好了：让迭代器先吐它，再从 `next` 继续。
                 return Ok(BlockIter {
                     data: self.data(),
-                    off,
-                    key: prev,
+                    off: next,
+                    key,
+                    pending: Some((r, inl)),
                     done: false,
                 });
             }
-            prev = k;
             off = next;
         }
         Ok(BlockIter {
             data: self.data(),
             off: self.entries_end,
             key: Vec::new(),
+            pending: None,
             done: true,
         })
     }
@@ -479,52 +470,57 @@ impl<'a> Block<'a> {
         if self.entries_end == 0 {
             return Ok(None);
         }
+        let mut off = self.locate(target)?;
+        let mut key = Vec::with_capacity(64);
+        while off < self.entries_end {
+            let (r, inl, next) = decode_entry(self.data(), off, &mut key)?;
+            if key.as_slice() == target {
+                return Ok(Some(OwnedBlockEntry {
+                    key,
+                    value_ref: r,
+                    inline: inl.map(|v| v.to_vec()),
+                }));
+            }
+            if key.as_slice() > target {
+                return Ok(None);
+            }
+            off = next;
+        }
+        Ok(None)
+    }
+
+    /// 二分 restart 表，返回线性扫描的起点偏移（最后一个 restart_key <= target 的 entry）。
+    fn locate(&self, target: &[u8]) -> Result<usize, DecodeError> {
         let mut lo = 0usize;
         let mut hi = self.restarts.len();
+        let mut scratch = Vec::with_capacity(64);
         while lo < hi {
             let mid = (lo + hi) / 2;
-            let rk = self.restart_key(mid)?;
-            if rk.as_slice() <= target {
+            let off = self.restarts[mid] as usize;
+            // restart 点的 entry 必然 `shared=0`，原位解码等价于整条重建。
+            decode_entry(self.data(), off, &mut scratch)?;
+            if scratch.as_slice() <= target {
                 lo = mid + 1;
             } else {
                 hi = mid;
             }
         }
         let start_idx = lo.saturating_sub(1);
-        let mut off = self.restarts[start_idx] as usize;
-        let mut prev = Vec::new();
-        while off < self.entries_end {
-            let (k, r, inl, next) = decode_entry(self.data(), off, &prev)?;
-            if k.as_slice() == target {
-                return Ok(Some(OwnedBlockEntry {
-                    key: k,
-                    value_ref: r,
-                    inline: inl.map(|v| v.to_vec()),
-                }));
-            }
-            if k.as_slice() > target {
-                return Ok(None);
-            }
-            prev = k;
-            off = next;
-        }
-        Ok(None)
-    }
-
-    /// 取第 `i` 个 restart 点的完整 key。
-    fn restart_key(&self, i: usize) -> Result<Vec<u8>, DecodeError> {
-        let off = self.restarts[i] as usize;
-        let (k, _r, _inl, _next) = decode_entry(self.data(), off, &[])?;
-        Ok(k)
+        Ok(self.restarts[start_idx] as usize)
     }
 }
 
 /// block 顺序迭代器。
+///
+/// `key` 是**唯一**的重建缓冲：每条 entry 原位更新它（`truncate(shared)` + 追加 delta），
+/// 因此整块扫描的分配次数是 O(1)（首条扩容一次），而不是 O(entries)。
 #[derive(Debug)]
 pub struct BlockIter<'a> {
     data: &'a [u8],
     off: usize,
     key: Vec<u8>,
+    /// `seek` 已解好的首条 entry（key 已在 `key` 里），等第一次 `next_entry` 吐出。
+    pending: Option<(ValueRef, Option<&'a [u8]>)>,
     done: bool,
 }
 
@@ -538,12 +534,18 @@ impl<'a> BlockIter<'a> {
     /// 无 unsafe）。需要 `Iterator` 语义时用 [`Self::collect_keys`] 或自己
     /// 写 `while let` 循环。
     pub fn next_entry(&mut self) -> Result<Option<BlockEntry<'_>>, DecodeError> {
+        if let Some((value_ref, inline)) = self.pending.take() {
+            return Ok(Some(BlockEntry {
+                key: &self.key,
+                value_ref,
+                inline,
+            }));
+        }
         if self.done || self.off >= self.data.len() {
             self.done = true;
             return Ok(None);
         }
-        let (k, r, inl, next) = decode_entry(self.data, self.off, &self.key)?;
-        self.key = k;
+        let (r, inl, next) = decode_entry(self.data, self.off, &mut self.key)?;
         self.off = next;
         Ok(Some(BlockEntry {
             key: &self.key,

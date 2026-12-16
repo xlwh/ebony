@@ -245,6 +245,11 @@ impl VlogWriter {
         let file = self.io.open(&path, OpenOpts::create_rw())?;
         // 复用 id 时必须清空旧内容，否则会读到上一轮残留（01 篇 §5.2）。
         file.truncate(0)?;
+        // "文件存在"与"长度为 0"都必须落盘：
+        // - 不 fsync 文件 ⇒ 掉电后 truncate 可能丢、旧内容复活，段内 ref 解出旧数据；
+        // - 不 fsync 目录 ⇒ 掉电后新段目录项可能不存在，manifest 里指向它的 ref 全部悬空。
+        file.fsync(SyncKind::Full)?;
+        self.io.fsync_dir(&self.dir)?;
         self.active = Some(Active {
             seg_id,
             file,

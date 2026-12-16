@@ -3343,8 +3343,11 @@ impl DB {
 
     /// 反向遍历 `[lo, hi)`：按键**降序**返回全部结果（M3）。
     pub fn scan_range_rev(&self, lo: &[u8], hi: &[u8]) -> Result<Vec<KeyValue>, Error> {
+        // 快照必须在取读锁**之前**拿：`ScanSnapshot` 自己也要一次读锁，若嵌在
+        // `self.r()` 的参数里就会同一线程递归读锁 —— 写者在中间排队时互等。
+        let snap = self.scan_snapshot();
         self.r()
-            .scan_page_rev(&self.scan_snapshot(), Some(lo), None, Some(hi), None)
+            .scan_page_rev(&snap, Some(lo), None, Some(hi), None)
             .map(|(rows, _)| rows)
     }
 

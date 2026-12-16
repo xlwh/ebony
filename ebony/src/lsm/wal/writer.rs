@@ -85,6 +85,11 @@ impl WalWriter {
         let path = dir.join(wal_file_name(log_number));
         let file = io.open(&path, OpenOpts::create_rw())?;
         let offset = file.size()?;
+        // 新建（空）文件必须把目录项落盘：否则掉电后 WAL 文件可能"不存在"，
+        // 而它承载的写入已经 ack。续写已有文件不需要。
+        if offset == 0 {
+            io.fsync_dir(dir)?;
+        }
         Ok(WalWriter {
             file,
             path,
@@ -235,6 +240,10 @@ impl WalWriter {
         self.flush_buf()?;
         self.file.truncate(len)?;
         self.offset = len;
+        // `flushed` 必须跟着回到截断点：否则不变式 `flushed + buf.len() == offset`
+        // 会被永久破坏（截到比已刷位置更短时 `flushed > offset`），后续任何
+        // flush 都会触发断言/写错偏移。
+        self.flushed = len;
         if self.synced_len > len {
             self.synced_len = len;
         }

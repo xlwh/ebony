@@ -235,9 +235,12 @@ fn run_until_crash(
             history.push(model.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
         }
 
-        // 掉电：先截断到最近一次 fsync 的长度，再**不 close**直接丢弃
-        fs.simulate_crash().unwrap();
+        // 掉电：不 close（close 会 fsync），但**必须先让 db 落地**再截断文件。
+        // 顺序反了的话，`WalWriter::drop` 会把内存缓冲按旧偏移 pwrite 回已被
+        // 截断到 0 的文件，凭空造出一个"头部全零"的空洞 —— 那是测试自己制造的
+        // 假损坏，而不是掉电能产生的形态。
     }
+    fs.simulate_crash().unwrap();
 
     let last = history.last().unwrap().clone();
     (last, history)

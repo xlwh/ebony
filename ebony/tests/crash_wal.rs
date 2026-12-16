@@ -225,3 +225,42 @@ fn recover_truncate_then_append_is_consistent() {
     let seqs: Vec<u64> = r2.batches.iter().map(|b| b.seq).collect();
     assert_eq!(seqs, vec![0, 1, 2, 3, 4, 5]);
 }
+
+/// 中间损坏 ≠ 尾部撕裂：损坏点之后还有已 ack 的数据时，`DB::open` 必须报错，
+/// 而不是按 `valid_end` 截断把后面几批静默丢掉。
+///
+/// 区分办法与 manifest 一致（`has_valid_record_after`）：失败点之后还能扫描到
+/// 有效记录 ⇒ 中间空洞；只有"其后全零/不足一条记录"才允许当撕裂截断。
+#[test]
+fn mid_file_corruption_refuses_to_open() {
+    use ebony::{Options, DB};
+
+    let d = TempDir::new("midcorrupt");
+    {
+        let mut o = Options::new(d.dir());
+        o.sync_writes = true;
+        let db = DB::open(o).unwrap();
+        for i in 0..5u32 {
+            db.put(format!("k{i}").as_bytes(), b"v").unwrap();
+        }
+        // 不 close：close 会 flush 并轮转/删除 WAL，这里要模拟"写到一半掉电"，
+        // 直接 drop 即可（sync_writes=true 时每批都已 fsync）。
+    }
+
+    let path = d.dir().join(wal_file_name(1));
+    let mut raw = std::fs::read(&path).unwrap();
+    assert!(raw.len() > 0);
+    // 翻坏文件中部（第 3 批附近），其后还有 2 批已 ack 的记录。
+    let at = raw.len() / 2;
+    raw[at] ^= 0xFF;
+    std::fs::write(&path, &raw).unwrap();
+
+    let mut o = Options::new(d.dir());
+    o.sync_writes = true;
+    match DB::open(o) {
+        Err(ebony::Error::Wal(ebony::lsm::wal::WalError::Corrupt(msg))) => {
+            assert!(msg.contains("offset="), "错误信息应带偏移: {msg}");
+        }
+        other => panic!("中间损坏必须拒绝打开，实际 {other:?}"),
+    }
+}

@@ -110,6 +110,15 @@ fn small_opts() -> LevelOptions {
     }
 }
 
+/// 关掉 trivial move 的选项：单文件 + 下层无重叠时 `pick` 会返回 trivial move
+/// （只改 manifest、不重写数据），那样就测不到输出切分逻辑了。
+fn rewrite_opts() -> LevelOptions {
+    LevelOptions {
+        trivial_move: false,
+        ..small_opts()
+    }
+}
+
 #[test]
 fn l0_merge_keeps_newest_and_drops_old_versions() {
     let d = TempDir::new("l0merge");
@@ -367,10 +376,12 @@ fn output_split_at_key_boundaries() {
         .map(|(k, v)| (k.as_str(), v.as_deref()))
         .collect();
     let f1 = make_sst(&io, d.dir(), 1, 0, &refs);
-    let f2 = make_sst(&io, d.dir(), 2, 0, &[("k99999", Some("z"))]);
+    // f2 用更大的 sst_id（= 更大的 seqno）保证 f1 是"最老文件"，
+    // 否则 pick 的 L0 闭包会只挑走 f2 这一个单条文件。
+    let f2 = make_sst(&io, d.dir(), 3, 0, &[("k99999", Some("z"))]);
     let mut v = version_of(&[f1, f2]);
 
-    let plan = pick(&v, &small_opts()).unwrap();
+    let plan = pick(&v, &rewrite_opts()).unwrap();
     let mut next_id = 100;
     let outcome = run_compaction(
         &io,
@@ -403,7 +414,8 @@ fn output_split_at_key_boundaries() {
         let r = SstReader::open(&io, &d.dir().join(format!("{:08}.sst", o.sst_id))).unwrap();
         total += r.entry_count();
     }
-    assert_eq!(total, 201, "201 条全部保留");
+    // L0 闭包只吞下 f1（f2 区间不重叠、seqno 更新，留给下一轮），所以是 200 条。
+    assert_eq!(total, 200, "f1 的 200 条全部保留");
 
     apply_outcome(&mut v, &outcome);
     assert_eq!(v.level_file_count(1), outcome.outputs.len() as usize);
@@ -431,10 +443,12 @@ fn huge_entry_gets_its_own_output_and_never_splits_a_key() {
         .collect();
 
     let f1 = make_sst(&io, d.dir(), 1, 0, &refs);
-    let f2 = make_sst(&io, d.dir(), 2, 0, &[("zzzzz", Some("z"))]);
+    // 同 output_split_at_key_boundaries：f2 的 seqno 必须比 f1 大，
+    // 才能保证 L0 闭包选中"最老"的 f1（200 条 + 大记录）。
+    let f2 = make_sst(&io, d.dir(), 3, 0, &[("zzzzz", Some("z"))]);
     let mut v = version_of(&[f1, f2]);
 
-    let plan = pick(&v, &small_opts()).unwrap();
+    let plan = pick(&v, &rewrite_opts()).unwrap();
     let mut next_id = 100;
     let outcome = run_compaction(
         &io,
@@ -500,7 +514,8 @@ fn huge_entry_gets_its_own_output_and_never_splits_a_key() {
         let r = SstReader::open(&io, &d.dir().join(format!("{:08}.sst", o.sst_id))).unwrap();
         total += r.entry_count();
     }
-    assert_eq!(total, 103, "100 小 + 1 大 + 1 尾 + 1 zzzzz = 103 条");
+    // L0 闭包只吞下 f1（zzzzz 那 1 条留给下一轮），所以是 102 条。
+    assert_eq!(total, 102, "100 小 + 1 大 + 1 尾 = 102 条");
     let big = SstReader::open(&io, &d.dir().join(format!("{:08}.sst", big_file.sst_id))).unwrap();
     let got = big.get(b"m_big").unwrap().expect("大记录必须可读");
     assert_eq!(

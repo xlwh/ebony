@@ -25,6 +25,11 @@ pub enum WalError {
     Io(IoError),
     /// 格式解析失败（重放期遇到即视为未提交尾部）。
     Decode(DecodeError),
+    /// 重放发现**文件中间**存在损坏记录（损坏点之后仍有可解析记录）。
+    ///
+    /// 与"尾部撕裂"不同：尾部撕裂是崩溃的正常残留，可以截断；中间损坏意味着
+    /// 已 ack 的数据被破坏，截断会**静默丢数据**，因此必须拒绝打开并交给人工处置。
+    Corrupt(String),
     /// WAL 文件长度超过上限（累计偏移越界）—— 调用方应先 flush 轮转。
     TooLarge { size: u64, limit: u64 },
     /// **单个批次**本身就超过 WAL 上限 —— flush 也没用，只能减小批次。
@@ -39,6 +44,7 @@ impl fmt::Display for WalError {
         match self {
             WalError::Io(e) => write!(f, "wal io: {e}"),
             WalError::Decode(e) => write!(f, "wal 格式错误: {e}"),
+            WalError::Corrupt(d) => write!(f, "wal 中间损坏（拒绝截断）: {d}"),
             WalError::TooLarge { size, limit } => {
                 write!(f, "WAL 超过上限: {size} > {limit}（应先 flush 轮转）")
             }
