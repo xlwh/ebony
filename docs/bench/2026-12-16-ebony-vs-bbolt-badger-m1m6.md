@@ -710,3 +710,74 @@ ebony 的 495.9µs 里约 480µs 是 fsync，自身开销 ~14µs。也就是说 
 4. **还没做的（下一轮）**：后台 flush/compaction + immutable memtable（把 `write_sync` 的
    fsync 地板从关键路径挪走）、SST mmap（补上 100B `scan`/`seek` 与 bbolt 的 5–19× 差距）、
    归并堆化、per-block bloom。
+## 13. vLog 攒批写（同日第四轮，2026-12-16）
+
+### 13.1 问题
+
+`VlogWriter::append` 每条 value 一次 `pwrite`。4KB 值就是每条一次 syscall：三方口径下
+4KB vLog 写 242k ops/s（≈4.1µs/op），而同样 4KB 走内联（只有 WAL 攒批）是 74–106k，
+说明 vLog 侧被 syscall 卡住，不是拷贝或内存结构的问题。
+
+### 13.2 改动
+
+| 文件 | 改动 |
+|---|---|
+| [vlog/writer.rs](file:///Users/zhb/workspace/ebony/ebony/src/vlog/writer.rs) | `Active` 增加 `buf/buf_base`：`append` 只编码进缓冲；新增 `flush()` 做一次 pwrite；`sync()`、`seal_active()`、`rotate()` 都先 flush |
+| [db.rs](file:///Users/zhb/workspace/ebony/ebony/src/db.rs#L1364-L1371) | 写路径在批次末尾、C1 崩溃点之前 `vlog_writer.flush()` —— 保证 C1 语义仍是"已写、未 fsync"，且 memtable 可见前文件里已有字节 |
+| [wal_record.rs](file:///Users/zhb/workspace/ebony/ebony/src/types/wal_record.rs#L389-L405) / [wal/writer.rs](file:///Users/zhb/workspace/ebony/ebony/src/lsm/wal/writer.rs#L160-L213) | `WriteBatch::encode_into` + `WalWriter.payload` 复用缓冲，去掉每批一次 ~1MB 分配 |
+
+崩溃语义不变：缓冲里的字节既没有 WAL ref 也没有 memtable 条目，崩溃即丢，等价于"未 ack"。
+
+### 13.3 本地 A/B（`cargo bench --bench engine`，batch=256，`sync_writes=false`）
+
+| 组 | 改前 | 改后 | 变化 |
+|---|---|---|---|
+| `batch_write/vlog_4KB_x256` | 80.0 Kelem/s（3.20ms/批） | **129.2 Kelem/s（1.98ms/批）** | **+61.5%**（p=0.00） |
+| `batch_write/inline_4KB_x256` | 183.6 Kelem/s | 212.8 Kelem/s | 噪声内（不该变） |
+| `put/vlog_4KB`（单条） | 17.9µs/op | 16.5µs/op | 不变（单条调用本身就是一批，仍一次 pwrite） |
+| `get/*`、`scan/10k` | — | — | 不变（不在本路径） |
+
+WAL payload 复用单独看没有可测变化（内联 4KB 的 CV 本来就 >30%），保留它是为了去掉
+每批一次的 1MB `mmap`/缺页，属于"不再变差"的清理。
+
+### 13.4 远端同机 A/B（`threeway`，ebony-vlog，vsize=4096，n=100000，batch=256，reps=3）
+
+口径同 §12.6.2：i7-10750H 6C/12T 共享机，每轮前 `drop_caches` + `taskset -c 0,1,3,5`。
+基线（改动前）loadavg 4.68，改后两轮 4.71 / 4.94 —— 三轮同窗口、可比；改后跑了两轮
+是为了把读侧的窗口抖动单独量出来（代码只动了写路径）。
+
+| workload | 改前 | 改后 #1 | 改后 #2 | 变化（#1 / #2） |
+|---|---|---|---|---|
+| write | 252,509 (1.8%) | **381,110** (7.0%) | **357,302** (12.5%) | **+50.9% / +41.5%** |
+| write_sync | 963 (0.0%) | 965 (0.0%) | 961 (0.0%) | 不变（fsync 地板） |
+| get_hit | 254,605 (4.0%) | 254,562 (0.7%) | 241,995 (17.7%) | 0% / −5.0% |
+| get_miss | 1,430,102 (8.9%) | 1,420,863 (1.8%) | 1,417,291 (10.3%) | −0.6% / −0.9% |
+| multiget | 313,665 (5.6%) | 298,086 (9.3%) | 291,321 (25.4%) | −4.9% / −7.1% |
+| scan | 491,173 (6.1%) | 463,121 (3.7%) | 495,883 (15.2%) | −5.7% / +1.0% |
+| scan_copy | 517,832 (13.7%) | 489,191 (19.3%) | 518,754 (15.4%) | −5.5% / +0.2% |
+| seek256 | 470,241 (0.7%) | 455,276 (5.0%) | 462,386 (19.2%) | −3.2% / −1.7% |
+| seek_copy256 | 499,984 (3.6%) | 460,999 (16.6%) | 462,732 (28.0%) | −7.8% / −7.4% |
+| mixed_90r10w | 200,221 (0.7%) | 193,250 (2.0%) | 196,060 (8.0%) | −3.5% / −2.1% |
+| get_hit_conc4 | 459,643 (8.9%) | 475,863 (6.0%) | 478,414 (7.6%) | +3.5% / +4.1% |
+| 磁盘 / RSS | 785.1MB / 71.8MB | 760.7MB / 79.9MB | 779.9MB / 72.1MB | 见下 |
+
+1. **写吞吐 +41.5%~+50.9%** 是本轮唯一确定的变化（两轮同向、跨过基线 CV 数倍），
+   与本地 criterion 的 +61.5% 同向；`write_sync` 963→961/965 说明 fsync 那条路没被影响
+   （它是 fsync 地板，攒批不改每次 ack 的落盘次数）。
+2. **读侧无确定回退**：`scan`/`scan_copy`/`get_hit` 在改后两轮之间就摆动 ±6%（#2 回到基线
+   甚至略高），`get_hit` 的 CV 从 4.0% 涨到 17.7% —— 这是共享机窗口噪声，不是代码差异
+   （读 vLog 走 `VlogReader`，与写缓冲零交集）。
+3. **`multiget`（−4.9%/−7.1%）与 `seek_copy256`（−7.8%/−7.4%）两轮同向偏低**，但两轮的
+   CV 分别是 9.3%/25.4% 与 16.6%/28.0%，方差大于差异本身；数据文件布局（段偏移、SST 数）
+   也没有变化。**判定为噪声，但如实记录**：若要拿这两格做结论，需在空载窗口用 reps=5 复测。
+4. **相对位置**（借用 §12.6.2 的对侧数字，非同一轮，仅作量级参考）：4KB `write` 从
+   `0.97× badger` 升到 **1.44×~1.53× badger / 2.72×~2.91× bbolt**。
+5. **磁盘 / RSS**：总写盘字节不该变（攒批只改 syscall 次数），760.7/779.9MB vs 785.1MB 的差异
+   来自测量窗口内 compaction 进度，不作为收益；RSS +0.3~+8.1MB 是批次缓冲（≤1MB/批，加上
+   `Vec` 扩容碎片），相对 4KB 负载可忽略。
+
+### 13.5 仍然没做的
+
+`scan`/`seek` 与 bbolt 的 5–19× 差距（mmap + 零拷贝）、4KB 内联写的同步 flush 停顿
+（后台 flush + immutable memtable）、并发同步写的 group commit、`drop_*` 的 range tombstone。
+这些都要改架构或 API 形态，不属于"攒批/复用"这一类余量。
