@@ -83,7 +83,7 @@ fn main() {
     let (g4k_inline, l4k_inline) = measure(4096, 50_000, false);
     let (g4k_vlog, l4k_vlog) = measure(4096, 50_000, true);
 
-    println!("  ── 内联（vlog_enabled=false，默认）──");
+    println!("  ── 内联（vlog_enabled=false）──");
     println!("  value=100B : get {g100:>6.0} ns | lookup {l100:>5.0} ns");
     println!("  value=4KB  : get {g4k_inline:>6.0} ns | lookup {l4k_inline:>5.0} ns");
     println!(

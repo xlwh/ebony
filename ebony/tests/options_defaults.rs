@@ -69,7 +69,10 @@ fn defaults_match_design_table() {
     assert_eq!(o.block_bytes, 16 * 1024);
     assert_eq!(o.bloom_bits_per_key, 10);
     assert_eq!(o.inline_max_bytes, 512);
-    assert!(!o.vlog_enabled);
+    assert!(
+        o.vlog_enabled,
+        "vlog_enabled 默认开：> inline_max_bytes 的值自动走 vLog"
+    );
     assert_eq!(o.target_file_bytes, 32 * MB);
     assert!(o.compaction_enabled);
     assert_eq!(o.table_cache_open_files, 1024);

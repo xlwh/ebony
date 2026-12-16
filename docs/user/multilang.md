@@ -188,6 +188,340 @@ java --enable-preview -cp /tmp/jb io.ebony.ConformanceTest
 **Java 侧必须自己管 `Arena`**：本绑定每次调用用 `Arena.ofConfined()` 即用即关，
 结果全部拷贝成 Java 数组，因此调用方不需要（也不能）手动释放 native 内存。
 
+### 3.5 打开参数、只读、快照与可观测（M0 新增）
+
+C 侧用**不透明 Options 句柄 + 数值字段枚举**（DD-081），加字段不破 ABI：
+
+```c
+ebony_options_t *o = ebony_options_new();
+ebony_options_set_u64(o, EBONY_OPT_SYNC_WRITES, 0, &err);
+ebony_options_set_u64(o, EBONY_OPT_WRITE_BUFFER_BYTES, 256u<<20, &err);
+ebony_options_set_f64(o, EBONY_OPT_VLOG_GC_THRESHOLD, 0.3, &err);
+
+ebony_db_t *db = ebony_db_open_with_options_at(o, (const uint8_t*)dir, strlen(dir), &err);
+ebony_options_free(o);          /* open 时已拷贝，之后可立刻释放 */
+
+/* 统计 / 校验 / 手动 GC：JSON，字段只增不改，用 ebony_bytes_free 归还 */
+uint8_t *json; size_t n;
+ebony_stats(db, &json, &n, &err);   ebony_bytes_free(json, n);
+ebony_verify(db, &json, &n, &err);  ebony_bytes_free(json, n);
+ebony_vlog_gc(db, &json, &n, &err); ebony_bytes_free(json, n);
+```
+
+Go 侧同义：
+
+```go
+db, err := ebony.OpenWithOptions("/tmp/mydb", ebony.Options{
+    SyncWrites:       false,
+    BlockCacheBytes:  ptr(0),           // 关闭块缓存
+    OpenTimeout:      2 * time.Second,  // 0（默认）= 抢不到锁立刻报 CodeLocked
+})
+stats, err := db.Stats()    // map[string]any
+ok, err := db.Verify()      // ok["ok"] == true
+snap, err := db.NewSnapshot()
+v, found, err := snap.Get([]byte("k"))
+cur, err := snap.NewCursor(nil, nil)
+snap.Close()                // 必须先于 db.Close()
+```
+
+**只读打开**（`EBONY_OPT_READ_ONLY=1` / `ebony.Options{ReadOnly: true}`）：
+
+- 持 `LOCK` 共享锁，多个读者可共存，与写者互斥；
+- WAL **只在内存里重放** ⇒ 能读到"已 ack 但尚未 flush"的数据，但目录字节不变；
+- 写与维护操作（put / delete / write_batch / flush / compact / gc / recount_vlog）
+  一律返回 `EBONY_ERR_READ_ONLY`。
+
+**抢锁默认立即失败**：`lock_timeout` 默认 `0`，拿不到锁马上返回 `EBONY_ERR_LOCKED`
+（与 bbolt 的 `Timeout=0` 表示永久等待**相反**）。需要等就显式设置超时。
+
+### 3.6 范围删除与逐条 TTL（M1 新增）
+
+**范围删除是物理删除**（DD-096）。它重写所有相交 SST 并一次性提交 manifest，
+不是"插一批墓碑"——v1 的 SST entry 没有 seqno，墓碑无法断言"比区间内所有版本都新"：
+
+```c
+uint8_t *json; size_t n;
+ebony_drop_range(db, (const uint8_t*)"user:1", 6, (const uint8_t*)"user:2", 6, &json, &n, &err);
+ebony_bytes_free(json, n);   /* {"schema":1,"files_removed":..,"files_rewritten":..,..} */
+ebony_drop_prefix(db, (const uint8_t*)"cache:", 6, &json, &n, &err);
+```
+
+- 单次重写字节超过 `EBONY_OPT_DROP_RANGE_MAX_BYTES`（默认 8GB，`0` = 不限）
+  返回 `EBONY_ERR_STALLED`，**数据不会被部分删除**，调用方应分批；
+- 区间写反（`lo >= hi`）是空操作；空前缀 `drop_prefix("")` = 清空整库；
+- 崩溃后最多"部分层已删"，重跑同一调用即收敛（幂等）。
+
+Go 同义：`db.DropRange(lo, hi)` / `db.DropPrefix(prefix)`，返回 `DropReport`。
+
+**逐条 TTL**（DD-095）：`now >= 写入时刻 + ttl` 之后，`get` / `multi_get` / `scan` /
+游标一律视为不存在，并在 compaction 中物理回收：
+
+```c
+/* ttl_ms = 0 表示"立刻过期"，不是"永不过期" */
+ebony_put_ttl(db, (const uint8_t*)"sess:1", 6, val, vlen, 30u*60*1000, &err);
+/* 整批同一个 TTL；批内 delete 不受影响 */
+ebony_write_batch_ttl(db, ops, n, 30u*60*1000, &err);
+```
+
+```go
+db.PutTTL([]byte("sess:1"), val, 30*time.Minute)
+db.WriteBatchTTL(ops, 30*time.Minute)
+```
+
+- 过期是**读时判定**（用引擎时钟），重启不清除、也不需要 sleep；
+- 写新库时 manifest `version = 2`；老引擎打开会得到
+  `EBONY_ERR_FORMAT_UNSUPPORTED`（码 13），而不是伪装成"数据损坏"；
+- 老库（version=1）新引擎照读，并在**可写打开时**把版本升到 2（只读打开不改盘）。
+
+### 3.7 备份与恢复（M2 新增）
+
+两种形态，同一份数据两种出口（DD-106）：
+
+| 接口 | 产物 | 用途 |
+|---|---|---|
+| `ebony_backup` | `dst/ebony-<seqno>/` 目录，可直接 `ebony_db_open` | 同机/同 FS 快照、冷备 |
+| `ebony_backup_stream` | 单文件 `EBONY-BACKUP v1` 容器 | 跨机传输、对象存储、管道 |
+| `ebony_restore` | 从目录式备份恢复 | 目标目录必须不存在或为空 |
+| `ebony_restore_stream` | 从流式容器恢复 | 同上 |
+
+```c
+/* 目录式：SST 走硬链接（源库删除不影响备份），vLog 段物理拷贝 */
+ebony_backup(db, (const uint8_t*)"/backup", 7, &err);
+
+/* 流式：回调按块被调用，返回非 0 即中止 */
+static int32_t write_cb(void *ctx, const uint8_t *buf, size_t len);   /* 见 ebony.h */
+ebony_backup_stream(db, write_cb, ctx, &err);
+
+/* 恢复：先全量校验 crc32c，全部通过后才让目标目录出现 */
+ebony_restore((const uint8_t*)"/backup/ebony-42", 15,
+              (const uint8_t*)"/data/restored", 14, &err);
+ebony_restore_stream(read_cb, ctx, (const uint8_t*)"/data/restored", 14, &err);
+```
+
+```go
+db.Backup("/backup")                       // 产物 /backup/ebony-<seqno>/
+db.BackupTo(w)                             // w io.Writer，流式
+ebony.Restore("/backup/ebony-42", "/data/restored")
+ebony.RestoreFrom(r, "/data/restored")     // r io.Reader，流式
+```
+
+语义要点：
+
+- **备份点 = 备份开始那一刻**：内部先 `flush`，因此备份里没有"只存在于 WAL"的数据；
+  备份全程持写锁，备份期间的写被阻塞而不是静默丢弃（阻塞时长如实上报在
+  `BackupReport.blocked_writes_us`）。
+- **备份是自描述的**：目录里有 `BACKUP-MANIFEST`（文件清单 + 每项 `size`/`crc32c`）；
+  流式容器头是 `EBAK` + `version=1`，尾部再带一份清单 + crc。恢复侧不依赖引擎状态。
+- **恢复是"要么全成、要么不可见"**：边解包边校验 crc，写入 `<parent>/.<dst>.partial`，
+  全部通过后才 `rename` 成 `dst`。中途失败/kill -9 只留 `.partial`，`open(dst)` 得到
+  "库不存在"（`EBONY_ERR_IO`），不会打开一个半成品库；crc 不匹配返回
+  `EBONY_ERR_CORRUPT`。
+- **vLog 段永远物理拷贝**：段 id 会被 GC 归还复用并原地改写，硬链接过去的段会在源库
+  GC 后变成另一份数据。SST 不可变，可安全硬链接。
+- 只读库上备份可用；只读库上**恢复**（写入目标目录）是独立路径，不受只读标记影响。
+
+### 3.8 反向遍历与游标 seek（M3 新增）
+
+正向游标解决"从头往大扫"，业务里常见的另一类是"最新 N 条""从某个键往回翻页"，
+逐页调 `get` 会退化成 N 次点查。反向游标直接复用扫描路径，**结果按键降序**。
+
+```c
+/* 区间仍是 [lo, hi)，reverse != 0 表示反向（结果降序）。 */
+ebony_cursor_t *cur = ebony_cursor_new_v2(db, lo, lo_len, hi, hi_len, 1, &err);
+
+/* seek：正向定位到第一个 >= key 的位置；反向定位到最后一个 < key 的位置。 */
+ebony_cursor_seek(cur, (const uint8_t *)"user:2026-12-01", 16, &err);
+
+ebony_kv_t *kvs = NULL;
+size_t n = 0;
+ebony_cursor_next_n(cur, 100, &kvs, &n, &err);   /* n 条，按 key 降序 */
+ebony_kv_array_free(kvs, n);
+ebony_cursor_free(cur);
+```
+
+```go
+cur, err := db.NewCursorRev(lo, hi) // 反向游标；NewCursor 是正向
+if err != nil {
+    return err
+}
+defer cur.Close()
+
+if err := cur.Seek([]byte("user:2026-12-01")); err != nil { // 最后一个 < key
+    return err
+}
+for {
+    batch, err := cur.NextBatch(100) // 批内也是降序
+    if err != nil {
+        return err
+    }
+    if len(batch) == 0 {
+        break
+    }
+    // 消费 batch...
+}
+```
+
+语义要点：
+
+- **区间语义与正向完全一致**：`lo` 含、`hi` 不含；反向只是"从 `hi` 一侧开始往回"。
+- **seek 不会逃出创建时的区间**：`seek(key)` 中 `key < lo` 会被夹到 `lo`，
+  `key >= hi` 会让游标立刻扫完；`key_len == 0`（Go 传 `nil`）表示回到起点。
+- **批间写入、flush、compaction 都不会让游标漂移**：游标持有创建时的扫描快照，
+  compaction 也会推迟删除快照引用的 SST（见 DD-107/DD-108）。
+- **代价**：SST 侧不新增 IO（块本来就要整块解压，倒序在内存里做）；memtable 侧
+  每退一步都要重新找前驱（跳表没有 back pointer），单步 O(log n)，
+  大区间反向扫描约为正向的 0.8~1.2 倍耗时——适合分页，不适合"整库倒着导出"。
+- 快照游标（`ebony_snapshot_cursor_new`）目前只有正向；需要反向时用
+  `ebony_cursor_new_v2`（它同样冻结快照）。
+
+### 3.9 自增序列与命名空间（M4 新增）
+
+**自增序列**是"读-改-写在写锁内完成"的计数器，落盘形态就是保留前缀下的一个
+普通 key（8 字节大端 u64）——因此 WAL、flush、compaction、TTL、备份/恢复
+**全部自动覆盖**，不需要新文件格式。
+
+```c
+uint64_t v = 0;
+ebony_sequence_next(db, (const uint8_t *)"order", 5, 1, &v, &err); /* 首次 = 1 */
+ebony_sequence_next(db, (const uint8_t *)"order", 5, 1, &v, &err); /* = 2 */
+ebony_sequence_get(db, (const uint8_t *)"order", 5, &v, &err);     /* = 2，不存在返回 0 */
+ebony_sequence_set(db, (const uint8_t *)"order", 5, 1000, &err);   /* 迁移/回滚用 */
+```
+
+```go
+n, err := db.NextSequence("order", 1) // 首次 1，之后 2
+cur, err := db.GetSequence("order")   // 不存在 = 0，不是错误
+```
+
+语义要点：
+
+- 单写者下不会丢号；`sync_writes = 0` 时崩溃可能回退到最后一次 fsync 之前
+  （与普通写同语义），不能当"绝不重复"的严格单调序列用。
+- `step = 0` 只读不写；空名字返回 `EBONY_ERR_INVALID_OPTIONS`。
+- 序列值可以 `set` 回去，所以它是"计数器"而不是"审计流水"。
+
+**命名空间**是一层 key 前缀，用于"同名 key 不互相踩 + 能整体删掉"。
+它**没有**独立 manifest/WAL、跨命名空间事务或配额隔离：
+
+```go
+ns, err := db.Namespace("users") // 不存在则创建元数据
+err = ns.Put([]byte("k1"), []byte("v1"))
+v, found, err := ns.Get([]byte("k1"))
+rows, err := ns.ScanAll(100)              // key 已剥掉前缀
+id, err := ns.NextSequence("id", 1)       // 等价于 db.NextSequence("users/id", 1)
+report, err := ns.Drop()                  // 物理删除数据 + 元数据，不可回滚
+```
+
+```c
+uint8_t *prefix = NULL; size_t plen = 0;
+ebony_namespace_open(db, (const uint8_t *)"users", 5, &prefix, &plen, &err);
+ebony_namespace_put(db, name, 5, key, key_len, val, val_len, &err); /* 写必须用这个 */
+/* 读可以直接用前缀拼 key（读路径不校验保留字节） */
+ebony_namespace_drop(db, name, 5, &json, &jlen, &err);
+ebony_bytes_free(prefix, plen);
+```
+
+语义要点：
+
+- 布局是 `[0x01][name_len][name][user_key]`，元数据 key 是
+  `\x00ebony/ns/<name>`。首字节 `0x00`/`0x01` 是**保留字节**，公开写接口
+  （`ebony_put` / `write_batch` / `put_ttl`）遇到它们返回
+  `EBONY_ERR_INVALID_OPTIONS`；命名空间写走专门的内部写入口。读不校验，
+  所以老库里已有的存量 key 仍可读。
+- **只有一层**：`a/b` 是名字里带斜杠，不是嵌套命名空间。
+- `drop` 是物理删除（DD-096）：不产生墓碑、不受快照回滚、不可撤销；
+  仍然活着的游标可能继续看到已删数据（drop 的既有语义）。
+- **诚实声明**：直接用 `ScanAll` / 全库区间扫描会看到内部 key（序列与命名
+  空间元数据，首字节 `0x00`/`0x01`）。业务扫描请走命名空间视图或避开这两个
+  首字节。
+
+### 3.10 变更订阅（M5 新增）
+
+订阅是**推**模型：引擎在写路径（非阻塞地）把变更投进队列，再由每条订阅自己的
+投递线程转成回调。**写永远不会因为某个消费者慢而变慢**。
+
+```c
+static void on_change(void *ctx, const ebony_op_t *ops, size_t n, uint64_t seqno) {
+    for (size_t i = 0; i < n; i++) {
+        /* ops[i].is_delete != 0 表示删除；ops 只在回调期间有效 */
+    }
+}
+/* buffer = 队列容量（批次数）；include_values != 0 时回调带 value */
+ebony_subscription_t *s = ebony_subscribe(db, 1, 1024, on_change, my_ctx, &err);
+uint64_t lost = ebony_subscription_dropped(s); /* 队列满丢掉的批次数 */
+ebony_subscription_free(s);                    /* 返回后不会再有回调 */
+```
+
+```go
+sub, err := db.Subscribe(1024, true) // buffer, includeValues
+defer sub.Close()
+for ev := range sub.Events() {       // Close 后 channel 关闭，循环自然结束
+	_ = ev.Key                   // Key/Value 是 Go 的副本
+	_ = ev.Kind                  // ChangePut / ChangeDelete
+	_ = ev.Seqno                 // 同一批相同；本进程内递增，重启归零
+}
+```
+
+语义要点（**必须如实理解**）：
+
+- **只收订阅之后**的写，不追溯历史。需要历史请自己扫一遍再订阅。
+- 覆盖 `put` / `delete` / `write_batch` / `put_ttl` / `write_batch_ttl`。
+  **不产生事件**：`drop_range` / `drop_prefix` / compaction / TTL 过期 /
+  vLog GC —— 它们没有"一条写对应一条变更"的语义。
+- 序列自增与命名空间写入**会**产生事件，因为它们就是写。这类 key 带保留前缀
+  （首字节 `0x00`/`0x01`），订阅方自行过滤，见 §3.9。
+- 队列满时**丢最旧**并累加 `dropped`（计的是批次数，不是条目数）。丢弃是
+  静默的，只体现在这个计数上 —— 用它做健康指标。
+- 回调跑在引擎的投递线程上：可以慢，但慢的代价是丢事件，不是丢数据。
+- **回调里调用写接口返回 `EBONY_ERR_STALLED`**（10，可重试）：在回调里写会
+  让写路径等自己，形成死锁。要写就投回自己的队列，在别的线程写。
+- `seqno` 是**本进程内的投递批次号**（从 1 开始、重启归零），不是落盘 seqno：
+  不要拿它跨进程比较，也不要用它判断数据新旧。
+- Go 绑定：`Close()` 之前必须先停消费者或让 channel 见底；`Close()` 之后再写库
+  是安全的（订阅不影响写路径）。
+
+### 3.11 纯内存模式（M6 新增）
+
+打开时置 `EBONY_OPT_IN_MEMORY=1`，引擎把 IO 换成进程内后端：所有数据只存在于
+内存，**不创建目录、不写任何文件、不抢 LOCK**。适合测试、缓存层、以及"本来就要
+自己落盘到别处"的场景。
+
+```c
+ebony_options_t *o = ebony_options_new();
+ebony_options_set_u64(o, EBONY_OPT_IN_MEMORY, 1, &err);
+/* 内存库没有磁盘写，sync_writes 无意义；其余参数照常生效 */
+ebony_options_set_u64(o, EBONY_OPT_SYNC_WRITES, 0, &err);
+ebony_db_t *db = ebony_db_open_with_options_at(o, (const uint8_t *)dir, strlen(dir), &err);
+ebony_options_free(o); /* 与磁盘库相同：open 时已拷贝 */
+/* put / get / cursor / 序列 / 命名空间 / 订阅 用法完全一致 */
+ebony_backup(db, (const uint8_t *)bkroot, strlen(bkroot), &err); /* 产物是真实文件 */
+```
+
+```go
+db, err := ebony.OpenWithOptions(dir, ebony.Options{InMemory: true})
+if err != nil {
+	return err
+}
+defer db.Close()
+// API 与磁盘库完全一致；要留档就备份，产物普通库能直接打开：
+// err = db.Backup(bkRoot)
+```
+
+语义要点（**必须如实理解**）：
+
+- `dir` 只是内部文件名前缀，**不会被创建**。同一进程里对同一 `dir` 打开两次，
+  得到两个**互相独立的空库**（共享的是内存文件表，不是同一个数据库实例）。
+- 进程退出即消失，没有恢复。要留档用 `ebony_backup` / `DB.Backup`：备份会先
+  flush，再把内存文件按普通磁盘格式写到目标目录，产物用普通库直接可开。
+- 只读 + 内存同时打开返回 `EBONY_ERR_INVALID_OPTIONS`（8）：没有"已存在的内存库"
+  可供只读，静默返回空库只会掩盖调用错误。
+- 内存后端**目录隐式存在**：引擎不登记目录，`list_dir` 未知目录返回空、
+  `fsync_dir` 恒成功。这是刻意与真实文件系统不同的地方，目的是让引擎代码无需
+  为内存模式写分支。文件级错误（重复 `create_new`、打开不存在的文件）照常上报。
+- 内存库的容量只受进程内存限制：没有 IO 限速、没有后台 compaction 线程差异，
+  memtable 阈值仍然生效（flush 只是把数据写进内存 SST）。
+- 不支持 `map_readonly`：数据在 `Vec<u8>` 里，读路径走 `pread` 而不是 mmap。
+
 ## 4. 性能边界（必须如实理解）
 
 > 数据来自独立 Linux 机器（60 核，绑核，`go test -run TestOverheadReport`，
@@ -239,9 +573,12 @@ java --enable-preview -cp /tmp/jb io.ebony.ConformanceTest
 | 9 | 库已转只读（读仍可用） | 否 |
 | 10 | 写入被水位拒绝 | **是** |
 | 11 | 内部 panic（引擎 bug） | 否，请上报 |
+| 12 | 目录被占用（另一个写者/读者持锁） | **是**（等对方关闭后重开） |
+| 13 | 磁盘格式版本高于本引擎（需升级引擎） | 否（重试不会变好） |
 
 绑定侧请按整数做 `switch`，**不要解析错误字符串**。
 `ebony/tests/api_contract.rs::error_codes_are_stable_and_never_reused` 钉死了这张表。
+13~15 已为格式 v2 预留（`FORMAT_UNSUPPORTED` / `SNAPSHOT_TOO_OLD` / `CLOSED`），本版本不会返回。
 
 ## 6. 一致性测试（新增语言必做）
 
@@ -280,11 +617,16 @@ DYLD_LIBRARY_PATH=$PWD/target/release /tmp/capi_smoke /tmp/ebony-smoke
 
 ## 7. 已知限制
 
-- **不支持跨进程共享**：本库是进程内嵌入式的。需要多进程请自行加 sidecar。
-- **游标不提供快照隔离**：与 Rust 侧 `scan_range` 相同口径（文件集合是每批时点的，
-  memtable 是活的）。
-- **`ebony_db_open` 参数是标量**：`Options` 有 24 个字段，做成 `repr(C)` 结构体是
-  ABI 陷阱。需要更多参数时新增 `ebony_db_open_v2` 这类新符号，而不是改老符号。
+- **不支持跨进程共享**：本库是进程内嵌入式的。需要多进程请自行加 sidecar；
+  同一目录**多进程访问会被 `LOCK` 挡住**（写者独占、读者共享，见 §3.5）。
+- **`DB.cursor` / `ebony_cursor_new` 不提供快照隔离**：文件集合是每批时点重新取的，
+  memtable 是活的。需要扫描期间视图稳定，请用 `DB.NewSnapshot()` +
+  `Snapshot.NewCursor`（语义见 §3.4）。
+- **快照不是时间点读**：`Snapshot` 只冻结"当前视图"（DD-103），不提供
+  `snapshot_at(seqno)`。时间点读需要 SST entry 带逐条 seqno，属格式级能力。
+- **`ebony_db_open` 的标量参数是冻结的 ABI**：更多参数请用
+  `ebony_options_new` + `ebony_db_open_with_options_at`（DD-081、DD-093），
+  不要再新增 `ebony_db_open_vN`。
 - **cgo 在 `CGO_ENABLED=0` 环境不可用**：这是 cgo 的固有限制，不是本库的。
 
 ## 8. 与"同语言原生引擎"的对比（摘要）

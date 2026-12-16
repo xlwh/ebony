@@ -39,6 +39,7 @@ use crate::io::{CrashPoint, IoBackend};
 use crate::lsm::picker::Compaction;
 use crate::lsm::sst::{SstError, SstInfo, SstReader, SstValue, SstWriteOptions, SstWriter};
 use crate::lsm::version::Version;
+use crate::types::value_ref::ValueRef;
 use crate::types::version_edit::{CompactionProgress, FileMeta, VersionEdit};
 use std::collections::BinaryHeap;
 use std::path::Path;
@@ -99,6 +100,24 @@ pub struct CompactionOutcome {
     pub output_bytes: u64,
 }
 
+/// compaction 的附加判定钩子。
+///
+/// 引擎本身不认识"范围删除"与 TTL：两者都是 DB 层的语义，compaction 只负责在
+/// **每个 key 的最新版本**上问一句"还留吗"。同 key 的旧版本已在归并阶段丢弃，
+/// 所以钩子返回"丢"就等于删掉该 key 的全部版本（DD-096 / DD-095）。
+/// 判断"该 key 还留吗"的钩子。
+pub type KeepHook<'a> = &'a dyn Fn(&[u8]) -> bool;
+/// 判断"该 key 的最新版本是否已过期"的钩子。
+pub type ExpiredHook<'a> = &'a dyn Fn(&[u8], ValueRef, Option<&[u8]>) -> bool;
+
+#[derive(Clone, Copy, Default)]
+pub struct CompactHooks<'a> {
+    /// 返回 `false` = 丢弃该 key 的全部版本（`drop_range` / `drop_prefix`）。
+    pub keep: Option<KeepHook<'a>>,
+    /// 返回 `true` = 该 key 的最新版本已过期，连同更旧版本一起丢弃（TTL）。
+    pub expired: Option<ExpiredHook<'a>>,
+}
+
 /// 执行一次 compaction。
 ///
 /// `next_sst_id` 会被推进（产出文件依次取号）。
@@ -109,6 +128,29 @@ pub fn run_compaction(
     next_sst_id: &mut u64,
     sst_opts: SstWriteOptions,
     target_file_bytes: u64,
+) -> Result<CompactionOutcome, CompactionError> {
+    run_compaction_filtered(
+        io,
+        dir,
+        plan,
+        next_sst_id,
+        sst_opts,
+        target_file_bytes,
+        CompactHooks::default(),
+    )
+}
+
+/// 同 [`run_compaction`]，但可以按 user key 过滤（[`CompactHooks`]）。
+///
+/// 只有 DB 层的范围删除（`drop_range` / `drop_prefix`）与 TTL 回收用它。
+pub fn run_compaction_filtered(
+    io: &dyn IoBackend,
+    dir: &Path,
+    plan: &Compaction,
+    next_sst_id: &mut u64,
+    sst_opts: SstWriteOptions,
+    target_file_bytes: u64,
+    hooks: CompactHooks<'_>,
 ) -> Result<CompactionOutcome, CompactionError> {
     let input_bytes = plan.input_bytes();
 
@@ -272,6 +314,39 @@ pub fn run_compaction(
         if value_ref.is_tombstone() && plan.is_bottommost {
             dropped += 1;
             continue;
+        }
+
+        // 显式过滤（drop_range / drop_prefix）：被过滤的 entry 连同它的 vLog
+        // 引用一起作废。同 key 的其它来源已在上面作为"旧版本"丢弃，因此过滤
+        // 一个 key 就等于删掉它的**全部**版本。
+        if let Some(f) = hooks.keep {
+            if !f(&item.key) {
+                dropped += 1;
+                if value_ref.is_vlog() {
+                    let phys = crate::types::vlog_entry::encoded_len(
+                        item.key.len(),
+                        value_ref.len() as usize,
+                    ) as u64;
+                    dropped_vlog.push((value_ref.seg_id(), phys));
+                }
+                continue;
+            }
+        }
+
+        // TTL 回收（DD-095）：最新版本已过期 ⇒ 连同更旧版本一起丢弃。
+        // 只有最新版本未过期时才需要保留，因此旧版本是否过期不影响判定。
+        if let Some(f) = hooks.expired {
+            if f(&item.key, value_ref, inline.as_deref()) {
+                dropped += 1;
+                if value_ref.is_vlog() {
+                    let phys = crate::types::vlog_entry::encoded_len(
+                        item.key.len(),
+                        value_ref.len() as usize,
+                    ) as u64;
+                    dropped_vlog.push((value_ref.seg_id(), phys));
+                }
+                continue;
+            }
         }
 
         // grandparent 重叠推进：跨过一个 gp 文件的 largest_key 就把它整块计入

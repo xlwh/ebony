@@ -339,6 +339,31 @@ impl OptionsBuilder {
         self
     }
 
+    /// 只读打开（DD-093）。
+    pub fn read_only(mut self, v: bool) -> Self {
+        self.opts.read_only = v;
+        self
+    }
+
+    /// 纯内存模式（M6）：数据只在进程内存里，`dir` 仅作文件名前缀（DD-111）。
+    pub fn in_memory(mut self, v: bool) -> Self {
+        self.opts.in_memory = v;
+        self
+    }
+
+    /// 抢目录锁的最长等待（DD-093）：`Duration::ZERO` = 立即失败，
+    /// `Duration::MAX` = 永久等待。
+    pub fn lock_timeout(mut self, v: std::time::Duration) -> Self {
+        self.opts.lock_timeout = v;
+        self
+    }
+
+    /// [`DB::drop_range`] 单次重写字节上限（0 = 不限制）。
+    pub fn drop_range_max_bytes(mut self, v: u64) -> Self {
+        self.opts.drop_range_max_bytes = v;
+        self
+    }
+
     /// 校验并产出 `Options`。
     pub fn build(self) -> Result<Options, OptionsError> {
         validate(&self.opts)?;

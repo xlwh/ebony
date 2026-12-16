@@ -37,10 +37,12 @@ DB { core: RwLock<Core>, dir: PathBuf }
 | L5 | `vlog-read` | `ebony/src/vlog/reader.rs` | vLog 段句柄缓存与读计数 |
 | L6 | `rate-limit` | `ebony/src/io/rate_limit.rs` | 令牌桶 |
 | L7 | `uring` | `ebony/src/io/uring.rs` | io_uring 提交/完成队列 |
+| L8 | `watch` | `ebony/src/watch.rs` | 订阅注册表与每订阅队列（M5）：写路径持 `db-core` 时只做非阻塞入队，二者同层、互不嵌套 |
 | L9 | `test-sink` | `*/mod tests` 内的计数器 | 测试专用，不参与生产路径 |
 
 嵌套关系（低 → 高）：`db-core` → `table-cache` → `block-cache`；
-`db-core` → `vlog-read`；`db-core` → `rate-limit`。
+`db-core` → `vlog-read`；`db-core` → `rate-limit`；`db-core` → `watch`
+（订阅投递只做非阻塞入队；注册表与队列同级，且不反向获取 `db-core`）。
 
 ## 临界区纪律
 

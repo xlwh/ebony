@@ -32,9 +32,12 @@ package ebony
 import "C"
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 	"unsafe"
 )
 
@@ -55,6 +58,9 @@ const (
 	CodeReadOnly       = 9
 	CodeStalled        = 10
 	CodeInternalPanic  = 11
+	CodeLocked         = 12
+	// CodeFormatUnsupported：磁盘格式版本高于当前绑定链接的引擎（不可重试，需升级引擎）。
+	CodeFormatUnsupported = 13
 )
 
 // Error 是 C ABI 错误码的 Go 表示。
@@ -67,8 +73,10 @@ func (e *Error) Error() string {
 	return fmt.Sprintf("ebony: code=%d %s", e.Code, e.Message)
 }
 
-// Retryable 表示该错误可以重试（目前只有写入被水位拒绝）。
-func (e *Error) Retryable() bool { return e.Code == CodeStalled }
+// Retryable 表示该错误可以重试（写入被水位拒绝、目录被占用）。
+func (e *Error) Retryable() bool {
+	return e.Code == CodeStalled || e.Code == CodeLocked
+}
 
 // Version 返回引擎语义版本。
 func Version() string {
@@ -155,6 +163,9 @@ func (b *errBuf) free() {
 // ---------------------------------------------------------------- 打开/关闭
 
 // Options 是打开参数。零值可用。
+//
+// 只有"零值就是库默认"的字段用普通类型；**0 本身有语义**的字段用指针
+// （nil = 用库默认），避免"想设 0 结果被当成未设置"。
 type Options struct {
 	// SyncWrites 为 true 时每次写都 fsync（掉电不丢已 ack 数据，但慢得多）。
 	SyncWrites bool
@@ -166,6 +177,58 @@ type Options struct {
 	VlogEnabled bool
 	// InlineMaxBytes 是内联阈值（超过则走 vLog）；0 用库默认值（512）。
 	InlineMaxBytes int
+
+	// ReadOnly 只读打开（DD-093）：持 LOCK 共享锁，可与其它读者共存、与写者互斥。
+	//
+	// 只读库会**在内存里重放 WAL**（能读到已 ack 未 flush 的数据），但绝不写盘、
+	// 不截断、不回收；写与维护操作一律返回 CodeReadOnly。
+	ReadOnly bool
+
+	// InMemory 打开纯内存库（M6）：不落盘、不抢 LOCK、进程退出即消失。
+	//
+	// dir 只当作内部文件名前缀，不会被创建；重复打开同一 dir 得到两个独立空库。
+	// 要留档请用 BackupToDir（备份产物是真实文件，普通磁盘库能直接打开）。
+	InMemory bool
+
+	// OpenTimeout 是抢目录锁的最长等待时间。
+	//
+	// **0 表示立即失败**（与 bbolt 的 Timeout=0 表示永久等待相反）：
+	// 默认配置下静默卡住比立刻报错难排查得多。超时返回 CodeLocked（可重试）。
+	OpenTimeout time.Duration
+
+	// CreateIfMissing 目录里没有库时是否创建；nil 用库默认值（true）。
+	CreateIfMissing *bool
+	// ErrorIfExists 目录里已有库时是否报错；false 为库默认值。
+	ErrorIfExists bool
+
+	// VlogGcThreshold 是单段垃圾率阈值（0 用库默认值 0.20）。
+	VlogGcThreshold float64
+	// VlogGcMinBytes 是触发 GC 的全局垃圾量底线（0 用库默认值 512MB）。
+	VlogGcMinBytes int64
+	// VlogSegmentBytes 是 vLog 单段大小（0 用库默认值 512MB）。
+	VlogSegmentBytes int64
+
+	// BlockCacheBytes 是 data block 缓存预算：nil 用库默认值（2GB），
+	// 指向 0 表示**关闭**块缓存。
+	BlockCacheBytes *int
+	// TableCacheFiles 是 table cache 的 fd 上限（0 用库默认值 1024）。
+	TableCacheFiles int
+	// IORateLimitBytes 是后台 IO 带宽上限（字节/秒）：nil 用库默认值（256MB/s），
+	// 指向 0 表示不限速。
+	IORateLimitBytes *int64
+	// ResidentMaxLevel 是该层及更浅层的 reader 常驻不淘汰；nil 用库默认值（2）。
+	ResidentMaxLevel *int
+	// VlogVerifyEntries 是"已验证 entry 集合"的容量；0 用库默认值（关闭）。
+	//
+	// 开启后一条 vLog entry 只在首次读时校验 CRC：换来约 1.2× 的 4KB 读提升，
+	// 代价是首次读之后的位翻转不会被发现。是否值得由调用方决定。
+	VlogVerifyEntries int
+	// LevelCompression 是每层 zstd 级别（下标 = 层号，0 = 不压缩）；空用库默认。
+	LevelCompression []int32
+
+	// DropRangeMaxBytes 是 DropRange/DropPrefix 单次重写的字节上限：
+	// 0 用库默认值（8GB），负数表示不限制。超限返回 CodeStalled。
+	DropRangeMaxBytes int64
 }
 
 // DB 是一个打开的数据库句柄。可被多个 goroutine 并发使用。
@@ -173,30 +236,148 @@ type DB struct {
 	ptr *C.ebony_db_t
 }
 
-// Open 打开（或创建）dir 下的数据库。
+// Open 打开（或创建）dir 下的数据库。等价于 OpenWithOptions。
 func Open(dir string, opts Options) (*DB, error) {
+	return OpenWithOptions(dir, opts)
+}
+
+// OpenWithOptions 用完整 Options 打开数据库（推荐入口）。
+//
+// 失败时按 C 侧写回的错误码抛出（DD-084）：抢锁超时为 CodeLocked（可重试，
+// 见 Error.Retryable），只读打开不存在的库、create_if_missing=false 时为 CodeIO。
+func OpenWithOptions(dir string, opts Options) (*DB, error) {
 	if err := CheckABI(); err != nil {
 		return nil, err
 	}
-	cDir := []byte(dir)
-	sync := C.int32_t(0)
-	if opts.SyncWrites {
-		sync = 1
-	}
-	buf := C.size_t(opts.WriteBufferBytes)
-
 	eb := newErrBuf()
 	defer eb.free()
+
+	o := C.ebony_options_new()
+	if o == nil {
+		return nil, errors.New("ebony: 分配 Options 句柄失败")
+	}
+	// Options 在 open 时被拷贝，因此句柄无论如何都要归还。
+	defer C.ebony_options_free(o)
+
+	setU64 := func(field C.int32_t, v C.uint64_t) error {
+		return eb.take(int32(C.ebony_options_set_u64(o, field, v, eb.c)))
+	}
+	setI32 := func(field C.int32_t, v C.int32_t) error {
+		return eb.take(int32(C.ebony_options_set_i32(o, field, v, eb.c)))
+	}
+	boolU64 := func(b bool) C.uint64_t {
+		if b {
+			return 1
+		}
+		return 0
+	}
+
+	if err := setU64(C.EBONY_OPT_SYNC_WRITES, boolU64(opts.SyncWrites)); err != nil {
+		return nil, err
+	}
+	if err := setU64(C.EBONY_OPT_VLOG_ENABLED, boolU64(opts.VlogEnabled)); err != nil {
+		return nil, err
+	}
+	if err := setU64(C.EBONY_OPT_READ_ONLY, boolU64(opts.ReadOnly)); err != nil {
+		return nil, err
+	}
+	if err := setU64(C.EBONY_OPT_IN_MEMORY, boolU64(opts.InMemory)); err != nil {
+		return nil, err
+	}
+	if opts.WriteBufferBytes > 0 {
+		if err := setU64(C.EBONY_OPT_WRITE_BUFFER_BYTES, C.uint64_t(opts.WriteBufferBytes)); err != nil {
+			return nil, err
+		}
+	}
+	if opts.InlineMaxBytes > 0 {
+		if err := setU64(C.EBONY_OPT_INLINE_MAX_BYTES, C.uint64_t(opts.InlineMaxBytes)); err != nil {
+			return nil, err
+		}
+	}
+	if opts.OpenTimeout > 0 {
+		ms := opts.OpenTimeout.Milliseconds()
+		if ms < 1 {
+			ms = 1 // 亚毫秒的超时按 1ms 处理；0 已被"立即失败"占用
+		}
+		if err := setU64(C.EBONY_OPT_LOCK_TIMEOUT_MS, C.uint64_t(ms)); err != nil {
+			return nil, err
+		}
+	}
+	if opts.CreateIfMissing != nil {
+		if err := setU64(C.EBONY_OPT_CREATE_IF_MISSING, boolU64(*opts.CreateIfMissing)); err != nil {
+			return nil, err
+		}
+	}
+	if opts.ErrorIfExists {
+		if err := setU64(C.EBONY_OPT_ERROR_IF_EXISTS, 1); err != nil {
+			return nil, err
+		}
+	}
+	if opts.VlogGcThreshold > 0 {
+		code := C.ebony_options_set_f64(o, C.EBONY_OPT_VLOG_GC_THRESHOLD,
+			C.double(opts.VlogGcThreshold), eb.c)
+		if err := eb.take(int32(code)); err != nil {
+			return nil, err
+		}
+	}
+	if opts.VlogGcMinBytes > 0 {
+		if err := setU64(C.EBONY_OPT_VLOG_GC_MIN_BYTES, C.uint64_t(opts.VlogGcMinBytes)); err != nil {
+			return nil, err
+		}
+	}
+	if opts.VlogSegmentBytes > 0 {
+		if err := setU64(C.EBONY_OPT_VLOG_SEGMENT_BYTES, C.uint64_t(opts.VlogSegmentBytes)); err != nil {
+			return nil, err
+		}
+	}
+	if opts.BlockCacheBytes != nil {
+		if err := setU64(C.EBONY_OPT_BLOCK_CACHE_BYTES, C.uint64_t(*opts.BlockCacheBytes)); err != nil {
+			return nil, err
+		}
+	}
+	if opts.TableCacheFiles > 0 {
+		if err := setU64(C.EBONY_OPT_TABLE_CACHE_OPEN_FILES, C.uint64_t(opts.TableCacheFiles)); err != nil {
+			return nil, err
+		}
+	}
+	if opts.IORateLimitBytes != nil {
+		if err := setU64(C.EBONY_OPT_IO_RATE_LIMIT_BYTES_PER_SEC, C.uint64_t(*opts.IORateLimitBytes)); err != nil {
+			return nil, err
+		}
+	}
+	if opts.ResidentMaxLevel != nil {
+		if err := setI32(C.EBONY_OPT_RESIDENT_MAX_LEVEL, C.int32_t(*opts.ResidentMaxLevel)); err != nil {
+			return nil, err
+		}
+	}
+	if opts.VlogVerifyEntries > 0 {
+		if err := setU64(C.EBONY_OPT_VLOG_VERIFY_ENTRIES, C.uint64_t(opts.VlogVerifyEntries)); err != nil {
+			return nil, err
+		}
+	}
+	for level, zstd := range opts.LevelCompression {
+		code := C.ebony_options_set_level_compression(o, C.size_t(level), C.int32_t(zstd), eb.c)
+		if err := eb.take(int32(code)); err != nil {
+			return nil, err
+		}
+	}
+	if opts.DropRangeMaxBytes < 0 {
+		if err := setU64(C.EBONY_OPT_DROP_RANGE_MAX_BYTES, 0); err != nil {
+			return nil, err
+		}
+	} else if opts.DropRangeMaxBytes > 0 {
+		if err := setU64(C.EBONY_OPT_DROP_RANGE_MAX_BYTES,
+			C.uint64_t(opts.DropRangeMaxBytes)); err != nil {
+			return nil, err
+		}
+	}
+
+	cDir := []byte(dir)
 	var dirPtr *C.uint8_t
 	if len(cDir) > 0 {
 		dirPtr = (*C.uint8_t)(unsafe.Pointer(&cDir[0]))
 	}
-	vlog := C.int32_t(0)
-	if opts.VlogEnabled {
-		vlog = 1
-	}
-	p := C.ebony_db_open_v2(dirPtr, C.size_t(len(cDir)), sync, buf, vlog,
-		C.size_t(opts.InlineMaxBytes), eb.c)
+	p := C.ebony_db_open_with_options_at(o, dirPtr, C.size_t(len(cDir)), eb.c)
 	if p == nil {
 		// 失败：真实原因只在 err 里，必须按 C 侧写回的码抛出（DD-084）。
 		if err := eb.takeStored(); err != nil {
@@ -250,6 +431,32 @@ func (d *DB) Put(key, value []byte) error {
 	return eb.take(int32(code))
 }
 
+// PutTTL 写入单个键值并设置相对 TTL（DD-095）。
+//
+// ttl <= 0 表示"立刻过期"（写入成功但立刻不可见），**不是**"永不过期"；
+// 永不过期请用 Put。
+func (d *DB) PutTTL(key, value []byte, ttl time.Duration) error {
+	if err := d.check(); err != nil {
+		return err
+	}
+	eb := newErrBuf()
+	defer eb.free()
+	ar := getArena(len(key) + len(value))
+	defer putArena(ar)
+	kp, kl := ar.put(key)
+	vp, vl := ar.put(value)
+	code := C.ebony_put_ttl(d.ptr, kp, kl, vp, vl, C.uint64_t(ttlMillis(ttl)), eb.c)
+	return eb.take(int32(code))
+}
+
+// ttlMillis 把 Duration 折成毫秒；负值一律归 0（立刻过期），避免溢出成巨大 TTL。
+func ttlMillis(ttl time.Duration) uint64 {
+	if ttl <= 0 {
+		return 0
+	}
+	return uint64(ttl / time.Millisecond)
+}
+
 // Delete 删除单个键。
 func (d *DB) Delete(key []byte) error {
 	if err := d.check(); err != nil {
@@ -269,6 +476,16 @@ func (d *DB) Delete(key []byte) error {
 // 整个批次在引擎侧是**一次** WAL 追加，但不保证原子可见性（读者可能看到
 // 批次的一部分）—— 这与设计文档 12 篇 §2.1 的口径一致。
 func (d *DB) WriteBatch(ops []Op) error {
+	return d.writeBatch(ops, 0, false)
+}
+
+// WriteBatchTTL 同 WriteBatch，但整批 put 共用同一个 TTL（DD-095）。
+// 批内的 Delete 操作不受 TTL 影响。
+func (d *DB) WriteBatchTTL(ops []Op, ttl time.Duration) error {
+	return d.writeBatch(ops, ttlMillis(ttl), true)
+}
+
+func (d *DB) writeBatch(ops []Op, ttlMs uint64, withTTL bool) error {
 	if err := d.check(); err != nil {
 		return err
 	}
@@ -323,7 +540,12 @@ func (d *DB) WriteBatch(ops []Op) error {
 
 	eb := newErrBuf()
 	defer eb.free()
-	code := C.ebony_write_batch(d.ptr, &raw[0], C.size_t(len(raw)), eb.c)
+	var code C.int32_t
+	if withTTL {
+		code = C.ebony_write_batch_ttl(d.ptr, &raw[0], C.size_t(len(raw)), C.uint64_t(ttlMs), eb.c)
+	} else {
+		code = C.ebony_write_batch(d.ptr, &raw[0], C.size_t(len(raw)), eb.c)
+	}
 	return eb.take(int32(code))
 }
 
@@ -444,10 +666,25 @@ type Cursor struct {
 	ptr *C.ebony_cursor_t
 }
 
+// NewCursorRev 创建**反向**游标：结果按键降序，区间仍是 [lo, hi)。
+//
+// 反向游标的 NextBatch 返回的批次内部也是降序（与正向相反），调用方按批消费即可。
+func (d *DB) NewCursorRev(lo, hi []byte) (*Cursor, error) {
+	return d.newCursor(lo, hi, true)
+}
+
 // NewCursor 创建 [lo, hi) 区间的游标。lo/hi 传 nil 表示该端不设界。
 func (d *DB) NewCursor(lo, hi []byte) (*Cursor, error) {
+	return d.newCursor(lo, hi, false)
+}
+
+func (d *DB) newCursor(lo, hi []byte, reverse bool) (*Cursor, error) {
 	if err := d.check(); err != nil {
 		return nil, err
+	}
+	var rev C.int32_t
+	if reverse {
+		rev = 1
 	}
 	eb := newErrBuf()
 	defer eb.free()
@@ -455,7 +692,7 @@ func (d *DB) NewCursor(lo, hi []byte) (*Cursor, error) {
 	defer putArena(ar)
 	lp, ll := ar.put(lo)
 	hp, hl := ar.put(hi)
-	p := C.ebony_cursor_new(d.ptr, lp, ll, hp, hl, eb.c)
+	p := C.ebony_cursor_new_v2(d.ptr, lp, ll, hp, hl, rev, eb.c)
 	if p == nil {
 		// 同 Open：按 C 侧写回的码抛出，不要用兜底码掩盖真实原因。
 		if err := eb.takeStored(); err != nil {
@@ -464,6 +701,24 @@ func (d *DB) NewCursor(lo, hi []byte) (*Cursor, error) {
 		return nil, &Error{Code: CodeInternalPanic, Message: "创建游标失败但没有错误码（C 侧未写 err）"}
 	}
 	return &Cursor{ptr: p}, nil
+}
+
+// Seek 重新定位游标（M3）。
+//
+// 正向：下一次 NextBatch 从第一个 >= key 的键开始；
+// 反向：从最后一个 < key 的键开始。key 传 nil/空表示回到起点。
+// 位置不会逃出创建游标时的区间。
+func (c *Cursor) Seek(key []byte) error {
+	if c.ptr == nil {
+		return errors.New("ebony: 游标已关闭")
+	}
+	eb := newErrBuf()
+	defer eb.free()
+	ar := getArena(len(key))
+	defer putArena(ar)
+	kp, kl := ar.put(key)
+	code := C.ebony_cursor_seek(c.ptr, kp, kl, eb.c)
+	return eb.take(int32(code))
 }
 
 // KV 是游标返回的一个键值对。
@@ -577,6 +832,548 @@ func (d *DB) Flush() error {
 	defer eb.free()
 	code := C.ebony_flush(d.ptr, eb.c)
 	return eb.take(int32(code))
+}
+
+// ---------------------------------------------------------------- 统计/校验/GC
+
+// takeJSON 把 C 侧 JSON 输出拷成 Go 字符串并归还 C 内存。
+func takeJSON(p *C.uint8_t, n C.size_t) ([]byte, error) {
+	defer C.ebony_bytes_free(p, n)
+	if p == nil || n == 0 {
+		return []byte("{}"), nil
+	}
+	return C.GoBytes(unsafe.Pointer(p), C.int(n)), nil
+}
+
+// decodeJSONMap 解码成 map（数字保留为 json.Number，避免大整数丢精度）。
+//
+// 返回 map 而不是结构体：这些 JSON 的契约是**字段只增不改**，用 map 才能让
+// 老绑定在新库上照常工作（新字段被忽略而不是解码失败）。
+func decodeJSONMap(raw []byte) (map[string]any, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var m map[string]any
+	if err := dec.Decode(&m); err != nil {
+		return nil, fmt.Errorf("ebony: 解析 JSON 失败: %w", err)
+	}
+	return m, nil
+}
+
+// Stats 返回库级统计快照（每层文件/字节、SST/内存、vLog、缓存命中率与全部计数器）。
+func (d *DB) Stats() (map[string]any, error) {
+	if err := d.check(); err != nil {
+		return nil, err
+	}
+	eb := newErrBuf()
+	defer eb.free()
+	var p *C.uint8_t
+	var n C.size_t
+	if err := eb.take(int32(C.ebony_stats(d.ptr, &p, &n, eb.c))); err != nil {
+		return nil, err
+	}
+	raw, err := takeJSON(p, n)
+	if err != nil {
+		return nil, err
+	}
+	return decodeJSONMap(raw)
+}
+
+// Verify 只读一致性校验：map["ok"] 为 true 表示全部检查项通过。
+//
+// 不修任何文件；失败项的明细在 map["checks"] 里（每项含 name/ok/detail）。
+func (d *DB) Verify() (map[string]any, error) {
+	if err := d.check(); err != nil {
+		return nil, err
+	}
+	eb := newErrBuf()
+	defer eb.free()
+	var p *C.uint8_t
+	var n C.size_t
+	if err := eb.take(int32(C.ebony_verify(d.ptr, &p, &n, eb.c))); err != nil {
+		return nil, err
+	}
+	raw, err := takeJSON(p, n)
+	if err != nil {
+		return nil, err
+	}
+	return decodeJSONMap(raw)
+}
+
+// VlogGC 手动跑一轮 vLog GC（只读库返回 CodeReadOnly）。
+func (d *DB) VlogGC() (map[string]any, error) {
+	if err := d.check(); err != nil {
+		return nil, err
+	}
+	eb := newErrBuf()
+	defer eb.free()
+	var p *C.uint8_t
+	var n C.size_t
+	if err := eb.take(int32(C.ebony_vlog_gc(d.ptr, &p, &n, eb.c))); err != nil {
+		return nil, err
+	}
+	raw, err := takeJSON(p, n)
+	if err != nil {
+		return nil, err
+	}
+	return decodeJSONMap(raw)
+}
+
+// ---------------------------------------------------------------- 范围删除
+
+// DropReport 是 DropRange / DropPrefix 的返回统计（DD-096）。
+type DropReport struct {
+	FilesRemoved           uint64
+	FilesRewritten         uint64
+	BytesRewritten         uint64
+	MemtableEntriesDropped uint64
+}
+
+func parseDropReport(raw []byte) (DropReport, error) {
+	m, err := decodeJSONMap(raw)
+	if err != nil {
+		return DropReport{}, err
+	}
+	num := func(k string) uint64 {
+		v, ok := m[k].(json.Number)
+		if !ok {
+			return 0
+		}
+		n, err := v.Int64()
+		if err != nil || n < 0 {
+			return 0
+		}
+		return uint64(n)
+	}
+	return DropReport{
+		FilesRemoved:           num("files_removed"),
+		FilesRewritten:         num("files_rewritten"),
+		BytesRewritten:         num("bytes_rewritten"),
+		MemtableEntriesDropped: num("memtable_entries_dropped"),
+	}, nil
+}
+
+// DropRange 物理删除 [lo, hi) 内的所有键（所有版本，含墓碑）。
+//
+// 与 CompactRange 的区别：它**真的删数据**。单次调用会重写整个相交 SST，
+// 涉及字节超过 Options.DropRangeMaxBytes 时返回 CodeStalled（可重试/分批）。
+func (d *DB) DropRange(lo, hi []byte) (DropReport, error) {
+	if err := d.check(); err != nil {
+		return DropReport{}, err
+	}
+	eb := newErrBuf()
+	defer eb.free()
+	lp, lfree := cBytesPtr(lo)
+	defer lfree()
+	hp, hfree := cBytesPtr(hi)
+	defer hfree()
+	var p *C.uint8_t
+	var n C.size_t
+	if err := eb.take(int32(C.ebony_drop_range(d.ptr, lp, C.size_t(len(lo)), hp,
+		C.size_t(len(hi)), &p, &n, eb.c))); err != nil {
+		return DropReport{}, err
+	}
+	raw, err := takeJSON(p, n)
+	if err != nil {
+		return DropReport{}, err
+	}
+	return parseDropReport(raw)
+}
+
+// DropPrefix 删除某前缀下的所有键（空前缀 = 清空整库）。
+func (d *DB) DropPrefix(prefix []byte) (DropReport, error) {
+	if err := d.check(); err != nil {
+		return DropReport{}, err
+	}
+	eb := newErrBuf()
+	defer eb.free()
+	pp, pfree := cBytesPtr(prefix)
+	defer pfree()
+	var p *C.uint8_t
+	var n C.size_t
+	if err := eb.take(int32(C.ebony_drop_prefix(d.ptr, pp, C.size_t(len(prefix)),
+		&p, &n, eb.c))); err != nil {
+		return DropReport{}, err
+	}
+	raw, err := takeJSON(p, n)
+	if err != nil {
+		return DropReport{}, err
+	}
+	return parseDropReport(raw)
+}
+
+func cBytesPtr(b []byte) (*C.uint8_t, func()) {
+	if len(b) == 0 {
+		return nil, func() {}
+	}
+	p := C.CBytes(b)
+	return (*C.uint8_t)(p), func() { C.free(p) }
+}
+
+// ---------------------------------------------------------------- 序列（M4）
+
+// NextSequence 把序列 name 推进 step 并返回新值（首次从 1 开始）。
+//
+// 序列就是保留前缀下的普通 key ⇒ WAL / flush / 压缩 / 备份语义与普通写一致，
+// 不需要额外的文件格式。step = 0 表示只读不写。空名字返回 CodeInvalidOptions。
+func (d *DB) NextSequence(name string, step uint64) (uint64, error) {
+	if err := d.check(); err != nil {
+		return 0, err
+	}
+	eb := newErrBuf()
+	defer eb.free()
+	np, nfree := cBytesPtr([]byte(name))
+	defer nfree()
+	var out C.uint64_t
+	code := C.ebony_sequence_next(d.ptr, np, C.size_t(len(name)), C.uint64_t(step), &out, eb.c)
+	if err := eb.take(int32(code)); err != nil {
+		return 0, err
+	}
+	return uint64(out), nil
+}
+
+// SetSequence 把序列设为 value（迁移 / 回滚用）。
+func (d *DB) SetSequence(name string, value uint64) error {
+	if err := d.check(); err != nil {
+		return err
+	}
+	eb := newErrBuf()
+	defer eb.free()
+	np, nfree := cBytesPtr([]byte(name))
+	defer nfree()
+	code := C.ebony_sequence_set(d.ptr, np, C.size_t(len(name)), C.uint64_t(value), eb.c)
+	return eb.take(int32(code))
+}
+
+// GetSequence 读序列当前值（不存在时为 0）。
+func (d *DB) GetSequence(name string) (uint64, error) {
+	if err := d.check(); err != nil {
+		return 0, err
+	}
+	eb := newErrBuf()
+	defer eb.free()
+	np, nfree := cBytesPtr([]byte(name))
+	defer nfree()
+	var out C.uint64_t
+	code := C.ebony_sequence_get(d.ptr, np, C.size_t(len(name)), &out, eb.c)
+	if err := eb.take(int32(code)); err != nil {
+		return 0, err
+	}
+	return uint64(out), nil
+}
+
+// ---------------------------------------------------------------- 命名空间（M4）
+
+// nsMetaPrefix 是命名空间元数据 key 的固定前缀（DD-109，布局由 C ABI 声明）。
+var nsMetaPrefix = []byte("\x00ebony/ns/")
+
+// Namespace 是一层前缀命名空间（DD-109）。**只有一层**：`a/b` 是名字里带
+// 斜杠，不是嵌套命名空间。
+//
+// 生命周期绑定在 DB 上：不要在 DB.Close() 之后使用。
+type Namespace struct {
+	db     *DB
+	name   string
+	prefix []byte
+}
+
+// Namespace 打开（不存在则创建）命名空间。
+//
+// 名字为空或超过 255 字节返回 CodeInvalidOptions。
+func (d *DB) Namespace(name string) (*Namespace, error) {
+	if err := d.check(); err != nil {
+		return nil, err
+	}
+	eb := newErrBuf()
+	defer eb.free()
+	np, nfree := cBytesPtr([]byte(name))
+	defer nfree()
+	var p *C.uint8_t
+	var n C.size_t
+	code := C.ebony_namespace_open(d.ptr, np, C.size_t(len(name)), &p, &n, eb.c)
+	if err := eb.take(int32(code)); err != nil {
+		return nil, err
+	}
+	if p == nil {
+		return nil, &Error{Code: CodeInternalPanic, Message: "打开命名空间失败但没有返回前缀"}
+	}
+	prefix := C.GoBytes(unsafe.Pointer(p), C.int(n))
+	C.ebony_bytes_free(p, n)
+	return &Namespace{db: d, name: name, prefix: prefix}, nil
+}
+
+// Name 返回命名空间名。
+func (n *Namespace) Name() string { return n.name }
+
+// Prefix 返回数据 key 前缀（`[0x01][len][name]`，副本）。
+func (n *Namespace) Prefix() []byte {
+	return append([]byte(nil), n.prefix...)
+}
+
+func (n *Namespace) encode(key []byte) []byte {
+	k := make([]byte, 0, len(n.prefix)+len(key))
+	k = append(k, n.prefix...)
+	return append(k, key...)
+}
+
+// Put 在命名空间内写入（key 只需给用户 key，不需要自己拼前缀）。
+func (n *Namespace) Put(key, value []byte) error {
+	if err := n.db.check(); err != nil {
+		return err
+	}
+	eb := newErrBuf()
+	defer eb.free()
+	np, nfree := cBytesPtr([]byte(n.name))
+	defer nfree()
+	kp, kfree := cBytesPtr(key)
+	defer kfree()
+	vp, vfree := cBytesPtr(value)
+	defer vfree()
+	code := C.ebony_namespace_put(n.db.ptr, np, C.size_t(len(n.name)), kp, C.size_t(len(key)),
+		vp, C.size_t(len(value)), eb.c)
+	return eb.take(int32(code))
+}
+
+// Delete 在命名空间内删除一个键（不存在也成功）。
+func (n *Namespace) Delete(key []byte) error {
+	if err := n.db.check(); err != nil {
+		return err
+	}
+	eb := newErrBuf()
+	defer eb.free()
+	np, nfree := cBytesPtr([]byte(n.name))
+	defer nfree()
+	kp, kfree := cBytesPtr(key)
+	defer kfree()
+	code := C.ebony_namespace_delete(n.db.ptr, np, C.size_t(len(n.name)), kp,
+		C.size_t(len(key)), eb.c)
+	return eb.take(int32(code))
+}
+
+// Get 在命名空间内点查。found=false 表示不存在。
+func (n *Namespace) Get(key []byte) ([]byte, bool, error) {
+	return n.db.Get(n.encode(key))
+}
+
+// Exists 表示命名空间元数据是否还在（Drop 之后为 false）。
+func (n *Namespace) Exists() (bool, error) {
+	meta := make([]byte, 0, len(nsMetaPrefix)+len(n.name))
+	meta = append(meta, nsMetaPrefix...)
+	meta = append(meta, n.name...)
+	_, found, err := n.db.Get(meta)
+	return found, err
+}
+
+// ScanAll 扫全命名空间（返回的 key 已剥掉前缀，按字节序）。
+func (n *Namespace) ScanAll(batch int) ([]KV, error) {
+	return n.scan(n.prefix, prefixUpper(n.prefix), batch)
+}
+
+// ScanRange 扫 `[lo, hi)` 子区间；边界是**用户 key**，不含命名空间前缀。
+func (n *Namespace) ScanRange(lo, hi []byte, batch int) ([]KV, error) {
+	return n.scan(n.encode(lo), n.encode(hi), batch)
+}
+
+func (n *Namespace) scan(lo, hi []byte, batch int) ([]KV, error) {
+	cur, err := n.db.NewCursor(lo, hi)
+	if err != nil {
+		return nil, err
+	}
+	defer cur.Close()
+	strip := len(n.prefix)
+	var out []KV
+	for {
+		part, err := cur.NextBatch(batch)
+		if err != nil {
+			return nil, err
+		}
+		if len(part) == 0 {
+			return out, nil
+		}
+		for _, kv := range part {
+			out = append(out, KV{Key: kv.Key[strip:], Value: kv.Value})
+		}
+	}
+}
+
+// NextSequence 是命名空间内的自增序列（序列名自动带上 `<ns>/` 前缀，
+// 与 Rust 侧 Namespace::next_sequence 保持一致）。
+func (n *Namespace) NextSequence(name string, step uint64) (uint64, error) {
+	return n.db.NextSequence(n.name+"/"+name, step)
+}
+
+// Drop 物理删除整个命名空间（数据 + 元数据），不可回滚。
+func (n *Namespace) Drop() (DropReport, error) {
+	if err := n.db.check(); err != nil {
+		return DropReport{}, err
+	}
+	eb := newErrBuf()
+	defer eb.free()
+	np, nfree := cBytesPtr([]byte(n.name))
+	defer nfree()
+	var p *C.uint8_t
+	var cnt C.size_t
+	code := C.ebony_namespace_drop(n.db.ptr, np, C.size_t(len(n.name)), &p, &cnt, eb.c)
+	if err := eb.take(int32(code)); err != nil {
+		return DropReport{}, err
+	}
+	raw, err := takeJSON(p, cnt)
+	if err != nil {
+		return DropReport{}, err
+	}
+	return parseDropReport(raw)
+}
+
+// prefixUpper 返回前缀的排他上界（末字节 +1；末字节全为 0xFF 时向前借位）。
+func prefixUpper(prefix []byte) []byte {
+	p := append([]byte(nil), prefix...)
+	for len(p) > 0 {
+		last := p[len(p)-1]
+		if last != 0xFF {
+			p[len(p)-1] = last + 1
+			return p
+		}
+		p = p[:len(p)-1]
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------- 快照
+
+// Snapshot 是"当前视图"快照。**不是**时间点读（那需要格式级改动）。
+//
+// 语义：
+//   - 快照之后**一旦 Flush**，后续写入与快照完全隔离；
+//   - 未 Flush 时同一 memtable 上的新写入可能对快照可见，但已存在的键绝不丢。
+//
+// 生命周期：Snapshot（及其游标）都必须先于 DB.Close() 释放。
+type Snapshot struct {
+	ptr *C.ebony_snapshot_t
+}
+
+// NewSnapshot 冻结当前视图。批量遍历/一致性读请用它，避免扫描期间 flush 换文件。
+func (d *DB) NewSnapshot() (*Snapshot, error) {
+	if err := d.check(); err != nil {
+		return nil, err
+	}
+	eb := newErrBuf()
+	defer eb.free()
+	p := C.ebony_snapshot_new(d.ptr, eb.c)
+	if p == nil {
+		if err := eb.takeStored(); err != nil {
+			return nil, err
+		}
+		return nil, &Error{Code: CodeInternalPanic, Message: "创建快照失败但没有错误码（C 侧未写 err）"}
+	}
+	return &Snapshot{ptr: p}, nil
+}
+
+// Get 在快照上点查。found=false 表示不存在。
+func (s *Snapshot) Get(key []byte) (value []byte, found bool, err error) {
+	if s.ptr == nil {
+		return nil, false, errors.New("ebony: 快照已释放")
+	}
+	outs := newGetOuts()
+	defer getOutsPool.Put(outs)
+
+	eb := newErrBuf()
+	defer eb.free()
+	ar := getArena(len(key))
+	defer putArena(ar)
+	kp, kl := ar.put(key)
+	code := C.ebony_snapshot_get(s.ptr, kp, kl, &outs.val, &outs.len, eb.c)
+	if err := eb.take(int32(code)); err != nil {
+		return nil, false, err
+	}
+	// 契约：不存在时 out_value 为 NULL（空 value 仍是非 NULL 指针 + len 0）。
+	if outs.val == nil {
+		return nil, false, nil
+	}
+	v := C.GoBytes(unsafe.Pointer(outs.val), C.int(outs.len))
+	C.ebony_bytes_free(outs.val, outs.len)
+	return v, true, nil
+}
+
+// MultiGet 在快照上批量点查（返回值与 keys 一一对应，nil 表示不存在）。
+func (s *Snapshot) MultiGet(keys [][]byte) ([][]byte, error) {
+	if s.ptr == nil {
+		return nil, errors.New("ebony: 快照已释放")
+	}
+	if len(keys) == 0 {
+		return nil, nil
+	}
+
+	size := C.size_t(len(keys)) * C.size_t(unsafe.Sizeof(C.ebony_slice_t{}))
+	mem := C.malloc(size)
+	if mem == nil {
+		return nil, errors.New("ebony: 分配批量读取内存失败")
+	}
+	defer C.free(mem)
+	slices := unsafe.Slice((*C.ebony_slice_t)(mem), len(keys))
+
+	total := 0
+	for _, k := range keys {
+		total += len(k)
+	}
+	ar := getArena(total)
+	defer putArena(ar)
+	for i, k := range keys {
+		slices[i].ptr, slices[i].len = ar.put(k)
+	}
+
+	outMem := C.calloc(1, C.size_t(len(keys))*C.size_t(unsafe.Sizeof(C.ebony_kv_t{})))
+	if outMem == nil {
+		return nil, errors.New("ebony: 分配批量读取结果内存失败")
+	}
+	defer C.free(outMem)
+	out := unsafe.Slice((*C.ebony_kv_t)(outMem), len(keys))
+
+	eb := newErrBuf()
+	defer eb.free()
+	code := C.ebony_snapshot_multi_get(s.ptr, &slices[0], C.size_t(len(slices)), &out[0], eb.c)
+	if err := eb.take(int32(code)); err != nil {
+		freeKVValues(out)
+		return nil, err
+	}
+
+	res := make([][]byte, len(keys))
+	for i, kv := range out {
+		if kv.value == nil {
+			res[i] = nil
+			continue
+		}
+		res[i] = C.GoBytes(unsafe.Pointer(kv.value), C.int(kv.value_len))
+		C.ebony_bytes_free(kv.value, kv.value_len)
+	}
+	return res, nil
+}
+
+// NewCursor 在快照上创建 [lo, hi) 游标（lo/hi 传 nil 表示该端不设界）。
+func (s *Snapshot) NewCursor(lo, hi []byte) (*Cursor, error) {
+	if s.ptr == nil {
+		return nil, errors.New("ebony: 快照已释放")
+	}
+	eb := newErrBuf()
+	defer eb.free()
+	ar := getArena(len(lo) + len(hi))
+	defer putArena(ar)
+	lp, ll := ar.put(lo)
+	hp, hl := ar.put(hi)
+	p := C.ebony_snapshot_cursor_new(s.ptr, lp, ll, hp, hl, eb.c)
+	if p == nil {
+		if err := eb.takeStored(); err != nil {
+			return nil, err
+		}
+		return nil, &Error{Code: CodeInternalPanic, Message: "创建快照游标失败但没有错误码（C 侧未写 err）"}
+	}
+	return &Cursor{ptr: p}, nil
+}
+
+// Close 释放快照。可重复调用；必须先于 DB.Close()。
+func (s *Snapshot) Close() {
+	if s.ptr != nil {
+		C.ebony_snapshot_free(s.ptr)
+		s.ptr = nil
+	}
 }
 
 // ---------------------------------------------------------------- 工具

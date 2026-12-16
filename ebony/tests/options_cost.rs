@@ -259,7 +259,10 @@ fn every_suggestion_rule_can_be_triggered() {
         key_bytes: 16,
         value_bytes: 128,
         key_count: 50_000_000,
-        churn: 0.0,
+        // 必须是会覆盖已有 key 的负载：churn=0（纯顺序追加）时 flush 区间互不重叠，
+        // 每次提升都是 trivial move（只改 manifest、不写字节），WA 恒为约 1，
+        // 无论层倍数多小都不该报"写放大偏高"（DD-066）。
+        churn: 0.5,
     };
     let est1 = estimate(&o1, &w1);
     let s1 = suggest(&o1, &w1, &est1);

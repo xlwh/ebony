@@ -65,6 +65,10 @@ const NULL: *mut u8 = ptr::null_mut();
 /// 这是 03 篇 §3 布局没写明、实现必须补上的一个 bit。
 const FLAG_HAS_REF: u8 = 0b0000_0001;
 
+/// 节点 flags bit1：payload 是"带 TTL 的内联值"，即 `[expire_ms:u64][value]`
+/// （DD-095）。只有这种节点的 `ValueRef` 是 `RefKind::ExpireInline`。
+const FLAG_TTL: u8 = 0b0000_0010;
+
 /// 节点元数据里 `value_kind` 的偏移（相对 meta 起点）。
 const META_KIND_OFF: usize = 2;
 /// 节点元数据里 `value_len` 的偏移（相对 meta 起点）。
@@ -175,6 +179,16 @@ unsafe fn n_has_ref(p: *mut u8) -> bool {
 }
 
 #[inline]
+/// 节点是否是"带 TTL 的内联值"（payload 前 8B 是 `expire_ms`）。
+///
+/// # Safety
+///
+/// 同 [`n_height`]。
+unsafe fn n_is_ttl(p: *mut u8) -> bool {
+    unsafe { (*p.add(1)) & FLAG_TTL != 0 }
+}
+
+#[inline]
 /// 读 inline value 长度。
 ///
 /// # Safety
@@ -218,6 +232,9 @@ pub enum MemPayload<'a> {
     Ref(ValueRef),
     /// 值内联，payload 为原始字节。
     Inline(&'a [u8]),
+    /// 带 TTL 的内联值（DD-095）：落盘/落 memtable 时写成
+    /// `[expire_ms:u64][value]`，引用 kind 为 `ExpireInline`。
+    InlineTtl { expire_ms: u64, value: &'a [u8] },
     /// 墓碑，无 payload。
     Tombstone,
 }
@@ -321,15 +338,8 @@ impl SkipList {
     pub fn with_seed_and_limit(seed: u64, limit: Option<usize>) -> Self {
         let mut head_arena = Box::new(Arena::new());
         let head = NonNull::new(
-            alloc_node(
-                &mut head_arena,
-                MAX_HEIGHT,
-                b"",
-                ValueKind::Value,
-                &[],
-                false,
-            )
-            .expect("head 节点分配失败（连 MAX_HEIGHT 个头节点都放不下）"),
+            alloc_node(&mut head_arena, MAX_HEIGHT, b"", ValueKind::Value, &[], 0)
+                .expect("head 节点分配失败（连 MAX_HEIGHT 个头节点都放不下）"),
         )
         .expect("head 分配不应返回空指针");
         SkipList {
@@ -416,13 +426,19 @@ impl SkipList {
         );
         let kind = payload.kind();
         let has_ref = matches!(payload, MemPayload::Ref(_));
+        let ttl = matches!(payload, MemPayload::InlineTtl { .. });
         let ref_buf;
+        let ttl_buf;
         let bytes: &[u8] = match &payload {
             MemPayload::Ref(r) => {
                 ref_buf = r.encode();
                 &ref_buf
             }
             MemPayload::Inline(v) => v,
+            MemPayload::InlineTtl { expire_ms, value } => {
+                ttl_buf = [&expire_ms.to_le_bytes()[..], value].concat();
+                &ttl_buf
+            }
             MemPayload::Tombstone => &[],
         };
         // SAFETY: 单写者契约（见方法文档）。
@@ -430,8 +446,14 @@ impl SkipList {
 
         let height = random_height(&mut inner.rng);
         // 分配失败：**不写任何东西**直接返回，由上层把库转只读。
-        let Some(node) = alloc_node(&mut inner.arena, height, internal_key, kind, bytes, has_ref)
-        else {
+        let Some(node) = alloc_node(
+            &mut inner.arena,
+            height,
+            internal_key,
+            kind,
+            bytes,
+            if has_ref { FLAG_HAS_REF } else { 0 } | if ttl { FLAG_TTL } else { 0 },
+        ) else {
             return Err(MemError::AllocFailed);
         };
 
@@ -527,6 +549,78 @@ impl SkipList {
         }
     }
 
+    /// 返回最后一个 `internal_key < target` 的记录（反向迭代用，M3）。
+    pub fn seek_lt(&self, target: &[u8]) -> Option<Entry<'_>> {
+        let node = self.find_lt(target)?;
+        // SAFETY: `find_lt` 返回的必是已发布且非空的节点。
+        Some(unsafe { self.entry_of(node) })
+    }
+
+    /// 反向迭代器：从 `< target` 的最后一条开始递减。
+    pub fn iter_before(&self, target: &[u8]) -> SkipIterRev<'_> {
+        SkipIterRev {
+            list: self,
+            cur: self.find_lt(target).unwrap_or(NULL),
+        }
+    }
+
+    /// 反向迭代器：从全表最后一条开始递减。
+    pub fn iter_rev(&self) -> SkipIterRev<'_> {
+        SkipIterRev {
+            list: self,
+            cur: self.find_last(),
+        }
+    }
+
+    /// 返回最后一个 `< target` 的节点（严格前驱）。
+    ///
+    /// 采用"每次从 head 重新下降"的做法（与 LevelDB 的 `Iterator::Prev` 同路数）：
+    /// 跳表只有正向指针，记录路径需要额外的逐层栈，收益不抵复杂度。
+    /// 单步代价 O(log n)，反向遍历整体 O(n log n)。
+    fn find_lt(&self, target: &[u8]) -> Option<*mut u8> {
+        let head = self.head.as_ptr();
+        let mut x = head;
+        let mut level = self.height() - 1;
+        loop {
+            // SAFETY: `x` 是已发布节点或 head；`level < height <= MAX_HEIGHT`。
+            let mut next = unsafe { n_load_next(x, level) };
+            // 只在 `next.key < target` 时右移 ⇒ 全过程 `x.key < target`
+            // （或 `x` 仍是 head）。走到第 0 层尽头时 `x` 即严格前驱。
+            while !next.is_null() {
+                // SAFETY: `next` 非空且已发布（Acquire 读到的指针）。
+                if compare(unsafe { n_key(next) }, target) != std::cmp::Ordering::Less {
+                    break;
+                }
+                x = next;
+                // SAFETY: 同上。
+                next = unsafe { n_load_next(x, level) };
+            }
+            if level == 0 {
+                return if x == head { None } else { Some(x) };
+            }
+            level -= 1;
+        }
+    }
+
+    /// 返回全表最后一个节点（沿最高层一路向右）。
+    fn find_last(&self) -> *mut u8 {
+        let mut x = self.head.as_ptr();
+        let mut level = self.height() - 1;
+        loop {
+            // SAFETY: `x` 是已发布节点或 head；`level < height <= MAX_HEIGHT`。
+            let mut next = unsafe { n_load_next(x, level) };
+            while !next.is_null() {
+                x = next;
+                // SAFETY: 同上。
+                next = unsafe { n_load_next(x, level) };
+            }
+            if level == 0 {
+                return if x == self.head.as_ptr() { NULL } else { x };
+            }
+            level -= 1;
+        }
+    }
+
     fn find_ge(&self, target: &[u8]) -> Option<*mut u8> {
         let mut x = self.head.as_ptr();
         let height = self.height();
@@ -559,6 +653,7 @@ impl SkipList {
         let kind = unsafe { n_kind(node) };
         let payload = unsafe { n_payload(node) };
         let has_ref = unsafe { n_has_ref(node) };
+        let is_ttl = unsafe { n_is_ttl(node) };
         let (value_ref, inline) = if kind == ValueKind::Deletion {
             (ValueRef::TOMBSTONE, None)
         } else if has_ref {
@@ -568,6 +663,9 @@ impl SkipList {
                 Ok(r) => (r, None),
                 Err(_) => (ValueRef::inline(payload.len() as u32), Some(payload)),
             }
+        } else if is_ttl {
+            // payload = [expire_ms][value]，引用长度按**整段**记账（DD-095）。
+            (ValueRef::expire_inline(payload.len() as u32), Some(payload))
         } else {
             (ValueRef::inline(payload.len() as u32), Some(payload))
         };
@@ -601,6 +699,29 @@ impl<'a> Iterator for SkipIter<'a> {
     }
 }
 
+/// 反向迭代器（M3）：从大到小。
+#[derive(Debug)]
+pub struct SkipIterRev<'a> {
+    list: &'a SkipList,
+    cur: *mut u8,
+}
+
+impl<'a> Iterator for SkipIterRev<'a> {
+    type Item = Entry<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.cur.is_null() {
+            return None;
+        }
+        // SAFETY: cur 是已发布节点。
+        let e = unsafe { self.list.entry_of(self.cur) };
+        // SAFETY: 同上；每步从 head 重新下降找严格前驱。
+        let key = unsafe { n_key(self.cur) };
+        self.cur = self.list.find_lt(key).unwrap_or(NULL);
+        Some(e)
+    }
+}
+
 /// 从 Arena 分配并初始化一个节点。
 fn alloc_node(
     arena: &mut Arena,
@@ -608,7 +729,7 @@ fn alloc_node(
     internal_key: &[u8],
     kind: ValueKind,
     payload: &[u8],
-    has_ref: bool,
+    flags: u8,
 ) -> Option<*mut u8> {
     assert!((1..=MAX_HEIGHT).contains(&height), "层数越界: {height}");
     assert!(internal_key.len() <= u16::MAX as usize, "key 过长");
@@ -619,7 +740,7 @@ fn alloc_node(
     // SAFETY: 本函数独占刚分配的 `size` 字节。
     unsafe {
         *p = height as u8;
-        *p.add(1) = if has_ref { FLAG_HAS_REF } else { 0 };
+        *p.add(1) = flags;
         // pad 6B 已为 0
         for lv in 0..height {
             n_store_next_relaxed(p, lv, NULL);
@@ -759,6 +880,50 @@ mod tests {
         // 精确
         assert!(list.get_exact(&ikey("k20", 20)).is_some());
         assert!(list.get_exact(&ikey("k20", 21)).is_none());
+    }
+
+    #[test]
+    fn reverse_iter_is_exact_mirror_of_forward() {
+        let list = SkipList::new();
+        // 大量乱序插入 ⇒ 跳表高位节点被真实用到，能暴露"下降到达的节点未被
+        // 计为前驱"这类 bug。
+        let mut seed = 0x2545_F491_4F6C_DD1D_u64;
+        let mut keys: Vec<u64> = (0..2_000).collect();
+        for i in (1..keys.len()).rev() {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            keys.swap(i, (seed % (i as u64 + 1)) as usize);
+        }
+        for i in &keys {
+            put(&list, &format!("k{i:05}"), *i, b"v");
+        }
+
+        let fwd: Vec<Vec<u8>> = list.iter().map(|e| e.user_key().to_vec()).collect();
+        let mut rev: Vec<Vec<u8>> = list.iter_rev().map(|e| e.user_key().to_vec()).collect();
+        rev.reverse();
+        assert_eq!(fwd, rev, "iter_rev 必须是 iter 的逆序");
+
+        // seek_lt：严格小于 target 的最后一条。
+        assert!(list.seek_lt(&ikey("k00000", 0)).is_none());
+        let probe = encode_ikey(b"k01000x", 0, ValueKind::Value);
+        assert_eq!(list.seek_lt(&probe).unwrap().user_key(), b"k01000");
+        // 精确命中 target 本身 ⇒ 取它前面一条，而不是它。
+        assert_eq!(
+            list.seek_lt(&ikey("k01000", 1000)).unwrap().user_key(),
+            b"k00999"
+        );
+        // 大于全表 ⇒ 最后一条。
+        assert_eq!(list.seek_lt(&ikey("z", 0)).unwrap().user_key(), b"k01999");
+
+        // iter_before 与 seek_lt 一致。
+        let tail: Vec<Vec<u8>> = list
+            .iter_before(&probe)
+            .map(|e| e.user_key().to_vec())
+            .collect();
+        assert_eq!(tail.len(), 1_001, "k00000..=k01000 共 1001 条");
+        assert_eq!(tail[0], b"k01000".to_vec());
+        assert_eq!(tail[1_000], b"k00000".to_vec());
     }
 
     #[test]

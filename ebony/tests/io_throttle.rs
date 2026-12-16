@@ -2,8 +2,8 @@
 //!
 //! 限速器本身的行为（前台豁免、令牌补充、超时逃逸）在
 //! `ebony-io/src/rate_limit.rs` 的单元测试里已覆盖；这里验证的是**接线**：
-//! compaction / GC 的 IO 是否真的向限速器申请了配额，以及关闭限速时是否
-//! 完全不走闸门（不能有"看起来关了其实还在算"的隐藏成本）。
+//! GC 的 IO 是否真的向限速器申请了配额、同步 compaction 是否**不**占用后台份额
+//! （DD-032），以及关闭限速时是否完全不走闸门（不能有"看起来关了其实还在算"的隐藏成本）。
 //!
 //! 断言只用计数器，不测墙钟时间 —— 时间型断言在 CI 上必然抖。
 
@@ -65,19 +65,31 @@ fn churn(db: &mut DB) {
     }
 }
 
+/// P2 的 compaction 在**写路径上同步执行**（DD-032），因此走 `IoClass::Foreground`，
+/// 不占用 `compactor_share` 份额。
+///
+/// 这不是"少接一个闸门"，而是修一个秒级尖刺：一次 655MB 的 L0→L1 之后，防饿死回退
+/// 又把 L1 的 13 个文件逐个 trivial move 到 L2，每次都要向 compaction 份额申请 32MB；
+/// 份额被上一次超大输入记成深负后，`acquire_blocking` 每次最多睡到 3.7s —— 而这段睡眠
+/// 就在用户 `put` 的调用栈上（4KB 单键写只有 1.7k ops/s 的主因）。
+/// P4 有后台线程后，限速应回到 `IoClass::Compaction`。
 #[test]
-fn compaction_bytes_go_through_limiter() {
+fn compaction_does_not_consume_background_budget() {
     let d = TempDir::new("comp");
     // 08 篇的最小合法限速是 8MB/s
     let mut db = DB::open(opts(d.dir(), 8 * 1024 * 1024)).unwrap();
     churn(&mut db);
 
     let (throttled, gc_granted, comp_granted) = db.io_throttle_stats();
-    assert!(
-        comp_granted > 0,
-        "compaction 的 IO 必须向限速器申请配额（实际 compaction 放行 {comp_granted} 字节）"
+    assert_eq!(
+        comp_granted, 0,
+        "P2 的同步 compaction 不应占用后台份额（DD-032，实际放行 {comp_granted} 字节）"
     );
-    let _ = (throttled, gc_granted);
+    assert_eq!(
+        throttled, 0,
+        "同步 compaction 在用户调用栈上，绝不能被限速器加 sleep（实际被拒 {throttled} 次）"
+    );
+    let _ = gc_granted;
 
     // 数据仍然正确（限速不能影响正确性）
     for i in 0..30u32 {

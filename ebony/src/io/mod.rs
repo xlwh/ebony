@@ -17,6 +17,7 @@ pub mod buf_pool;
 /// 故障注入后端。生产构建默认不编译（零成本），测试与 `fault-inject` 特性下启用。
 #[cfg(any(test, feature = "fault-inject"))]
 pub mod faulty;
+pub mod mem_io;
 pub mod rate_limit;
 pub mod sync_io;
 pub mod traits;
@@ -25,6 +26,7 @@ pub mod uring;
 pub use self::buf_pool::{AlignedBuf, AlignedBufPool, PoolStats, ALIGN};
 #[cfg(any(test, feature = "fault-inject"))]
 pub use self::faulty::{FaultConfig, FaultyFs};
+pub use self::mem_io::MemIo;
 pub use self::rate_limit::{IoClass, IoRateLimiter, RateLimitConfig};
 pub use self::sync_io::SyncIo;
 pub use self::traits::{

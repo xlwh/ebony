@@ -29,10 +29,13 @@
 
 use crate::{Error, ErrorCode, Options, WriteOp, DB};
 use std::ffi::CString;
-use std::os::raw::{c_char, c_int};
+use std::os::raw::{c_char, c_int, c_void};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::Arc;
+use std::time::Duration;
 
 /// ABI 版本。**不兼容变更必须递增**，绑定侧应在启动时校验。
 pub const ABI_VERSION: u32 = 1;
@@ -92,7 +95,12 @@ pub struct EbonyCursor {
     snapshot: crate::ScanSnapshot,
     lo: Option<Vec<u8>>,
     hi: Option<Vec<u8>>,
+    /// 续扫边界：正向是**排他下界**（上一批最大 key），反向是**排他上界**（上一批最小 key）。
     after: Option<Vec<u8>>,
+    /// [`ebony_cursor_seek`] 设置的**含**起点（仅正向使用）。
+    at: Option<Vec<u8>>,
+    /// 反向游标（`ebony_cursor_new_v2` 的 `reverse != 0`）。
+    reverse: bool,
     done: bool,
 }
 
@@ -394,6 +402,9 @@ pub unsafe extern "C" fn ebony_put(
     value_len: usize,
     err: *mut EbonyError,
 ) -> c_int {
+    if let Some(c) = reject_in_callback(err) {
+        return c;
+    }
     let r = guard(err, || {
         // SAFETY: 调用方契约保证指针可读。
         let (k, v) = unsafe {
@@ -424,12 +435,96 @@ pub unsafe extern "C" fn ebony_delete(
     key_len: usize,
     err: *mut EbonyError,
 ) -> c_int {
+    if let Some(c) = reject_in_callback(err) {
+        return c;
+    }
     let r = guard(err, || {
         // SAFETY: 调用方契约保证指针可读。
         let k = unsafe { std::slice::from_raw_parts(key, key_len) };
         // SAFETY: 调用方契约保证 `db` 有效（null 会被拒绝）。
         let h = unsafe { db_ref(db)? };
         h.db.delete(k)
+    });
+    match r {
+        Ok(()) => 0,
+        Err(c) => c,
+    }
+}
+
+/// 单条写入并设置相对 TTL（毫秒，DD-095）。
+///
+/// `ttl_ms = 0` 表示"立刻过期"（写入成功但立刻不可见），不是"永不过期"；
+/// 永不过期请用 [`ebony_put`]。
+///
+/// # Safety
+///
+/// `key`/`value` 各指向至少 `*_len` 个可读字节（长度为 0 时可为 null）；
+/// `db` 有效；`err` 可为 null。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_put_ttl(
+    db: *mut EbonyDb,
+    key: *const u8,
+    key_len: usize,
+    value: *const u8,
+    value_len: usize,
+    ttl_ms: u64,
+    err: *mut EbonyError,
+) -> c_int {
+    if let Some(c) = reject_in_callback(err) {
+        return c;
+    }
+    let r = guard(err, || {
+        let k = byte_slice(key, key_len, "key")?;
+        let v = byte_slice(value, value_len, "value")?;
+        // SAFETY: 调用方契约保证 `db` 有效（null 会被拒绝）。
+        let h = unsafe { db_ref(db)? };
+        h.db.put_with_ttl(k, v, std::time::Duration::from_millis(ttl_ms))
+    });
+    match r {
+        Ok(()) => 0,
+        Err(c) => c,
+    }
+}
+
+/// **批量写入 + 整批同一个 TTL**（毫秒，DD-095）。
+///
+/// 逐条不同 TTL 走多次 [`ebony_put_ttl`] 或 Rust 侧 `WriteBatch::put_with_ttl`；
+/// 这里只提供最常见的"一批缓存项同一个过期时间"。
+///
+/// # Safety
+///
+/// `ops` 指向至少 `n` 个有效的 [`EbonyOp`]；`db` 有效；`err` 可为 null。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_write_batch_ttl(
+    db: *mut EbonyDb,
+    ops: *const EbonyOp,
+    n: usize,
+    ttl_ms: u64,
+    err: *mut EbonyError,
+) -> c_int {
+    if let Some(c) = reject_in_callback(err) {
+        return c;
+    }
+    let r = guard(err, || {
+        if n == 0 {
+            return Ok(());
+        }
+        // SAFETY: 调用方契约保证 `ops` 有 `n` 个元素。
+        let raw = unsafe { std::slice::from_raw_parts(ops, n) };
+        let ttl = std::time::Duration::from_millis(ttl_ms);
+        let mut batch = crate::WriteBatch::new();
+        for op in raw {
+            let k = byte_slice(op.key, op.key_len, "op.key")?;
+            if op.is_delete != 0 {
+                batch.delete(k);
+            } else {
+                let v = byte_slice(op.value, op.value_len, "op.value")?;
+                batch.put_with_ttl(k, v, ttl);
+            }
+        }
+        // SAFETY: 调用方契约保证 `db` 有效（null 会被拒绝）。
+        let h = unsafe { db_ref(db)? };
+        h.db.write_batch(&batch)
     });
     match r {
         Ok(()) => 0,
@@ -451,6 +546,9 @@ pub unsafe extern "C" fn ebony_write_batch(
     n: usize,
     err: *mut EbonyError,
 ) -> c_int {
+    if let Some(c) = reject_in_callback(err) {
+        return c;
+    }
     let r = guard(err, || {
         if n == 0 {
             return Ok(());
@@ -607,6 +705,46 @@ pub unsafe extern "C" fn ebony_cursor_new(
     hi_len: usize,
     err: *mut EbonyError,
 ) -> *mut EbonyCursor {
+    // SAFETY: 契约由调用方保证（见函数文档）。
+    unsafe { make_cursor(db, lo, lo_len, hi, hi_len, false, err) }
+}
+
+/// 创建游标 v2：在 [`ebony_cursor_new`] 上增加 `reverse`（M3）。
+///
+/// `reverse != 0` 时游标按键**降序**遍历 `[lo, hi)`，`ebony_cursor_next_n` 返回的
+/// `rows` 也是降序（也就是说"最早的是 `hi` 侧"）。
+///
+/// # Safety
+///
+/// 同 [`ebony_cursor_new`]。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_cursor_new_v2(
+    db: *const EbonyDb,
+    lo: *const u8,
+    lo_len: usize,
+    hi: *const u8,
+    hi_len: usize,
+    reverse: c_int,
+    err: *mut EbonyError,
+) -> *mut EbonyCursor {
+    // SAFETY: 契约由调用方保证。
+    unsafe { make_cursor(db, lo, lo_len, hi, hi_len, reverse != 0, err) }
+}
+
+/// 游标 `new` / `new_v2` 的共同实现。
+///
+/// # Safety
+///
+/// `db` 有效；`lo`/`hi` 若非空则各指向至少 `lo_len`/`hi_len` 个可读字节。
+unsafe fn make_cursor(
+    db: *const EbonyDb,
+    lo: *const u8,
+    lo_len: usize,
+    hi: *const u8,
+    hi_len: usize,
+    reverse: bool,
+    err: *mut EbonyError,
+) -> *mut EbonyCursor {
     let r = guard(err, || {
         if db.is_null() {
             return Err(Error::InvalidOptions("db 句柄为 null".into()));
@@ -636,12 +774,60 @@ pub unsafe extern "C" fn ebony_cursor_new(
             lo: lo_v,
             hi: hi_v,
             after: None,
+            at: None,
+            reverse,
             done: false,
         })))
     });
     match r {
         Ok(p) => p,
         Err(_) => ptr::null_mut(),
+    }
+}
+
+/// 游标重新定位（M3）：`key` 为空（`key_len == 0`）表示从头开始。
+///
+/// - 正向游标：定位到第一个 `>= key` 的键；
+/// - 反向游标：定位到最后一个 `< key` 的键（反向语义的先"前"）。
+///
+/// # Safety
+///
+/// `cur` 有效；`key` 若非空则指向至少 `key_len` 个可读字节。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_cursor_seek(
+    cur: *mut EbonyCursor,
+    key: *const u8,
+    key_len: usize,
+    err: *mut EbonyError,
+) -> c_int {
+    let r = guard(err, || {
+        if cur.is_null() {
+            return Err(Error::InvalidOptions("cursor 句柄为 null".into()));
+        }
+        // SAFETY: 调用方契约保证 `cur` 有效。
+        let c = unsafe { &mut *cur };
+        if key_len == 0 {
+            c.after = None;
+            c.at = None;
+        } else {
+            if key.is_null() {
+                return Err(Error::InvalidOptions("key 为 null 但 key_len > 0".into()));
+            }
+            // SAFETY: 调用方契约保证可读 `key_len` 字节。
+            let k = unsafe { std::slice::from_raw_parts(key, key_len) }.to_vec();
+            if c.reverse {
+                c.after = Some(k);
+            } else {
+                c.after = None;
+                c.at = Some(k);
+            }
+        }
+        c.done = false;
+        Ok(())
+    });
+    match r {
+        Ok(()) => 0,
+        Err(code) => code,
     }
 }
 
@@ -676,13 +862,31 @@ pub unsafe extern "C" fn ebony_cursor_next_n(
         }
         // SAFETY: 游标创建时保证 `db` 有效，且文档要求 cursor 先于 db 释放。
         let h = unsafe { &*c.db };
-        let (rows, has_more) = h.db.scan_page_with(
-            &c.snapshot,
-            c.lo.as_deref(),
-            c.after.as_deref(),
-            c.hi.as_deref(),
-            n.max(1),
-        )?;
+        let limit = n.max(1);
+        let (rows, has_more) = if c.reverse {
+            h.db.scan_page_rev_with(
+                &c.snapshot,
+                c.lo.as_deref(),
+                c.after.as_deref(),
+                c.hi.as_deref(),
+                limit,
+            )?
+        } else {
+            // seek 的含起点与 `lo` 取较大者（seek 不能把游标带出区间）。
+            let lo_eff: Option<Vec<u8>> = match (&c.at, &c.lo) {
+                (Some(a), Some(l)) => Some(if a > l { a.clone() } else { l.clone() }),
+                (Some(a), None) => Some(a.clone()),
+                (None, Some(l)) => Some(l.clone()),
+                (None, None) => None,
+            };
+            h.db.scan_page_with(
+                &c.snapshot,
+                lo_eff.as_deref(),
+                c.after.as_deref(),
+                c.hi.as_deref(),
+                limit,
+            )?
+        };
         if let Some((k, _)) = rows.last() {
             c.after = Some(k.clone());
         }
@@ -744,6 +948,181 @@ pub unsafe extern "C" fn ebony_cursor_free(cur: *mut EbonyCursor) {
 }
 
 // ---------------------------------------------------------------------------
+// 变更订阅（M5，DD-110）
+// ---------------------------------------------------------------------------
+
+/// C 侧变更回调。`ops` 只在**回调期间**有效（回调返回即失效），
+/// 想留就自己拷贝。`seqno` 是本进程内的投递批次号（不是落盘 seqno）。
+pub type EbonyChangeCb =
+    Option<unsafe extern "C" fn(ctx: *mut c_void, ops: *const EbonyOp, n: usize, seqno: u64)>;
+
+thread_local! {
+    /// 投递线程调用 C 回调期间置位：此时再调写接口就是重入。
+    static IN_CALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 回调上下文指针的 `Send` 包装。
+///
+/// `*mut c_void` 不是 `Send`，但投递线程只把它**原样**回传给 C 回调；跨线程
+/// 使用是否安全由调用方保证（这是 C ABI 契约的一部分，与 `glutin`/`wgpu`
+/// 的 user-data 指针同一路数）。
+struct CtxPtr(*mut c_void);
+unsafe impl Send for CtxPtr {}
+
+impl CtxPtr {
+    /// 取原始指针。**必须**经由方法取——直接写 `cctx.0` 会让 Rust 2021 的
+    /// 分离捕获（disjoint capture）只捕获裸指针字段，绕过上面的 `Send`。
+    fn get(&self) -> *mut c_void {
+        self.0
+    }
+}
+
+/// 回调重入检测。返回 `Some(code)` 表示已拒绝（写进了 `err`）。
+fn reject_in_callback(err: *mut EbonyError) -> Option<c_int> {
+    if !IN_CALLBACK.with(|f| f.get()) {
+        return None;
+    }
+    let code = ErrorCode::Stalled.as_i32();
+    write_error(
+        err,
+        code,
+        "订阅回调内不能调用写接口（会重入写路径）：请把写操作交给其他线程",
+    );
+    Some(code)
+}
+
+/// 不透明订阅句柄。
+pub struct EbonySubscription {
+    sub: Arc<crate::Subscription>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// 订阅变更。
+///
+/// 投递由**引擎内部的投递线程**完成（每订阅一条），回调在写路径之外执行 ⇒
+/// 慢回调只会让队列堆积（满了丢最旧），不会拖慢写。
+///
+/// `include_values != 0` 时回调里的 `value` 非空；`buffer` 是队列容量
+/// （0 按 1 处理），满了丢最旧并计入 [`ebony_subscription_dropped`]。
+///
+/// 回调里**禁止调用写接口**：会返回 `EBONY_ERR_STALLED`。
+///
+/// # Safety
+///
+/// `cb` 必须指向一个在 `ebony_subscription_free` 之前始终可调用的函数；
+/// `ctx` 原样回传，可为 null。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_subscribe(
+    db: *mut EbonyDb,
+    include_values: c_int,
+    buffer: usize,
+    cb: EbonyChangeCb,
+    ctx: *mut c_void,
+    err: *mut EbonyError,
+) -> *mut EbonySubscription {
+    let r = guard(err, || {
+        let cb = cb.ok_or_else(|| Error::InvalidOptions("ebony_subscribe 需要回调函数".into()))?;
+        // SAFETY: 调用方契约保证 `db` 有效（null 会被拒绝）。
+        let h = unsafe { db_ref(db)? };
+        let sub = Arc::new(h.db.subscribe(buffer, include_values != 0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let tsub = Arc::clone(&sub);
+        let tstop = Arc::clone(&stop);
+        let cctx = CtxPtr(ctx);
+        let handle = std::thread::Builder::new()
+            .name("ebony-watch".into())
+            .spawn(move || {
+                while !tstop.load(AtomicOrdering::Relaxed) {
+                    let Some(batch) = tsub.recv_timeout(Duration::from_secs(1)) else {
+                        // 超时或订阅已关：两种情况都只需回头看一眼 stop。
+                        continue;
+                    };
+                    if tstop.load(AtomicOrdering::Relaxed) {
+                        break;
+                    }
+                    // 指针只在回调期间有效：`batch`（以及其中每条 key/value）
+                    // 活到本作用域结束，正好覆盖回调。
+                    let ops: Vec<EbonyOp> = batch
+                        .changes
+                        .iter()
+                        .map(|c| EbonyOp {
+                            key: c.key.as_ptr(),
+                            key_len: c.key.len(),
+                            value: c
+                                .value
+                                .as_deref()
+                                .map_or(ptr::null(), |v: &[u8]| v.as_ptr()),
+                            value_len: c.value.as_ref().map_or(0, |v| v.len()),
+                            is_delete: u8::from(c.kind == crate::ChangeKind::Delete),
+                        })
+                        .collect();
+                    IN_CALLBACK.with(|f| f.set(true));
+                    // SAFETY: 调用方契约保证 `cb` 可调用；`ops` 在调用期间有效。
+                    unsafe { cb(cctx.get(), ops.as_ptr(), ops.len(), batch.seqno) };
+                    IN_CALLBACK.with(|f| f.set(false));
+                }
+            })
+            .map_err(|e| {
+                Error::Io(
+                    crate::io::IoError::new(crate::io::IoErrorKind::Io, "spawn")
+                        .with_detail(format!("创建订阅投递线程失败：{e}")),
+                )
+            })?;
+        Ok(Box::into_raw(Box::new(EbonySubscription {
+            sub,
+            stop,
+            thread: Some(handle),
+        })))
+    });
+    match r {
+        Ok(p) => p,
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+/// 因队列满被丢弃的批次数（不是条目数）。
+///
+/// # Safety
+///
+/// `sub` 必须来自 [`ebony_subscribe`] 且未被归还。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_subscription_dropped(sub: *const EbonySubscription) -> u64 {
+    if sub.is_null() {
+        return 0;
+    }
+    // SAFETY: 调用方契约保证 `sub` 有效。
+    unsafe { (*sub).sub.dropped_events() }
+}
+
+/// 归还订阅：停止投递线程并注销，**返回后不会再有任何回调**。
+///
+/// 可以在回调内部调用（此时不 join 自己，线程自行退出）。
+///
+/// # Safety
+///
+/// `sub` 必须来自 [`ebony_subscribe`] 且只能归还一次。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_subscription_free(sub: *mut EbonySubscription) {
+    if sub.is_null() {
+        return;
+    }
+    // SAFETY: 调用方契约保证 `sub` 来自 `Box::into_raw` 且只归还一次。
+    let mut boxed = unsafe { Box::from_raw(sub) };
+    boxed.stop.store(true, AtomicOrdering::Relaxed);
+    // 叫醒可能卡在 recv_timeout 的投递线程。
+    boxed.sub.close();
+    if IN_CALLBACK.with(|f| f.get()) {
+        // 回调里释放自己：join 会死等自己，直接 detach（线程看到 stop 后退出）。
+        drop(boxed.thread.take());
+        return;
+    }
+    if let Some(h) = boxed.thread.take() {
+        let _ = h.join();
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 维护
 // ---------------------------------------------------------------------------
 
@@ -758,6 +1137,1327 @@ pub unsafe extern "C" fn ebony_flush(db: *mut EbonyDb, err: *mut EbonyError) -> 
         // SAFETY: 调用方契约保证 `db` 有效（null 会被拒绝）。
         let h = unsafe { db_ref(db)? };
         h.db.flush()
+    });
+    match r {
+        Ok(()) => 0,
+        Err(c) => c,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Options 句柄（M0.1）
+// ---------------------------------------------------------------------------
+
+/// `ebony_options_set_*` 的字段编号。**数值枚举，只增不改**（DD-092）。
+///
+/// 为什么不用 `repr(C)` 结构体：`Options` 有 29 个字段且还在加，结构体每加一项
+/// 就是一次 ABI 破裂；数值枚举 + setter 加字段既不改符号也不改布局。
+pub const EBONY_OPT_SYNC_WRITES: i32 = 1;
+pub const EBONY_OPT_WRITE_BUFFER_BYTES: i32 = 2;
+pub const EBONY_OPT_BLOCK_BYTES: i32 = 3;
+pub const EBONY_OPT_BLOOM_BITS_PER_KEY: i32 = 4;
+pub const EBONY_OPT_INLINE_MAX_BYTES: i32 = 5;
+pub const EBONY_OPT_VLOG_ENABLED: i32 = 6;
+pub const EBONY_OPT_VLOG_SEGMENT_BYTES: i32 = 7;
+pub const EBONY_OPT_TARGET_FILE_BYTES: i32 = 8;
+pub const EBONY_OPT_BASE_LEVEL_BYTES: i32 = 9;
+pub const EBONY_OPT_LEVEL_MULTIPLIER: i32 = 10;
+pub const EBONY_OPT_MAX_LEVEL: i32 = 11;
+pub const EBONY_OPT_L0_SOFT_FILES: i32 = 12;
+pub const EBONY_OPT_L0_SLOW_FILES: i32 = 13;
+pub const EBONY_OPT_L0_STOP_FILES: i32 = 14;
+pub const EBONY_OPT_TABLE_CACHE_OPEN_FILES: i32 = 15;
+pub const EBONY_OPT_IO_RATE_LIMIT_BYTES_PER_SEC: i32 = 16;
+pub const EBONY_OPT_BLOCK_CACHE_BYTES: i32 = 17;
+pub const EBONY_OPT_VLOG_VERIFY_ENTRIES: i32 = 18;
+pub const EBONY_OPT_RESIDENT_MAX_LEVEL: i32 = 19;
+pub const EBONY_OPT_VLOG_GC_MIN_BYTES: i32 = 20;
+pub const EBONY_OPT_WAL_FILE_BYTES: i32 = 21;
+pub const EBONY_OPT_MAX_BATCH_BYTES: i32 = 22;
+pub const EBONY_OPT_CREATE_IF_MISSING: i32 = 23;
+pub const EBONY_OPT_ERROR_IF_EXISTS: i32 = 24;
+pub const EBONY_OPT_COMPACTION_ENABLED: i32 = 25;
+pub const EBONY_OPT_READ_ONLY: i32 = 26;
+pub const EBONY_OPT_LOCK_TIMEOUT_MS: i32 = 27;
+pub const EBONY_OPT_ARENA_LIMIT_BYTES: i32 = 28;
+pub const EBONY_OPT_DROP_RANGE_MAX_BYTES: i32 = 29;
+/// 纯内存模式（M6）：数据只在进程内存里，不落盘、不抢 LOCK。
+pub const EBONY_OPT_IN_MEMORY: i32 = 30;
+/// 只有 `ebony_options_set_f64` 接受它（`vlog_gc_threshold` 是 `(0,1)` 的浮点）。
+pub const EBONY_OPT_VLOG_GC_THRESHOLD: i32 = 100;
+
+/// 不透明 Options 句柄。`ebony_options_new` 创建，`ebony_db_open_with_options_at`
+/// 消费（**不**消耗，可重复用），`ebony_options_free` 归还。
+pub struct EbonyOptions {
+    opts: Options,
+}
+
+/// 不透明快照句柄（M0.4）：冻结创建时刻的 Version + memtable 身份。
+///
+/// 语义与 [`DB::scan_snapshot`] 一致：**当前视图**快照，不是时间点读
+/// （时间点读需要 SST entry 带 seqno，属格式 v2）。
+pub struct EbonySnapshot {
+    db: *const EbonyDb,
+    snap: crate::ScanSnapshot,
+}
+
+fn unknown_field(field: i32) -> Error {
+    Error::InvalidOptions(format!("未知的 options 字段编号 {field}"))
+}
+
+fn as_usize(name: &'static str, v: u64) -> Result<usize, Error> {
+    usize::try_from(v)
+        .map_err(|_| Error::InvalidOptions(format!("参数 {name} 超出 usize 范围：{v}")))
+}
+
+fn as_u8(name: &'static str, v: u64) -> Result<u8, Error> {
+    u8::try_from(v).map_err(|_| Error::InvalidOptions(format!("参数 {name} 必须在 [0,255]：{v}")))
+}
+
+/// 写一个 u64 字段。未知编号 / 类型不匹配一律 `INVALID_OPTIONS`。
+fn set_u64_field(o: &mut Options, field: i32, v: u64) -> Result<(), Error> {
+    match field {
+        EBONY_OPT_SYNC_WRITES => o.sync_writes = v != 0,
+        EBONY_OPT_WRITE_BUFFER_BYTES => o.write_buffer_bytes = as_usize("write_buffer_bytes", v)?,
+        EBONY_OPT_BLOCK_BYTES => o.block_bytes = as_usize("block_bytes", v)?,
+        EBONY_OPT_BLOOM_BITS_PER_KEY => o.bloom_bits_per_key = as_u8("bloom_bits_per_key", v)?,
+        EBONY_OPT_INLINE_MAX_BYTES => o.inline_max_bytes = as_usize("inline_max_bytes", v)?,
+        EBONY_OPT_VLOG_ENABLED => o.vlog_enabled = v != 0,
+        EBONY_OPT_VLOG_SEGMENT_BYTES => o.vlog_segment_bytes = v,
+        EBONY_OPT_TARGET_FILE_BYTES => o.target_file_bytes = v,
+        EBONY_OPT_BASE_LEVEL_BYTES => o.levels.base_level_bytes = v,
+        EBONY_OPT_LEVEL_MULTIPLIER => o.levels.level_multiplier = v,
+        EBONY_OPT_MAX_LEVEL => o.levels.max_level = as_u8("levels.max_level", v)?,
+        EBONY_OPT_L0_SOFT_FILES => o.levels.l0_soft_files = as_usize("l0_soft_files", v)?,
+        EBONY_OPT_L0_SLOW_FILES => o.levels.l0_slow_files = as_usize("l0_slow_files", v)?,
+        EBONY_OPT_L0_STOP_FILES => o.levels.l0_stop_files = as_usize("l0_stop_files", v)?,
+        EBONY_OPT_TABLE_CACHE_OPEN_FILES => {
+            o.table_cache_open_files = as_usize("table_cache_open_files", v)?
+        }
+        EBONY_OPT_IO_RATE_LIMIT_BYTES_PER_SEC => o.io_rate_limit_bytes_per_sec = v,
+        EBONY_OPT_BLOCK_CACHE_BYTES => o.block_cache_bytes = as_usize("block_cache_bytes", v)?,
+        EBONY_OPT_VLOG_VERIFY_ENTRIES => {
+            o.vlog_verify_entries = as_usize("vlog_verify_entries", v)?
+        }
+        EBONY_OPT_RESIDENT_MAX_LEVEL => o.resident_max_level = as_u8("resident_max_level", v)?,
+        EBONY_OPT_VLOG_GC_MIN_BYTES => o.vlog_gc_min_bytes = v,
+        EBONY_OPT_WAL_FILE_BYTES => o.wal_file_bytes = as_usize("wal_file_bytes", v)?,
+        EBONY_OPT_MAX_BATCH_BYTES => o.max_batch_bytes = v,
+        EBONY_OPT_CREATE_IF_MISSING => o.create_if_missing = v != 0,
+        EBONY_OPT_ERROR_IF_EXISTS => o.error_if_exists = v != 0,
+        EBONY_OPT_COMPACTION_ENABLED => o.compaction_enabled = v != 0,
+        EBONY_OPT_READ_ONLY => o.read_only = v != 0,
+        EBONY_OPT_LOCK_TIMEOUT_MS => {
+            o.lock_timeout = if v == u64::MAX {
+                std::time::Duration::MAX
+            } else {
+                std::time::Duration::from_millis(v)
+            }
+        }
+        EBONY_OPT_ARENA_LIMIT_BYTES => {
+            o.arena_limit_bytes = if v == 0 {
+                None
+            } else {
+                Some(as_usize("arena_limit_bytes", v)?)
+            };
+        }
+        EBONY_OPT_DROP_RANGE_MAX_BYTES => o.drop_range_max_bytes = v,
+        EBONY_OPT_IN_MEMORY => o.in_memory = v != 0,
+        EBONY_OPT_VLOG_GC_THRESHOLD => {
+            return Err(Error::InvalidOptions(
+                "参数 vlog_gc_threshold 是浮点，请用 ebony_options_set_f64".into(),
+            ))
+        }
+        _ => return Err(unknown_field(field)),
+    }
+    Ok(())
+}
+
+fn set_i32_field(o: &mut Options, field: i32, v: i32) -> Result<(), Error> {
+    let u = u64::try_from(v)
+        .map_err(|_| Error::InvalidOptions(format!("字段 {field} 不接受负数：{v}")))?;
+    set_u64_field(o, field, u)
+}
+
+/// 新建 Options 句柄，默认值 = [`Options::new`]。
+#[no_mangle]
+pub extern "C" fn ebony_options_new() -> *mut EbonyOptions {
+    Box::into_raw(Box::new(EbonyOptions {
+        opts: Options::new(PathBuf::new()),
+    }))
+}
+
+/// 归还 Options 句柄。
+///
+/// # Safety
+///
+/// `o` 必须来自 [`ebony_options_new`]，且只能归还一次。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_options_free(o: *mut EbonyOptions) {
+    if o.is_null() {
+        return;
+    }
+    // SAFETY: 调用方契约保证来自 `Box::into_raw` 且只归还一次。
+    drop(unsafe { Box::from_raw(o) });
+}
+
+/// 设置一个 u64 字段。成功返回 0；未知字段 / 非法值返回 `EBONY_ERR_INVALID_OPTIONS`。
+///
+/// # Safety
+///
+/// `o` 有效；`err` 可为 null。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_options_set_u64(
+    o: *mut EbonyOptions,
+    field: i32,
+    v: u64,
+    err: *mut EbonyError,
+) -> c_int {
+    let r = guard(err, || {
+        // SAFETY: 调用方契约保证 `o` 指向一个有效的 `EbonyOptions`。
+        let h = unsafe { options_ref(o)? };
+        set_u64_field(&mut h.opts, field, v)
+    });
+    match r {
+        Ok(()) => 0,
+        Err(c) => c,
+    }
+}
+
+/// 设置一个 i32 字段（负数一律拒绝）。
+///
+/// # Safety
+///
+/// `o` 有效；`err` 可为 null。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_options_set_i32(
+    o: *mut EbonyOptions,
+    field: i32,
+    v: i32,
+    err: *mut EbonyError,
+) -> c_int {
+    let r = guard(err, || {
+        // SAFETY: 调用方契约保证 `o` 指向一个有效的 `EbonyOptions`。
+        let h = unsafe { options_ref(o)? };
+        set_i32_field(&mut h.opts, field, v)
+    });
+    match r {
+        Ok(()) => 0,
+        Err(c) => c,
+    }
+}
+
+/// 设置一个 f64 字段（目前只有 `EBONY_OPT_VLOG_GC_THRESHOLD`）。
+///
+/// # Safety
+///
+/// `o` 有效；`err` 可为 null。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_options_set_f64(
+    o: *mut EbonyOptions,
+    field: i32,
+    v: f64,
+    err: *mut EbonyError,
+) -> c_int {
+    let r = guard(err, || {
+        // SAFETY: 调用方契约保证 `o` 指向一个有效的 `EbonyOptions`。
+        let h = unsafe { options_ref(o)? };
+        match field {
+            EBONY_OPT_VLOG_GC_THRESHOLD => {
+                h.opts.vlog_gc_threshold = v;
+                Ok(())
+            }
+            f if (1..=28).contains(&f) => Err(Error::InvalidOptions(format!(
+                "字段 {f} 是整数，请用 ebony_options_set_u64/set_i32"
+            ))),
+            _ => Err(unknown_field(field)),
+        }
+    });
+    match r {
+        Ok(()) => 0,
+        Err(c) => c,
+    }
+}
+
+/// 设置第 `level` 层的 zstd 级别（0 = 不压缩；越大越慢、压得越狠）。
+///
+/// 之所以单独一个符号：`level_compression` 是变长数组，塞不进标量 setter。
+///
+/// # Safety
+///
+/// `o` 有效；`err` 可为 null。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_options_set_level_compression(
+    o: *mut EbonyOptions,
+    level: usize,
+    zstd_level: i32,
+    err: *mut EbonyError,
+) -> c_int {
+    let r = guard(err, || {
+        // SAFETY: 调用方契约保证 `o` 指向一个有效的 `EbonyOptions`。
+        let h = unsafe { options_ref(o)? };
+        if level > 32 {
+            return Err(Error::InvalidOptions(format!("层号过大：{level}")));
+        }
+        if !(0..=22).contains(&zstd_level) {
+            return Err(Error::InvalidOptions(format!(
+                "zstd 级别应在 [0,22]：{zstd_level}"
+            )));
+        }
+        let v = &mut h.opts.level_compression;
+        if v.len() <= level {
+            // 中间层用默认的 3（L2+ 默认 zstd 3），保持与 Options::new 一致。
+            v.resize(level + 1, 3);
+        }
+        v[level] = zstd_level;
+        Ok(())
+    });
+    match r {
+        Ok(()) => 0,
+        Err(c) => c,
+    }
+}
+
+/// 用 Options 句柄打开库（目录取句柄里的 `dir`，必须通过 `_at` 变体传入）。
+///
+/// **实践中请用 [`ebony_db_open_with_options_at`]** —— 本符号保留是为了与设计
+/// 文档的 ABI 清单一致：字符串参数不进 setter，只走 `_at` 兄弟符号。
+///
+/// # Safety
+///
+/// `o` 有效；`err` 可为 null。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_db_open_with_options(
+    o: *const EbonyOptions,
+    err: *mut EbonyError,
+) -> *mut EbonyDb {
+    let r = guard(err, || {
+        // SAFETY: 调用方契约保证 `o` 指向一个有效的 `EbonyOptions`。
+        let h = unsafe { options_const_ref(o)? };
+        if h.opts.dir.as_os_str().is_empty() {
+            return Err(Error::InvalidOptions(
+                "未设置目录：请用 ebony_db_open_with_options_at".into(),
+            ));
+        }
+        Ok(Box::into_raw(Box::new(EbonyDb {
+            db: DB::open(h.opts.clone())?,
+        })))
+    });
+    match r {
+        Ok(p) => p,
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+/// 用 Options 句柄 + 显式目录打开库（推荐入口）。
+///
+/// # Safety
+///
+/// `o` 有效；`dir` 至少 `dir_len` 字节可读；`err` 可为 null。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_db_open_with_options_at(
+    o: *const EbonyOptions,
+    dir: *const u8,
+    dir_len: usize,
+    err: *mut EbonyError,
+) -> *mut EbonyDb {
+    let r = guard(err, || {
+        // SAFETY: 调用方契约保证 `o` 指向一个有效的 `EbonyOptions`。
+        let h = unsafe { options_const_ref(o)? };
+        // SAFETY: 调用方契约保证 `dir` 至少 `dir_len` 字节可读。
+        let raw = unsafe { std::slice::from_raw_parts(dir, dir_len) };
+        let path = std::str::from_utf8(raw)
+            .map_err(|e| Error::InvalidOptions(format!("路径不是合法 UTF-8: {e}")))?;
+        let mut opts = h.opts.clone();
+        opts.dir = PathBuf::from(path);
+        Ok(Box::into_raw(Box::new(EbonyDb {
+            db: DB::open(opts)?,
+        })))
+    });
+    match r {
+        Ok(p) => p,
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+/// 校验并解引用 Options 句柄。
+///
+/// # Safety
+///
+/// `o` 非 null 时必须指向有效句柄。
+unsafe fn options_ref<'a>(o: *mut EbonyOptions) -> Result<&'a mut EbonyOptions, Error> {
+    if o.is_null() {
+        return Err(Error::InvalidOptions("options 句柄为 null".into()));
+    }
+    // SAFETY: 调用方契约保证非 null 时指向有效句柄。
+    Ok(unsafe { &mut *o })
+}
+
+/// # Safety
+///
+/// 同 [`options_ref`]。
+unsafe fn options_const_ref<'a>(o: *const EbonyOptions) -> Result<&'a EbonyOptions, Error> {
+    if o.is_null() {
+        return Err(Error::InvalidOptions("options 句柄为 null".into()));
+    }
+    // SAFETY: 调用方契约保证非 null 时指向有效句柄。
+    Ok(unsafe { &*o })
+}
+
+// ---------------------------------------------------------------------------
+// 统计 / 校验 / vLog GC（M0.3）
+// ---------------------------------------------------------------------------
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn json_u64_slice(v: &[u64]) -> String {
+    let mut s = String::from("[");
+    for (i, x) in v.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str(&x.to_string());
+    }
+    s.push(']');
+    s
+}
+
+/// 把 `MetricsSnapshot` 渲染成 JSON 对象。
+///
+/// **复用 `render_prometheus()` 的输出**而不是手写 28 个字段：`metrics_audit.rs`
+/// 已经在审计那份命名表，从这里解析能保证 CLI、Prometheus、JSON 三处永远不会
+/// 出现"字段名对不上"的漂移。
+fn metrics_json(m: &crate::metrics::MetricsSnapshot) -> String {
+    let text = m.render_prometheus();
+    let mut out = String::with_capacity(1024);
+    out.push('{');
+    let mut first = true;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut it = line.split_whitespace();
+        let (Some(name), Some(val)) = (it.next(), it.next()) else {
+            continue;
+        };
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        out.push('"');
+        out.push_str(name);
+        out.push_str("\":");
+        if val.parse::<u64>().is_ok() || val.parse::<f64>().is_ok() {
+            out.push_str(val);
+        } else {
+            out.push('0');
+        }
+    }
+    out.push('}');
+    out
+}
+
+fn stats_json(db: &DB) -> String {
+    let s = db.stats();
+    let m = db.metrics();
+    let files: Vec<u64> = s.level_files.iter().map(|x| *x as u64).collect();
+    let ratio = db.block_cache_hit_ratio();
+    let mut out = String::with_capacity(2048);
+    out.push_str("{\"schema\":1,\"level_files\":");
+    out.push_str(&json_u64_slice(&files));
+    out.push_str(",\"level_bytes\":");
+    out.push_str(&json_u64_slice(&s.level_bytes));
+    out.push_str(&format!(
+        ",\"sst_bytes\":{},\"memtable_bytes\":{},\"vlog_live_bytes\":{},\"vlog_garbage_bytes\":{},\"vlog_segments\":{},\"open_tables\":{},\"seqno\":{}",
+        s.sst_bytes,
+        s.memtable_bytes,
+        s.vlog_live_bytes,
+        s.vlog_garbage_bytes,
+        s.vlog_segments,
+        s.open_tables,
+        s.seqno
+    ));
+    out.push_str(&format!(
+        ",\"block_cache\":{{\"hits\":{},\"misses\":{},\"ratio\":{},\"used_bytes\":{},\"inserts\":{},\"evictions\":{}}}",
+        s.block_cache.hits,
+        s.block_cache.misses,
+        ratio,
+        s.block_cache.bytes_used,
+        s.block_cache.inserts,
+        s.block_cache.evictions
+    ));
+    out.push_str(",\"metrics\":");
+    out.push_str(&metrics_json(&m));
+    out.push('}');
+    out
+}
+
+fn verify_json(report: &crate::verify::VerifyReport) -> String {
+    let mut out = String::with_capacity(512);
+    out.push_str(&format!("{{\"schema\":1,\"ok\":{},", report.ok()));
+    out.push_str("\"checks\":[");
+    for (i, c) in report.checks.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            "{{\"name\":\"{}\",\"ok\":{},\"detail\":\"{}\"}}",
+            json_escape(c.name),
+            c.ok,
+            json_escape(&c.detail)
+        ));
+    }
+    out.push_str("]}");
+    out
+}
+
+/// 导出统计（JSON）。内存由 Rust 分配，用 [`ebony_bytes_free`] 归还。
+///
+/// # Safety
+///
+/// `db` 有效；`out_json`/`out_len` 可写；`err` 可为 null。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_stats(
+    db: *mut EbonyDb,
+    out_json: *mut *mut u8,
+    out_len: *mut usize,
+    err: *mut EbonyError,
+) -> c_int {
+    let r = guard(err, || {
+        // SAFETY: 调用方契约保证 `db` 有效（null 会被拒绝）。
+        let h = unsafe { db_ref(db)? };
+        let json = stats_json(&h.db);
+        let (p, len) = into_raw_bytes(json.into_bytes());
+        // SAFETY: 调用方契约保证出参可写。
+        unsafe {
+            *out_json = p;
+            *out_len = len;
+        }
+        Ok(())
+    });
+    match r {
+        Ok(()) => 0,
+        Err(c) => c,
+    }
+}
+
+/// 跑一致性校验（JSON，只读）。
+///
+/// # Safety
+///
+/// 同 [`ebony_stats`]。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_verify(
+    db: *mut EbonyDb,
+    out_json: *mut *mut u8,
+    out_len: *mut usize,
+    err: *mut EbonyError,
+) -> c_int {
+    let r = guard(err, || {
+        // SAFETY: 调用方契约保证 `db` 有效（null 会被拒绝）。
+        let h = unsafe { db_ref(db)? };
+        let report = h.db.verify();
+        let json = verify_json(&report);
+        let (p, len) = into_raw_bytes(json.into_bytes());
+        // SAFETY: 调用方契约保证出参可写。
+        unsafe {
+            *out_json = p;
+            *out_len = len;
+        }
+        Ok(())
+    });
+    match r {
+        Ok(()) => 0,
+        Err(c) => c,
+    }
+}
+
+/// 手动跑一次 vLog GC（JSON）。只读库返回 `EBONY_ERR_READ_ONLY`。
+///
+/// # Safety
+///
+/// 同 [`ebony_stats`]。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_vlog_gc(
+    db: *mut EbonyDb,
+    out_json: *mut *mut u8,
+    out_len: *mut usize,
+    err: *mut EbonyError,
+) -> c_int {
+    let r = guard(err, || {
+        // SAFETY: 调用方契约保证 `db` 有效（null 会被拒绝）。
+        let h = unsafe { db_ref(db)? };
+        let before = h.db.stats().vlog_garbage_bytes;
+        let outcome = h.db.gc_once()?;
+        let after = h.db.stats().vlog_garbage_bytes;
+        let json = match outcome {
+            None => format!(
+                "{{\"schema\":1,\"ran\":false,\"segments_considered\":0,\"segments_rewritten\":0,\"moved_bytes\":0,\"garbage_before\":{before},\"garbage_after\":{after}}}"
+            ),
+            Some(g) => format!(
+                "{{\"schema\":1,\"ran\":true,\"seg_id\":{},\"segments_considered\":1,\"segments_rewritten\":{},\"scanned_entries\":{},\"moved_entries\":{},\"moved_bytes\":{},\"freed_bytes\":{},\"garbage_before\":{before},\"garbage_after\":{after},\"dead\":{}}}",
+                g.seg_id,
+                u8::from(g.moved_bytes > 0),
+                g.scanned_entries,
+                g.moved_entries,
+                g.moved_bytes,
+                g.freed_bytes,
+                g.dead
+            ),
+        };
+        let (p, len) = into_raw_bytes(json.into_bytes());
+        // SAFETY: 调用方契约保证出参可写。
+        unsafe {
+            *out_json = p;
+            *out_len = len;
+        }
+        Ok(())
+    });
+    match r {
+        Ok(()) => 0,
+        Err(c) => c,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 范围删除（M1a / DD-096）
+// ---------------------------------------------------------------------------
+
+fn drop_range_json(o: &crate::DropOutcome) -> String {
+    format!(
+        "{{\"schema\":1,\"files_removed\":{},\"files_rewritten\":{},\"bytes_rewritten\":{},\"memtable_entries_dropped\":{}}}",
+        o.files_removed, o.files_rewritten, o.bytes_rewritten, o.memtable_entries_dropped
+    )
+}
+
+fn byte_slice<'a>(p: *const u8, len: usize, name: &str) -> Result<&'a [u8], Error> {
+    if p.is_null() {
+        if len == 0 {
+            return Ok(&[]);
+        }
+        return Err(Error::InvalidOptions(format!(
+            "{name} 指针为 null 但长度为 {len}"
+        )));
+    }
+    // SAFETY: 调用方契约保证 `p` 指向至少 `len` 个可读字节。
+    Ok(unsafe { std::slice::from_raw_parts(p, len) })
+}
+
+/// 物理删除 `[lo, hi)`（DD-096）。返回 JSON 统计，用 [`ebony_bytes_free`] 归还。
+///
+/// 只读库返回 `EBONY_ERR_READ_ONLY`；超过 `drop_range_max_bytes` 返回
+/// `EBONY_ERR_STALLED`（可重试，或分批）。
+///
+/// # Safety
+///
+/// `lo`/`hi` 各指向至少 `*_len` 个可读字节（长度为 0 时可为 null）；`db` 有效；
+/// `out_json`/`out_len` 可写；`err` 可为 null。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_drop_range(
+    db: *mut EbonyDb,
+    lo: *const u8,
+    lo_len: usize,
+    hi: *const u8,
+    hi_len: usize,
+    out_json: *mut *mut u8,
+    out_len: *mut usize,
+    err: *mut EbonyError,
+) -> c_int {
+    let r = guard(err, || {
+        let lo = byte_slice(lo, lo_len, "lo")?;
+        let hi = byte_slice(hi, hi_len, "hi")?;
+        // SAFETY: 调用方契约保证 `db` 有效（null 会被拒绝）。
+        let h = unsafe { db_ref(db)? };
+        let json = drop_range_json(&h.db.drop_range(lo, hi)?);
+        let (p, len) = into_raw_bytes(json.into_bytes());
+        // SAFETY: 调用方契约保证出参可写。
+        unsafe {
+            *out_json = p;
+            *out_len = len;
+        }
+        Ok(())
+    });
+    match r {
+        Ok(()) => 0,
+        Err(c) => c,
+    }
+}
+
+/// 物理删除某前缀下的所有键（DD-096）。
+///
+/// # Safety
+///
+/// 同 [`ebony_drop_range`]（`prefix`/`prefix_len` 替代 `lo`/`hi`）。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_drop_prefix(
+    db: *mut EbonyDb,
+    prefix: *const u8,
+    prefix_len: usize,
+    out_json: *mut *mut u8,
+    out_len: *mut usize,
+    err: *mut EbonyError,
+) -> c_int {
+    let r = guard(err, || {
+        let prefix = byte_slice(prefix, prefix_len, "prefix")?;
+        // SAFETY: 调用方契约保证 `db` 有效（null 会被拒绝）。
+        let h = unsafe { db_ref(db)? };
+        let json = drop_range_json(&h.db.drop_prefix(prefix)?);
+        let (p, len) = into_raw_bytes(json.into_bytes());
+        // SAFETY: 调用方契约保证出参可写。
+        unsafe {
+            *out_json = p;
+            *out_len = len;
+        }
+        Ok(())
+    });
+    match r {
+        Ok(()) => 0,
+        Err(c) => c,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 备份 / 恢复（M2，DD-106）
+// ---------------------------------------------------------------------------
+
+/// 备份输出回调：把 `buf` 全部写出。返回 0 表示成功，非 0 表示失败（中止备份）。
+pub type EbonyWriteCb = Option<unsafe extern "C" fn(*mut c_void, *const u8, usize) -> c_int>;
+
+/// 恢复输入回调：读至多 `len` 字节到 `buf`。
+/// 返回 >0 = 读到的字节数；0 = EOF；<0 = 出错（中止恢复）。
+pub type EbonyReadCb = Option<unsafe extern "C" fn(*mut c_void, *mut u8, usize) -> i64>;
+
+struct CbWriter {
+    cb: EbonyWriteCb,
+    ctx: *mut c_void,
+}
+
+impl std::io::Write for CbWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let Some(f) = self.cb else {
+            return Err(std::io::Error::other("备份回调为 null"));
+        };
+        // SAFETY: 回调由调用方提供，契约见 ebony.h。
+        let rc = unsafe { f(self.ctx, buf.as_ptr(), buf.len()) };
+        if rc == 0 {
+            Ok(buf.len())
+        } else {
+            Err(std::io::Error::other(format!("备份回调返回 {rc}")))
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct CbReader {
+    cb: EbonyReadCb,
+    ctx: *mut c_void,
+}
+
+impl std::io::Read for CbReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let Some(f) = self.cb else {
+            return Ok(0);
+        };
+        // SAFETY: 回调由调用方提供，契约见 ebony.h。
+        let n = unsafe { f(self.ctx, buf.as_mut_ptr(), buf.len()) };
+        if n < 0 {
+            Err(std::io::Error::other(format!("恢复回调返回 {n}")))
+        } else {
+            Ok((n as usize).min(buf.len()))
+        }
+    }
+}
+
+/// 把 C 侧路径字节串转成 `PathBuf`（必须是合法 UTF-8）。
+fn path_arg(p: *const u8, len: usize, what: &str) -> Result<PathBuf, Error> {
+    let b = if len == 0 {
+        return Err(Error::InvalidOptions(format!("{what} 为空")));
+    } else {
+        // SAFETY: 调用方契约保证 `p` 至少 `len` 字节可读。
+        unsafe { std::slice::from_raw_parts(p, len) }
+    };
+    let s = std::str::from_utf8(b)
+        .map_err(|_| Error::InvalidOptions(format!("{what} 不是合法 UTF-8")))?;
+    Ok(PathBuf::from(s))
+}
+
+/// 目录式备份到 `dst`（产物 `dst/ebony-<seqno>/`，可直接 open）。
+///
+/// # Safety
+///
+/// `db` 有效；`dst` 指向 `dst_len` 字节的可读路径；`err` 可为 null。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_backup(
+    db: *mut EbonyDb,
+    dst: *const u8,
+    dst_len: usize,
+    err: *mut EbonyError,
+) -> c_int {
+    let r = guard(err, || {
+        let dst = path_arg(dst, dst_len, "dst")?;
+        // SAFETY: 调用方契约保证 `db` 有效（null 会被拒绝）。
+        let h = unsafe { db_ref(db)? };
+        h.db.backup_to(&dst)?;
+        Ok(())
+    });
+    match r {
+        Ok(()) => 0,
+        Err(c) => c,
+    }
+}
+
+/// 流式备份：`EBONY-BACKUP v1` 容器通过 `cb` 写出。
+///
+/// # Safety
+///
+/// `db` 有效；`cb` 与 `ctx` 的契约由调用方保证；`err` 可为 null。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_backup_stream(
+    db: *mut EbonyDb,
+    cb: EbonyWriteCb,
+    ctx: *mut c_void,
+    err: *mut EbonyError,
+) -> c_int {
+    let r = guard(err, || {
+        if cb.is_none() {
+            return Err(Error::InvalidOptions("备份回调为 null".into()));
+        }
+        // SAFETY: 调用方契约保证 `db` 有效（null 会被拒绝）。
+        let h = unsafe { db_ref(db)? };
+        let mut w = CbWriter { cb, ctx };
+        h.db.backup_to_writer(&mut w)?;
+        Ok(())
+    });
+    match r {
+        Ok(()) => 0,
+        Err(c) => c,
+    }
+}
+
+/// 从目录式备份 `src` 恢复到 `dst`（`dst` 必须不存在或为空目录）。
+///
+/// # Safety
+///
+/// `src`/`dst` 各自指向 `*_len` 字节的可读路径；`err` 可为 null。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_restore(
+    src: *const u8,
+    src_len: usize,
+    dst: *const u8,
+    dst_len: usize,
+    err: *mut EbonyError,
+) -> c_int {
+    let r = guard(err, || {
+        let src = path_arg(src, src_len, "src")?;
+        let dst = path_arg(dst, dst_len, "dst")?;
+        let io = crate::io::SyncIo::new();
+        crate::backup::restore_from_dir(&io, &src, &dst)?;
+        Ok(())
+    });
+    match r {
+        Ok(()) => 0,
+        Err(c) => c,
+    }
+}
+
+/// 从流式备份恢复到 `dst`（容器由 `cb` 逐段提供）。
+///
+/// # Safety
+///
+/// `cb`/`ctx` 的契约由调用方保证；`dst` 指向 `dst_len` 字节的可读路径。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_restore_stream(
+    cb: EbonyReadCb,
+    ctx: *mut c_void,
+    dst: *const u8,
+    dst_len: usize,
+    err: *mut EbonyError,
+) -> c_int {
+    let r = guard(err, || {
+        if cb.is_none() {
+            return Err(Error::InvalidOptions("恢复回调为 null".into()));
+        }
+        let dst = path_arg(dst, dst_len, "dst")?;
+        let io = crate::io::SyncIo::new();
+        let mut reader = CbReader { cb, ctx };
+        crate::backup::restore_from_reader(&io, &mut reader, &dst)?;
+        Ok(())
+    });
+    match r {
+        Ok(()) => 0,
+        Err(c) => c,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 快照（M0.4：当前视图，不含时间点读）
+// ---------------------------------------------------------------------------
+
+/// 创建快照：冻结当前 Version 与 memtable 身份（DD-083）。
+///
+/// # Safety
+///
+/// `db` 有效；`err` 可为 null。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_snapshot_new(
+    db: *const EbonyDb,
+    err: *mut EbonyError,
+) -> *mut EbonySnapshot {
+    let r = guard(err, || {
+        if db.is_null() {
+            return Err(Error::InvalidOptions("db 句柄为 null".into()));
+        }
+        // SAFETY: 上面已判非空。
+        let h = unsafe { &*db };
+        Ok(Box::into_raw(Box::new(EbonySnapshot {
+            db,
+            snap: h.db.scan_snapshot(),
+        })))
+    });
+    match r {
+        Ok(p) => p,
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+/// 快照上的点查。命中时 `*out_value` 非空，需用 [`ebony_bytes_free`] 归还。
+///
+/// 实现上借用扫描路径（区间 `[key, key||0x00)` 恰好只含该 key），因此与
+/// `ebony_snapshot_cursor_new` 完全同一份可见性规则。
+///
+/// # Safety
+///
+/// `snap` 有效（其 `db` 仍有效）；`err` 可为 null。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_snapshot_get(
+    snap: *const EbonySnapshot,
+    key: *const u8,
+    key_len: usize,
+    out_value: *mut *mut u8,
+    out_len: *mut usize,
+    err: *mut EbonyError,
+) -> c_int {
+    let r = guard(err, || {
+        if snap.is_null() {
+            return Err(Error::InvalidOptions("snapshot 句柄为 null".into()));
+        }
+        // SAFETY: 调用方契约保证 `snap` 有效。
+        let s = unsafe { &*snap };
+        // SAFETY: 调用方契约保证 `key` 可读。
+        let k = unsafe { std::slice::from_raw_parts(key, key_len) };
+        let mut hi = Vec::with_capacity(k.len() + 1);
+        hi.extend_from_slice(k);
+        hi.push(0);
+        // SAFETY: 快照创建时保证 `db` 有效，且文档要求 snapshot 先于 db 释放。
+        let h = unsafe { &*s.db };
+        let (rows, _) = h.db.scan_page_with(&s.snap, Some(k), None, Some(&hi), 1)?;
+        // SAFETY: 调用方契约保证出参可写。
+        unsafe {
+            match rows.into_iter().next() {
+                Some((_, v)) => {
+                    let (p, len) = into_raw_bytes(v);
+                    *out_value = p;
+                    *out_len = len;
+                }
+                None => {
+                    *out_value = ptr::null_mut();
+                    *out_len = 0;
+                }
+            }
+        }
+        Ok(())
+    });
+    match r {
+        Ok(()) => 0,
+        Err(c) => c,
+    }
+}
+
+/// 快照上的批量点查（`out` 的契约与 [`ebony_multi_get`] 相同）。
+///
+/// # Safety
+///
+/// 同 [`ebony_snapshot_get`]；`keys`/`out` 各 `n` 个元素。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_snapshot_multi_get(
+    snap: *const EbonySnapshot,
+    keys: *const EbonySlice,
+    n: usize,
+    out: *mut EbonyKv,
+    err: *mut EbonyError,
+) -> c_int {
+    let r = guard(err, || {
+        if snap.is_null() {
+            return Err(Error::InvalidOptions("snapshot 句柄为 null".into()));
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        // SAFETY: 调用方契约保证 `keys`/`out` 各有 `n` 个元素。
+        let ks = unsafe { std::slice::from_raw_parts(keys, n) };
+        // SAFETY: 同上。
+        let os = unsafe { std::slice::from_raw_parts_mut(out, n) };
+        // SAFETY: 快照创建时保证 `db` 有效。
+        let s = unsafe { &*snap };
+        // SAFETY: 同上。
+        let h = unsafe { &*s.db };
+        for (i, ksl) in ks.iter().enumerate() {
+            // SAFETY: 调用方契约保证每个 slice 可读。
+            let k = unsafe { slice_ref(ksl) };
+            let mut hi = Vec::with_capacity(k.len() + 1);
+            hi.extend_from_slice(k);
+            hi.push(0);
+            let (rows, _) = h.db.scan_page_with(&s.snap, Some(k), None, Some(&hi), 1)?;
+            os[i].key = ptr::null_mut();
+            os[i].key_len = 0;
+            match rows.into_iter().next() {
+                Some((_, v)) => {
+                    let (p, len) = into_raw_bytes(v);
+                    os[i].value = p;
+                    os[i].value_len = len;
+                }
+                None => {
+                    os[i].value = ptr::null_mut();
+                    os[i].value_len = 0;
+                }
+            }
+        }
+        Ok(())
+    });
+    match r {
+        Ok(()) => 0,
+        Err(c) => c,
+    }
+}
+
+/// 在快照上建游标（`lo` 含、`hi` 不含）。
+///
+/// # Safety
+///
+/// 同 [`ebony_cursor_new`]；`snap` 有效。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_snapshot_cursor_new(
+    snap: *const EbonySnapshot,
+    lo: *const u8,
+    lo_len: usize,
+    hi: *const u8,
+    hi_len: usize,
+    err: *mut EbonyError,
+) -> *mut EbonyCursor {
+    let r = guard(err, || {
+        if snap.is_null() {
+            return Err(Error::InvalidOptions("snapshot 句柄为 null".into()));
+        }
+        // SAFETY: 调用方契约保证 `snap` 有效。
+        let s = unsafe { &*snap };
+        // SAFETY: 调用方契约保证指针可读（长度为 0 时允许 null）。
+        let lo_v = unsafe {
+            if lo_len == 0 {
+                None
+            } else {
+                Some(std::slice::from_raw_parts(lo, lo_len).to_vec())
+            }
+        };
+        // SAFETY: 同上。
+        let hi_v = unsafe {
+            if hi_len == 0 {
+                None
+            } else {
+                Some(std::slice::from_raw_parts(hi, hi_len).to_vec())
+            }
+        };
+        Ok(Box::into_raw(Box::new(EbonyCursor {
+            db: s.db,
+            snapshot: s.snap.clone(),
+            lo: lo_v,
+            hi: hi_v,
+            after: None,
+            at: None,
+            reverse: false,
+            done: false,
+        })))
+    });
+    match r {
+        Ok(p) => p,
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+/// 归还快照句柄。**必须先于 `ebony_db_free`**。
+///
+/// # Safety
+///
+/// `snap` 必须来自 [`ebony_snapshot_new`]，且只能归还一次。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_snapshot_free(snap: *mut EbonySnapshot) {
+    if snap.is_null() {
+        return;
+    }
+    // SAFETY: 调用方契约保证来自 `Box::into_raw` 且只归还一次。
+    drop(unsafe { Box::from_raw(snap) });
+}
+
+// ---------------------------------------------------------------------------
+// 自增序列（M4，DD-109）
+// ---------------------------------------------------------------------------
+
+/// 取序列 `name` 的下一个值（`当前值 + step`）。
+///
+/// 序列就是保留前缀 `\x00ebony/seq/` 下的普通 key ⇒ WAL / flush / 备份语义
+/// 与普通写完全一致。`step` 传 0 只读不写。`*out_value` 由调用方分配。
+///
+/// # Safety
+///
+/// `name` 必须指向至少 `name_len` 个可读字节；`out_value`/`err` 可为 null。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_sequence_next(
+    db: *mut EbonyDb,
+    name: *const u8,
+    name_len: usize,
+    step: u64,
+    out_value: *mut u64,
+    err: *mut EbonyError,
+) -> c_int {
+    let r = guard(err, || {
+        let name = byte_slice(name, name_len, "name")?;
+        // SAFETY: 调用方契约保证 `db` 有效（null 会被拒绝）。
+        let h = unsafe { db_ref(db)? };
+        let v = h.db.next_sequence(name, step)?;
+        if !out_value.is_null() {
+            // SAFETY: 调用方契约保证出参可写。
+            unsafe { *out_value = v };
+        }
+        Ok(())
+    });
+    match r {
+        Ok(()) => 0,
+        Err(c) => c,
+    }
+}
+
+/// 把序列设为 `value`（迁移/回滚用）。
+///
+/// # Safety
+///
+/// 同 [`ebony_sequence_next`]。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_sequence_set(
+    db: *mut EbonyDb,
+    name: *const u8,
+    name_len: usize,
+    value: u64,
+    err: *mut EbonyError,
+) -> c_int {
+    let r = guard(err, || {
+        let name = byte_slice(name, name_len, "name")?;
+        // SAFETY: 调用方契约保证 `db` 有效（null 会被拒绝）。
+        let h = unsafe { db_ref(db)? };
+        h.db.set_sequence(name, value)?;
+        Ok(())
+    });
+    match r {
+        Ok(()) => 0,
+        Err(c) => c,
+    }
+}
+
+/// 读序列当前值（不存在写 0）。
+///
+/// # Safety
+///
+/// 同 [`ebony_sequence_next`]。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_sequence_get(
+    db: *mut EbonyDb,
+    name: *const u8,
+    name_len: usize,
+    out_value: *mut u64,
+    err: *mut EbonyError,
+) -> c_int {
+    let r = guard(err, || {
+        let name = byte_slice(name, name_len, "name")?;
+        // SAFETY: 调用方契约保证 `db` 有效（null 会被拒绝）。
+        let h = unsafe { db_ref(db)? };
+        let v = h.db.get_sequence(name)?;
+        if !out_value.is_null() {
+            // SAFETY: 调用方契约保证出参可写。
+            unsafe { *out_value = v };
+        }
+        Ok(())
+    });
+    match r {
+        Ok(()) => 0,
+        Err(c) => c,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 命名空间（M4，DD-109）
+// ---------------------------------------------------------------------------
+//
+// 命名空间数据 key 的首字节是保留字节 `0x01`，公开写接口（`ebony_put` 等）
+// 会拒绝它 ⇒ 绑定侧无法自己拼 key 写入，必须走这三个符号。读路径不校验保留
+// 字节，所以点查 / 游标可以直接用 `ebony_namespace_open` 返回的前缀拼 key。
+
+/// 打开（不存在则创建）命名空间，并通过 `out_prefix` 返回数据 key 前缀
+/// （`[0x01][name_len][name]`，用 `ebony_bytes_free` 归还）。
+///
+/// 绑定侧拿到前缀后：读 = `ebony_get(prefix || key)`、扫 = 游标区间
+/// `[prefix, prefix_upper)`（`prefix_upper` 由绑定侧按"末字节 +1"计算）；
+/// 写 / 删必须用 [`ebony_namespace_put`] / [`ebony_namespace_delete`]。
+///
+/// 名字为空或超过 255 字节返回 `EBONY_ERR_INVALID_OPTIONS`。
+///
+/// # Safety
+///
+/// `name` 必须指向至少 `name_len` 个可读字节；`out_prefix`/`out_len`/`err` 可为 null。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_namespace_open(
+    db: *mut EbonyDb,
+    name: *const u8,
+    name_len: usize,
+    out_prefix: *mut *mut u8,
+    out_len: *mut usize,
+    err: *mut EbonyError,
+) -> c_int {
+    let r = guard(err, || {
+        let name = byte_slice(name, name_len, "name")?;
+        // SAFETY: 调用方契约保证 `db` 有效（null 会被拒绝）。
+        let h = unsafe { db_ref(db)? };
+        let ns = crate::namespace::Namespace::open(&h.db, name)?;
+        if !out_prefix.is_null() {
+            let (p, len) = into_raw_bytes(ns.prefix().to_vec());
+            // SAFETY: 调用方契约保证出参可写。
+            unsafe {
+                *out_prefix = p;
+                if !out_len.is_null() {
+                    *out_len = len;
+                }
+            }
+        }
+        Ok(())
+    });
+    match r {
+        Ok(()) => 0,
+        Err(c) => c,
+    }
+}
+
+/// 在命名空间里写一个键值（内部写入口，跳过保留前缀校验）。
+///
+/// # Safety
+///
+/// `name`/`key`/`value` 必须指向至少各自长度个可读字节；`err` 可为 null。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_namespace_put(
+    db: *mut EbonyDb,
+    name: *const u8,
+    name_len: usize,
+    key: *const u8,
+    key_len: usize,
+    value: *const u8,
+    value_len: usize,
+    err: *mut EbonyError,
+) -> c_int {
+    let r = guard(err, || {
+        let name = byte_slice(name, name_len, "name")?;
+        let key = byte_slice(key, key_len, "key")?;
+        let value = byte_slice(value, value_len, "value")?;
+        // SAFETY: 调用方契约保证 `db` 有效（null 会被拒绝）。
+        let h = unsafe { db_ref(db)? };
+        let mut k = crate::namespace::data_prefix(name)?;
+        k.extend_from_slice(key);
+        h.db.put_internal(&k, value)?;
+        Ok(())
+    });
+    match r {
+        Ok(()) => 0,
+        Err(c) => c,
+    }
+}
+
+/// 在命名空间里删一个键（不存在也成功）。
+///
+/// # Safety
+///
+/// 同 [`ebony_namespace_put`]。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_namespace_delete(
+    db: *mut EbonyDb,
+    name: *const u8,
+    name_len: usize,
+    key: *const u8,
+    key_len: usize,
+    err: *mut EbonyError,
+) -> c_int {
+    let r = guard(err, || {
+        let name = byte_slice(name, name_len, "name")?;
+        let key = byte_slice(key, key_len, "key")?;
+        // SAFETY: 调用方契约保证 `db` 有效（null 会被拒绝）。
+        let h = unsafe { db_ref(db)? };
+        let mut k = crate::namespace::data_prefix(name)?;
+        k.extend_from_slice(key);
+        h.db.delete_internal(&k)?;
+        Ok(())
+    });
+    match r {
+        Ok(()) => 0,
+        Err(c) => c,
+    }
+}
+
+/// 物理删除整个命名空间（数据 `drop_prefix` + 删元数据），返回统计 JSON
+/// （字段同 [`ebony_drop_prefix`]，用 `ebony_bytes_free` 归还）。
+///
+/// # Safety
+///
+/// `name` 必须指向至少 `name_len` 个可读字节；`out_json`/`out_len`/`err` 可为 null。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_namespace_drop(
+    db: *mut EbonyDb,
+    name: *const u8,
+    name_len: usize,
+    out_json: *mut *mut u8,
+    out_len: *mut usize,
+    err: *mut EbonyError,
+) -> c_int {
+    let r = guard(err, || {
+        let name = byte_slice(name, name_len, "name")?;
+        // SAFETY: 调用方契约保证 `db` 有效（null 会被拒绝）。
+        let h = unsafe { db_ref(db)? };
+        let prefix = crate::namespace::data_prefix(name)?;
+        let out = h.db.drop_prefix(&prefix)?;
+        h.db.delete_internal(&crate::namespace::meta_key(name)?)?;
+        let json = drop_range_json(&out);
+        if !out_json.is_null() {
+            let (p, len) = into_raw_bytes(json.into_bytes());
+            // SAFETY: 调用方契约保证出参可写。
+            unsafe {
+                *out_json = p;
+                if !out_len.is_null() {
+                    *out_len = len;
+                }
+            }
+        }
+        Ok(())
     });
     match r {
         Ok(()) => 0,
@@ -818,5 +2518,103 @@ mod tests {
         assert_eq!(err2.code, ErrorCode::InvalidOptions.as_i32());
         // SAFETY: 同上。
         unsafe { ebony_error_free(&mut err2) };
+    }
+
+    #[test]
+    fn options_handle_roundtrip_and_stats() {
+        let dir = std::env::temp_dir().join(format!("ebony-capi-opts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut err = EbonyError {
+            code: 0,
+            message: ptr::null_mut(),
+        };
+        // SAFETY: 全部指针来自本模块的分配函数，按契约成对使用。
+        unsafe {
+            let o = ebony_options_new();
+            assert!(!o.is_null());
+            assert_eq!(
+                ebony_options_set_u64(o, EBONY_OPT_SYNC_WRITES, 1, &mut err),
+                0
+            );
+            assert_eq!(
+                ebony_options_set_u64(o, EBONY_OPT_WRITE_BUFFER_BYTES, 1 << 20, &mut err),
+                0
+            );
+            // 未知字段必须被拒而不是静默忽略。
+            assert_eq!(
+                ebony_options_set_u64(o, 9999, 1, &mut err),
+                ErrorCode::InvalidOptions.as_i32()
+            );
+            // 浮点字段不能用 set_u64。
+            assert_eq!(
+                ebony_options_set_u64(o, EBONY_OPT_VLOG_GC_THRESHOLD, 0, &mut err),
+                ErrorCode::InvalidOptions.as_i32()
+            );
+            assert_eq!(
+                ebony_options_set_f64(o, EBONY_OPT_VLOG_GC_THRESHOLD, 0.5, &mut err),
+                0
+            );
+
+            let raw = dir.to_string_lossy().into_owned().into_bytes();
+            let db = ebony_db_open_with_options_at(o, raw.as_ptr(), raw.len(), &mut err);
+            assert!(!db.is_null(), "打开失败，code={}", err.code);
+
+            let (k, v) = (&b"k"[..], &b"v"[..]);
+            assert_eq!(
+                ebony_put(db, k.as_ptr(), k.len(), v.as_ptr(), v.len(), &mut err),
+                0
+            );
+
+            let mut json: *mut u8 = ptr::null_mut();
+            let mut len = 0usize;
+            assert_eq!(ebony_stats(db, &mut json, &mut len, &mut err), 0);
+            let s = String::from_utf8_lossy(std::slice::from_raw_parts(json, len)).into_owned();
+            ebony_bytes_free(json, len);
+            assert!(s.contains("\"level_files\""), "{s}");
+            assert!(s.contains("\"metrics\""), "{s}");
+
+            let mut vj: *mut u8 = ptr::null_mut();
+            let mut vlen = 0usize;
+            assert_eq!(ebony_verify(db, &mut vj, &mut vlen, &mut err), 0);
+            let vs = String::from_utf8_lossy(std::slice::from_raw_parts(vj, vlen)).into_owned();
+            ebony_bytes_free(vj, vlen);
+            assert!(vs.starts_with("{\"schema\":1,\"ok\":true"), "{vs}");
+
+            // 快照点查：读到刚写入的值，且释放路径成对。
+            let snap = ebony_snapshot_new(db, &mut err);
+            assert!(!snap.is_null());
+            let mut out: *mut u8 = ptr::null_mut();
+            let mut olen = 0usize;
+            assert_eq!(
+                ebony_snapshot_get(snap, k.as_ptr(), k.len(), &mut out, &mut olen, &mut err),
+                0
+            );
+            assert_eq!(std::slice::from_raw_parts(out, olen), b"v");
+            ebony_bytes_free(out, olen);
+            ebony_snapshot_free(snap);
+
+            ebony_bytes_free(ptr::null_mut(), 0);
+            ebony_db_free(db, &mut err);
+            ebony_options_free(o);
+            ebony_error_free(&mut err);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn null_options_handle_is_rejected() {
+        let mut err = EbonyError {
+            code: 0,
+            message: ptr::null_mut(),
+        };
+        // SAFETY: 传 null 句柄，函数内部会拒绝（这是被测行为）。
+        unsafe {
+            let rc = ebony_options_set_u64(ptr::null_mut(), EBONY_OPT_SYNC_WRITES, 1, &mut err);
+            assert_eq!(rc, ErrorCode::InvalidOptions.as_i32());
+            ebony_error_free(&mut err);
+            let db =
+                ebony_db_open_with_options_at(ptr::null(), b"/tmp".as_ptr(), 4, ptr::null_mut());
+            assert!(db.is_null());
+        }
     }
 }

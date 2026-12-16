@@ -100,7 +100,7 @@ db.close()?;
 | `block_bytes` | 16KB | SST 数据块大小，必须是 4KB 倍数 |
 | `bloom_bits_per_key` | 10 | bloom 位数/键（约 1% 假阳率） |
 | `inline_max_bytes` | 512 | 不超过该长度的 value 内联进 LSM，超过走 vLog |
-| `vlog_enabled` | `false` | 是否启用 KV 分离（见 §3） |
+| `vlog_enabled` | `true` | 按值大小自动分离：> `inline_max_bytes` 的 value 走 vLog（见 §3） |
 | `target_file_bytes` | 32MB | 输出文件目标大小，超过在 key 边界切分 |
 | `compaction_enabled` | `true` | 是否在写路径上同步触发 compaction（DD-032） |
 | `table_cache_open_files` | 1024 | table cache 的 fd 上限（DD-016） |
@@ -140,13 +140,19 @@ db.close()?;
 
 ---
 
-## 3. 什么时候开 KV 分离（`vlog_enabled`）
+## 3. KV 分离（`vlog_enabled`，默认开）
+
+**默认就是按值大小自动选择**：`≤ inline_max_bytes`（512B）的值内联，超过的落到 vLog
+段、LSM 里只留 16B `ValueRef`。所以只有"值在 512B~1KB 之间、又想内联"这类场景才需要动它：
+调大 `inline_max_bytes` 即可，不必整个关掉。
 
 | 负载 | 建议 | 理由 |
 |---|---|---|
-| value < 1KB | **关** | 内联省一次随机读，vLog 反而增加 RA |
-| value 4KB 左右 | 开 | 写放大显著下降（LSM 只搬 16B 引用） |
-| value > 64KB | 必开 | 不开会把 SST 撑爆、compaction 巨慢 |
+| value < 512B | 默认（自动内联） | 分离对它们不生效 |
+| value 512B ~ 1KB | 调大 `inline_max_bytes`，或 `vlog_enabled=false` | 内联省一次随机读 |
+| value 4KB 左右 | 默认 | 写放大显著下降（LSM 只搬 16B 引用） |
+| value > 64KB | 默认 | 不分离会把 SST 撑爆、compaction 巨慢 |
+| `sync_writes=true` 且写入密集 | 按需关 | vLog 要先 fsync 段、再 fsync WAL，fsync 次数翻倍（4KB 批写 44k → 27k ops/s） |
 
 开启后：
 

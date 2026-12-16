@@ -1,0 +1,148 @@
+# survey engine=ebony vsize=100 n=100000 extra=10000 batch=256 reps=3 dir=/root/bench/data/sv
+# engine	vsize	workload	ops	ops_per_s	p50_us	p99_us	disk_mb	rss_mb	cv_pct
+ebony	100	write	100000	1119002	0.0	0.0	18.9	93.7	22.1
+ebony	100	reverse_scan	100000	1629289	0.0	0.0	18.9	93.7	8.0
+ebony	100	ttl_put	10000	476247	0.0	0.0	18.9	93.7	27.3
+ebony	100	ttl_get	10000	1289408	0.0	0.0	18.9	93.7	26.2
+ebony	100	ttl_expire_check	10000	23475	0.0	0.0	18.9	93.7	0.1
+ebony	100	seq_next	10000	857192	0.0	0.0	18.9	93.7	21.1
+ebony	100	ns_put	10000	425191	0.0	0.0	18.9	93.7	8.4
+ebony	100	ns_scan	10000	2082832	0.0	0.0	18.9	93.7	22.3
+ebony	100	subscribe_write	10000	711434	0.0	0.0	18.9	93.7	1.5
+ebony	100	backup	19849730	323597856	0.0	0.0	18.9	93.7	3.4
+ebony	100	restore	19849730	1145328927	0.0	0.0	18.9	93.7	1.0
+ebony	100	readonly_get	100000	533042	1.0	4.0	18.9	93.7	10.1
+ebony	100	mem_write	100000	1486031	0.0	0.0	18.9	93.7	6.0
+ebony	100	mem_get	100000	789392	0.0	0.0	18.9	93.7	10.1
+ebony	100	mem_scan	100000	2851301	0.0	0.0	18.9	93.7	12.6
+ebony	100	drop_prefix	10000	126821	0.0	0.0	18.9	93.7	7.6
+ebony	100	drop_range	10000	159329	0.0	0.0	18.9	93.7	16.6
+# survey engine=ebony-vlog vsize=100 n=100000 extra=10000 batch=256 reps=3 dir=/root/bench/data/sv
+# engine	vsize	workload	ops	ops_per_s	p50_us	p99_us	disk_mb	rss_mb	cv_pct
+ebony-vlog	100	write	100000	1276277	0.0	0.0	18.9	120.4	1.5
+ebony-vlog	100	reverse_scan	100000	1926616	0.0	0.0	18.9	120.4	20.1
+ebony-vlog	100	ttl_put	10000	664699	0.0	0.0	18.9	120.4	4.2
+ebony-vlog	100	ttl_get	10000	1282123	0.0	0.0	18.9	120.4	3.8
+ebony-vlog	100	ttl_expire_check	10000	23492	0.0	0.0	18.9	120.4	0.2
+ebony-vlog	100	seq_next	10000	820850	0.0	0.0	18.9	120.4	3.0
+ebony-vlog	100	ns_put	10000	409075	0.0	0.0	18.9	120.4	12.1
+ebony-vlog	100	ns_scan	10000	2251330	0.0	0.0	18.9	120.4	17.1
+ebony-vlog	100	subscribe_write	10000	907455	0.0	0.0	18.9	120.4	1.9
+ebony-vlog	100	backup	19849730	327605885	0.0	0.0	18.9	120.4	7.2
+ebony-vlog	100	restore	19849730	1056008865	0.0	0.0	18.9	120.4	10.4
+ebony-vlog	100	readonly_get	100000	393317	2.0	5.0	18.9	120.4	11.3
+ebony-vlog	100	mem_write	100000	1440773	0.0	0.0	18.9	120.4	3.9
+ebony-vlog	100	mem_get	100000	796842	0.0	0.0	18.9	120.4	2.5
+ebony-vlog	100	mem_scan	100000	3328211	0.0	0.0	18.9	120.4	18.0
+ebony-vlog	100	drop_prefix	10000	130683	0.0	0.0	18.9	120.4	16.0
+ebony-vlog	100	drop_range	10000	172739	0.0	0.0	18.9	120.4	12.8
+# survey engine=bbolt vsize=100 n=100000 extra=10000 batch=256 reps=3 dir=/root/bench/data/sv
+# engine	vsize	workload	ops	ops_per_s	p50_us	p99_us	disk_mb	rss_mb	cv_pct
+bbolt	100	write	100000	912099	0.0	0.0	32.1	35.9	13.6
+bbolt	100	reverse_scan	100000	9159693	0.0	0.0	32.1	35.9	6.8
+bbolt	100	ttl_put	n/a	n/a	n/a	n/a	32.1	35.9	n/a
+bbolt	100	seq_next	10000	83563	0.0	0.0	32.1	35.9	8.3
+bbolt	100	ns_put	10000	50512	0.0	0.0	32.1	35.9	9.0
+bbolt	100	ns_scan	10000	20290149	0.0	0.0	32.1	35.9	13.0
+bbolt	100	subscribe_write	n/a	n/a	n/a	n/a	32.1	35.9	n/a
+bbolt	100	backup	30322688	2440546766	0.0	0.0	32.1	35.9	13.6
+bbolt	100	restore	30322688	1789330868	0.0	0.0	32.1	35.9	25.7
+bbolt	100	readonly_get	100000	648371	1.0	4.0	32.1	35.9	4.4
+bbolt	100	mem_write	n/a	n/a	n/a	n/a	32.1	35.9	n/a
+bbolt	100	mem_get	n/a	n/a	n/a	n/a	32.1	35.9	n/a
+bbolt	100	mem_scan	n/a	n/a	n/a	n/a	32.1	35.9	n/a
+bbolt	100	drop_prefix	10000	2568705	0.0	0.0	32.1	35.9	45.3
+bbolt	100	drop_range	10000	5062322	0.0	0.0	32.1	35.9	24.3
+# survey engine=badger vsize=100 n=100000 extra=10000 batch=256 reps=3 dir=/root/bench/data/sv
+# engine	vsize	workload	ops	ops_per_s	p50_us	p99_us	disk_mb	rss_mb	cv_pct
+badger	100	write	100000	709674	0.0	0.0	17.8	270.1	12.8
+badger	100	reverse_scan	100000	1272466	0.0	0.0	17.8	270.1	2.6
+badger	100	ttl_put	10000	123789	0.0	0.0	17.8	270.1	9.0
+badger	100	ttl_get	10000	511848	0.0	0.0	17.8	270.1	17.6
+badger	100	ttl_expire_check	10000	19226	0.0	0.0	17.8	270.1	1.5
+badger	100	seq_next	10000	118386	0.0	0.0	17.8	270.1	13.1
+badger	100	ns_put	10000	130742	0.0	0.0	17.8	270.1	11.7
+badger	100	ns_scan	10000	1555780	0.0	0.0	17.8	270.1	13.5
+badger	100	subscribe_write	10000	216432	0.0	0.0	17.8	270.1	8.9
+badger	100	backup	16289194	129085239	0.0	0.0	17.8	270.1	17.2
+badger	100	restore	16289194	64268474	0.0	0.0	17.8	270.1	5.2
+badger	100	readonly_get	100000	248185	3.0	10.0	17.8	270.1	2.8
+badger	100	mem_write	100000	1200283	0.0	0.0	17.8	270.1	7.2
+badger	100	mem_get	100000	413755	0.0	0.0	17.8	270.1	10.8
+badger	100	mem_scan	100000	1573463	0.0	0.0	17.8	270.1	9.1
+badger	100	drop_prefix	10000	121471	0.0	0.0	17.8	270.1	33.8
+badger	100	drop_range	n/a	n/a	n/a	n/a	17.8	270.1	n/a
+# survey engine=ebony vsize=4096 n=100000 extra=10000 batch=256 reps=3 dir=/root/bench/data/sv
+# engine	vsize	workload	ops	ops_per_s	p50_us	p99_us	disk_mb	rss_mb	cv_pct
+ebony	4096	write	100000	98582	0.0	0.0	626.0	1001.5	17.6
+ebony	4096	reverse_scan	100000	199480	0.0	0.0	626.0	1001.5	1.8
+ebony	4096	ttl_put	10000	205577	0.0	0.0	626.0	1001.5	9.9
+ebony	4096	ttl_get	10000	313140	0.0	0.0	626.0	1001.5	21.4
+ebony	4096	ttl_expire_check	10000	17718	0.0	0.0	626.0	1001.5	1.3
+ebony	4096	seq_next	10000	836065	0.0	0.0	626.0	1001.5	10.0
+ebony	4096	ns_put	10000	1721	0.0	0.0	626.0	1001.5	5.7
+ebony	4096	ns_scan	10000	234677	0.0	0.0	626.0	1001.5	14.9
+ebony	4096	subscribe_write	10000	176143	0.0	0.0	626.0	1001.5	16.1
+ebony	4096	backup	656457146	953843800	0.0	0.0	626.0	1001.5	11.8
+ebony	4096	restore	656457146	1232031105	0.0	0.0	626.0	1001.5	2.5
+ebony	4096	readonly_get	100000	189545	4.0	14.0	626.0	1001.5	11.9
+ebony	4096	mem_write	100000	94587	0.0	0.0	626.0	1001.5	12.6
+ebony	4096	mem_get	100000	180326	0.0	0.0	626.0	1001.5	13.7
+ebony	4096	mem_scan	100000	244298	0.0	0.0	626.0	1001.5	15.4
+ebony	4096	drop_prefix	10000	46957	0.0	0.0	626.0	1001.5	6.7
+ebony	4096	drop_range	10000	11244	0.0	0.0	626.0	1001.5	0.9
+# survey engine=ebony-vlog vsize=4096 n=100000 extra=10000 batch=256 reps=3 dir=/root/bench/data/sv
+# engine	vsize	workload	ops	ops_per_s	p50_us	p99_us	disk_mb	rss_mb	cv_pct
+ebony-vlog	4096	write	100000	184253	0.0	0.0	553.8	491.6	14.7
+ebony-vlog	4096	reverse_scan	100000	211972	0.0	0.0	553.8	491.6	12.9
+ebony-vlog	4096	ttl_put	10000	137876	0.0	0.0	553.8	491.6	14.8
+ebony-vlog	4096	ttl_get	10000	203582	0.0	0.0	553.8	491.6	8.5
+ebony-vlog	4096	ttl_expire_check	10000	19467	0.0	0.0	553.8	491.6	2.3
+ebony-vlog	4096	seq_next	10000	525986	0.0	0.0	553.8	491.6	13.9
+ebony-vlog	4096	ns_put	10000	119636	0.0	0.0	553.8	491.6	13.6
+ebony-vlog	4096	ns_scan	10000	201829	0.0	0.0	553.8	491.6	7.3
+ebony-vlog	4096	subscribe_write	10000	32082	0.0	0.0	553.8	491.6	5.8
+ebony-vlog	4096	backup	580732270	784333152	0.0	0.0	553.8	491.6	7.9
+ebony-vlog	4096	restore	580732270	1140903694	0.0	0.0	553.8	491.6	19.8
+ebony-vlog	4096	readonly_get	100000	195412	4.0	12.0	553.8	491.6	15.2
+ebony-vlog	4096	mem_write	100000	84233	0.0	0.0	553.8	491.6	16.3
+ebony-vlog	4096	mem_get	100000	161478	0.0	0.0	553.8	491.6	13.4
+ebony-vlog	4096	mem_scan	100000	233225	0.0	0.0	553.8	491.6	9.8
+ebony-vlog	4096	drop_prefix	10000	148215	0.0	0.0	553.8	491.6	4.7
+ebony-vlog	4096	drop_range	10000	235952	0.0	0.0	553.8	491.6	10.6
+# survey engine=bbolt vsize=4096 n=100000 extra=10000 batch=256 reps=3 dir=/root/bench/data/sv
+# engine	vsize	workload	ops	ops_per_s	p50_us	p99_us	disk_mb	rss_mb	cv_pct
+bbolt	4096	write	100000	102719	0.0	0.0	660.4	49.9	28.0
+bbolt	4096	reverse_scan	100000	619791	0.0	0.0	660.4	49.9	19.5
+bbolt	4096	ttl_put	n/a	n/a	n/a	n/a	660.4	49.9	n/a
+bbolt	4096	seq_next	10000	87322	0.0	0.0	660.4	49.9	8.4
+bbolt	4096	ns_put	10000	20368	0.0	0.0	660.4	49.9	17.0
+bbolt	4096	ns_scan	10000	670084	0.0	0.0	660.4	49.9	13.4
+bbolt	4096	subscribe_write	n/a	n/a	n/a	n/a	660.4	49.9	n/a
+bbolt	4096	backup	679116800	2596721884	0.0	0.0	660.4	49.9	3.7
+bbolt	4096	restore	679116800	1591298852	0.0	0.0	660.4	49.9	11.2
+bbolt	4096	readonly_get	100000	277840	2.0	11.0	660.4	49.9	5.7
+bbolt	4096	mem_write	n/a	n/a	n/a	n/a	660.4	49.9	n/a
+bbolt	4096	mem_get	n/a	n/a	n/a	n/a	660.4	49.9	n/a
+bbolt	4096	mem_scan	n/a	n/a	n/a	n/a	660.4	49.9	n/a
+bbolt	4096	drop_prefix	10000	1088318	0.0	0.0	660.4	49.9	14.5
+bbolt	4096	drop_range	10000	825062	0.0	0.0	660.4	49.9	8.6
+# survey engine=badger vsize=4096 n=100000 extra=10000 batch=256 reps=3 dir=/root/bench/data/sv
+# engine	vsize	workload	ops	ops_per_s	p50_us	p99_us	disk_mb	rss_mb	cv_pct
+badger	4096	write	100000	234179	0.0	0.0	557.0	1321.0	7.3
+badger	4096	reverse_scan	100000	670720	0.0	0.0	557.0	1321.0	4.3
+badger	4096	ttl_put	10000	62859	0.0	0.0	557.0	1321.0	1.0
+badger	4096	ttl_get	10000	415615	0.0	0.0	557.0	1321.0	12.5
+badger	4096	ttl_expire_check	10000	17337	0.0	0.0	557.0	1321.0	0.5
+badger	4096	seq_next	10000	106602	0.0	0.0	557.0	1321.0	4.2
+badger	4096	ns_put	10000	65745	0.0	0.0	557.0	1321.0	5.4
+badger	4096	ns_scan	10000	1086542	0.0	0.0	557.0	1321.0	9.0
+badger	4096	subscribe_write	10000	29156	0.0	0.0	557.0	1321.0	23.2
+badger	4096	backup	495975712	599161080	0.0	0.0	557.0	1321.0	4.3
+badger	4096	restore	495975712	538339160	0.0	0.0	557.0	1321.0	9.9
+badger	4096	readonly_get	100000	199897	4.0	12.0	557.0	1321.0	0.4
+badger	4096	mem_write	100000	395970	0.0	0.0	557.0	1321.0	8.0
+badger	4096	mem_get	100000	111591	0.0	0.0	557.0	1321.0	5.4
+badger	4096	mem_scan	100000	482454	0.0	0.0	557.0	1321.0	5.2
+badger	4096	drop_prefix	10000	191349	0.0	0.0	557.0	1321.0	39.1
+badger	4096	drop_range	n/a	n/a	n/a	n/a	557.0	1321.0	n/a

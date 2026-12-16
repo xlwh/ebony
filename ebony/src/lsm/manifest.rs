@@ -32,8 +32,15 @@ use std::path::{Path, PathBuf};
 /// manifest 文件 magic：`"EBMF"`。
 pub const MANIFEST_MAGIC: u32 = 0x4542_4D46;
 
-/// 文件格式版本。
-pub const MANIFEST_VERSION: u16 = 1;
+/// 文件格式版本（**能力序号，只增不复用**，DD-102）。
+///
+/// `1` = v1 基线；`2` = 可能出现 `RefKind::ExpireInline/ExpireVLog`（TTL，DD-095）；
+/// `3` = SST entry 逐条带 seqno（格式 v2 立项，尚未落地）。
+///
+/// 写入时恒写当前支持的最高版本；读取时接受 ≤ 自身的版本，更高版本报
+/// [`ManifestError::Unsupported`]（调用方映射成 `EBONY_ERR_FORMAT_UNSUPPORTED`），
+/// 而不是伪装成"数据损坏"。
+pub const MANIFEST_VERSION: u16 = 2;
 
 /// header 长度。
 pub const MANIFEST_HEADER: usize = 8;
@@ -50,6 +57,11 @@ pub enum ManifestError {
     Io(crate::io::IoError),
     Decode(crate::types::DecodeError),
     Corrupt(String),
+    /// 文件格式版本高于本引擎支持的能力序号（DD-102）。
+    ///
+    /// 与 `Corrupt` 严格区分：**数据没坏**，只是本引擎太旧。调用方据此提示
+    /// "升级引擎"而不是"修数据"。
+    Unsupported(String),
 }
 
 impl std::fmt::Display for ManifestError {
@@ -58,6 +70,7 @@ impl std::fmt::Display for ManifestError {
             ManifestError::Io(e) => write!(f, "manifest io: {e}"),
             ManifestError::Decode(e) => write!(f, "manifest 格式错误: {e}"),
             ManifestError::Corrupt(m) => write!(f, "manifest 损坏: {m}"),
+            ManifestError::Unsupported(m) => write!(f, "manifest 格式版本不受支持: {m}"),
         }
     }
 }
@@ -166,6 +179,27 @@ impl Manifest {
         })
     }
 
+    /// 把文件头里的格式版本**就地**升到当前能力序号（只增不减，DD-102）。
+    ///
+    /// v1 与 v2 的记录布局完全相同，差别只是 v2 允许多出 kind 4/5 的引用。
+    /// 提前升版是为了让"老引擎打开新引擎写过的库"稳定得到
+    /// FORMAT_UNSUPPORTED，而不是在 manifest 尚未滚动的不巧窗口里读到
+    /// kind 4/5 后报"数据损坏"。
+    ///
+    /// 只读打开**不要调用**（它会写盘）。
+    pub fn upgrade_format_version(&mut self) -> Result<(), ManifestError> {
+        let head = self.file.pread(4, 2)?;
+        if head.len() != 2 {
+            return Ok(());
+        }
+        let on_disk = u16::from_le_bytes([head[0], head[1]]);
+        if on_disk < MANIFEST_VERSION {
+            self.file.pwrite_all(4, &MANIFEST_VERSION.to_le_bytes())?;
+            self.file.fsync(SyncKind::Data)?;
+        }
+        Ok(())
+    }
+
     /// 截断到 `len`（恢复期丢弃撕裂尾部，06 篇）。
     pub fn truncate_to(&mut self, len: u64) -> Result<(), ManifestError> {
         self.file.truncate(len)?;
@@ -189,6 +223,32 @@ impl Manifest {
     /// 追加一条 edit：**先 fsync 再返回**（06 篇的提交纪律）。
     pub fn append(&mut self, edit: &VersionEdit) -> Result<(), ManifestError> {
         self.append_inner(edit, true)
+    }
+
+    /// 一次追加多条 edit：**整组写完只 fsync 一次**，然后返回。
+    ///
+    /// 契约与逐条 [`Self::append`] 相同（返回时整组已落盘），差别只在 fsync 次数。
+    /// 之所以安全：崩点落在 `AfterManifestSync`，而恢复只认 fsync 过的字节 ——
+    /// 组内不存在"部分 edit 已生效"的可观测状态（要么全在，要么全部被截断）。
+    ///
+    /// 动机（实测）：一次 L0→L1 后紧跟 21 次 trivial move，每次 2~3 条 edit，
+    /// APFS 上单次 fsync 约 4~12ms ⇒ 单次 `put` 多出约 0.25s 的纯 fsync 等待。
+    /// 组提交把这部分压成 1 次。
+    pub fn append_many(&mut self, edits: &[VersionEdit]) -> Result<(), ManifestError> {
+        if edits.is_empty() {
+            return Ok(());
+        }
+        let mut buf = Vec::new();
+        for e in edits {
+            buf.extend_from_slice(&e.encode_record());
+        }
+        self.file.pwrite_all(self.size, &buf)?;
+        self.size += buf.len() as u64;
+        self.file.fsync(SyncKind::Data)?;
+        self.edits += edits.len() as u64;
+        // C6：整组已落盘 —— 崩溃后新状态生效。
+        self.io.crash_point(CrashPoint::AfterManifestSync)?;
+        Ok(())
     }
 
     /// 不注入崩溃点的追加：仅用于**建库**时写初始快照。
@@ -368,8 +428,8 @@ fn load_manifest(io: &dyn IoBackend, dir: &Path, number: u64) -> Result<Recovere
     }
     let version = u16::from_le_bytes([data[4], data[5]]);
     if version > MANIFEST_VERSION {
-        return Err(ManifestError::Corrupt(format!(
-            "manifest 版本过高: {version}"
+        return Err(ManifestError::Unsupported(format!(
+            "manifest 版本 {version} 高于本引擎支持的 {MANIFEST_VERSION}"
         )));
     }
 

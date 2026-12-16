@@ -232,8 +232,12 @@ fn unacked_writes_may_be_lost_but_db_still_opens() {
         for i in 0..20u32 {
             db.put(format!("k{i:04}").as_bytes(), b"v").unwrap();
         }
-        // 不 close（close 会 flush），模拟直接断电
-        std::mem::forget(db);
+        // 不 close（close 会 flush），模拟直接断电。
+        //
+        // 不能用 `mem::forget`：那样 LOCK 的 fd 会一直开着（DD-093），下面的重开
+        // 必然 `Locked`。`drop` 只释放句柄（不 flush、不截断 WAL），语义上就是
+        // 进程被 kill —— 锁随 fd 关闭由内核释放。
+        drop(db);
     }
     io.simulate_crash().unwrap();
 

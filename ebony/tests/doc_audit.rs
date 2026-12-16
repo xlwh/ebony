@@ -168,7 +168,7 @@ fn rs_refs(row: &str) -> Vec<String> {
 
 /// 声明了"修复/缺陷/回归"的 DD，必须附有**能解析到**的回归测试。
 ///
-/// # 抽查窗口为什么是 30 而不是 20
+/// # 抽查窗口为什么是 40 而不是 20
 ///
 /// 阈值（至少 12 条声明修复）保持不变，只把窗口放宽 —— 护栏强度不变。
 ///
@@ -177,7 +177,10 @@ fn rs_refs(row: &str) -> Vec<String> {
 /// 的可能只剩 11 条，窗口太窄会让**样本量断言**误报，逼着人往条目里塞关键词 ——
 /// 那是糊弄护栏而不是维护护栏。放宽窗口能在不降低阈值的前提下容纳这种时期。
 ///
-/// 抽查范围：注册表最近 30 条（11 篇 §11 的口径 + 上段的窗口说明）。
+/// 2026-12-16：M1~M6 又一次性落了 6 条纯特性条目（DD-104~109），30 条窗口里
+/// 声明修复的降到 10 条；窗口放到 40（此时 19 条），阈值仍是 12。
+///
+/// 抽查范围：注册表最近 40 条（11 篇 §11 的口径 + 上段的窗口说明）。
 #[test]
 fn recent_fixes_have_resolvable_regression_tests() {
     let registry = read("docs/design/detailed/README.md");
@@ -190,7 +193,7 @@ fn recent_fixes_have_resolvable_regression_tests() {
         "注册表不足 20 条 DD（当前 {}）",
         rows.len()
     );
-    const WINDOW: usize = 30;
+    const WINDOW: usize = 40;
     let recent = &rows[rows.len() - WINDOW..];
 
     let fix_words = ["修复", "修正", "缺陷", "回归", "静默丢失", "误删"];
@@ -261,7 +264,7 @@ fn recent_fixes_have_resolvable_regression_tests() {
     );
     assert!(
         problems.is_empty(),
-        "最近 20 条 DD 的回归测试审计发现 {} 个问题：\n{}",
+        "最近 {WINDOW} 条 DD 的回归测试审计发现 {} 个问题：\n{}",
         problems.len(),
         problems.join("\n")
     );

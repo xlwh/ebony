@@ -17,22 +17,32 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod io;
+pub mod lock;
 pub mod lsm;
 pub mod simd;
 pub mod types;
 pub mod vlog;
 
+pub mod backup;
 pub mod capi;
 pub mod cost;
 pub mod db;
 pub mod loglimit;
 pub mod metrics;
+pub mod namespace;
 pub mod options;
+pub mod verify;
+pub mod watch;
 
 pub use crate::types::{RefKind, ValueRef, FORMAT_VERSION, VALUE_REF_SIZE};
+pub use backup::{BackupReport, RestoreReport};
+pub use db::{now_unix_ms, Clock, RESERVED_KEY_BYTES};
 pub use db::{
-    DbStats, Error, ErrorCode, Options, ScanCursor, ScanSnapshot, WriteBatch, WriteOp, DB,
+    DbStats, DropOutcome, Error, ErrorCode, Options, ScanCursor, ScanSnapshot, WriteBatch, WriteOp,
+    DB,
 };
+pub use namespace::Namespace;
+pub use watch::{Change, ChangeBatch, ChangeKind, Subscription};
 
 /// 本 crate 的语义版本，写入 `OPTIONS` 与启动日志，便于问题定位。
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

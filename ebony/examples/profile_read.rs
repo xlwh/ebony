@@ -2,9 +2,8 @@
 //!
 //! # 两种配置都要测
 //!
-//! - **内联（默认）**：`vlog_enabled=false` ⇒ 4KB 值直接进 memtable/SST 块。
-//!   多语言基准跑的就是这条路径。
-//! - **vLog（WiscKey 设计）**：`vlog_enabled=true` ⇒ 值进 vLog 段，
+//! - **内联**：`vlog_enabled=false` ⇒ 4KB 值直接进 memtable/SST 块。
+//! - **vLog（WiscKey 设计，默认）**：`vlog_enabled=true` ⇒ 值进 vLog 段，
 //!   memtable/SST 只存 `ValueRef`。读时多一次 pread + CRC。
 //!
 //! 读路径可拆成：

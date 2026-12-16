@@ -10,8 +10,11 @@
  *    绝不能用宿主语言的分配器去 free 本库返回的指针（分配器不同 = 未定义行为）。
  *    具体对应关系：
  *      - ebony_get / ebony_multi_get 返回的 value  -> ebony_bytes_free
+ *      - ebony_stats / ebony_verify / ebony_vlog_gc 的 JSON -> ebony_bytes_free
  *      - ebony_cursor_next_n 返回的数组            -> ebony_kv_array_free
  *      - ebony_error_t.message                     -> ebony_error_free
+ *      - ebony_options_t / ebony_snapshot_t        -> ebony_options_free /
+ *                                                     ebony_snapshot_free
  *
  * 2. panic 不跨边界：所有函数都捕获了 Rust panic，出错时返回错误码
  *    EBONY_ERR_INTERNAL_PANIC，宿主进程不会崩溃。
@@ -66,7 +69,13 @@ enum {
     EBONY_ERR_INVALID_OPTIONS = 8,
     EBONY_ERR_READ_ONLY = 9,
     EBONY_ERR_STALLED = 10,          /* 可重试 */
-    EBONY_ERR_INTERNAL_PANIC = 11    /* 引擎内部 bug，请上报，不要重试 */
+    EBONY_ERR_INTERNAL_PANIC = 11,   /* 引擎内部 bug，请上报，不要重试 */
+    EBONY_ERR_LOCKED = 12,           /* 目录被占用，可重试（等对方关闭后重开） */
+    EBONY_ERR_FORMAT_UNSUPPORTED = 13, /* 磁盘格式版本高于本引擎，需升级引擎，不可重试 */
+    /*
+     * 14 / 15（SNAPSHOT_TOO_OLD / CLOSED）由 v2 立项预留，本版本**不会**返回，
+     * 绑定侧只需按"未知码"兜底即可。13 自 M1b 起真的会返回（DD-102）。
+     */
 };
 
 typedef struct {
@@ -150,6 +159,119 @@ ebony_db_t *ebony_db_open_v2(const uint8_t *dir, size_t dir_len, int32_t sync_wr
 void ebony_db_free(ebony_db_t *db, ebony_error_t *err);
 
 /* ------------------------------------------------------------------ */
+/* 打开参数（Options 句柄）                                             */
+/* ------------------------------------------------------------------ */
+
+/*
+ * 为什么不把 Options 做成 repr(C) 结构体：它有 30 个字段，结构体布局会随
+ * 字段增减而变化，等于每加一个参数就破一次 ABI。这里用**不透明句柄 + 数值
+ * 字段枚举 + setter**：新增字段只追加枚举值，老绑定不受影响。
+ *
+ * 约定：
+ *   - 未知字段、类型不匹配（例如对整数用 set_f64）都返回
+ *     EBONY_ERR_INVALID_OPTIONS，而不是静默忽略。
+ *   - 字符串参数（目录）**不进 setter**，只走 open_with_options_at。
+ *   - 未设置的字段一律取库默认值。
+ */
+typedef struct ebony_options ebony_options_t;
+
+/* set_u64 可设置的字段（值均为无符号整数；不在表里的字段请用 set_i32）。 */
+enum {
+    EBONY_OPT_SYNC_WRITES = 1,               /* 0/1，默认 1 */
+    EBONY_OPT_WRITE_BUFFER_BYTES = 2,
+    EBONY_OPT_BLOCK_BYTES = 3,
+    EBONY_OPT_BLOOM_BITS_PER_KEY = 4,        /* 0~255 */
+    EBONY_OPT_INLINE_MAX_BYTES = 5,
+    EBONY_OPT_VLOG_ENABLED = 6,              /* 0/1，默认 0 */
+    EBONY_OPT_VLOG_SEGMENT_BYTES = 7,
+    EBONY_OPT_TARGET_FILE_BYTES = 8,
+    EBONY_OPT_BASE_LEVEL_BYTES = 9,
+    EBONY_OPT_LEVEL_MULTIPLIER = 10,
+    EBONY_OPT_MAX_LEVEL = 11,
+    EBONY_OPT_L0_SOFT_FILES = 12,
+    EBONY_OPT_L0_SLOW_FILES = 13,
+    EBONY_OPT_L0_STOP_FILES = 14,
+    EBONY_OPT_TABLE_CACHE_OPEN_FILES = 15,
+    EBONY_OPT_IO_RATE_LIMIT_BYTES_PER_SEC = 16, /* 0 = 不限速 */
+    EBONY_OPT_BLOCK_CACHE_BYTES = 17,           /* 0 = 关闭块缓存 */
+    EBONY_OPT_VLOG_VERIFY_ENTRIES = 18,         /* 0 = 每次读都验 CRC（默认） */
+    EBONY_OPT_RESIDENT_MAX_LEVEL = 19,
+    EBONY_OPT_VLOG_GC_MIN_BYTES = 20,
+    EBONY_OPT_WAL_FILE_BYTES = 21,              /* 0 = 按 write_buffer 自动推导 */
+    EBONY_OPT_MAX_BATCH_BYTES = 22,
+    EBONY_OPT_CREATE_IF_MISSING = 23,           /* 0/1，默认 1 */
+    EBONY_OPT_ERROR_IF_EXISTS = 24,             /* 0/1，默认 0 */
+    EBONY_OPT_COMPACTION_ENABLED = 25,          /* 0/1，默认 1 */
+    EBONY_OPT_READ_ONLY = 26,                   /* 0/1，默认 0；只读持共享锁 */
+    EBONY_OPT_LOCK_TIMEOUT_MS = 27,             /* 抢 LOCK 的等待毫秒数 */
+    EBONY_OPT_ARENA_LIMIT_BYTES = 28,           /* 0 = 不限制（故障演练用） */
+    EBONY_OPT_DROP_RANGE_MAX_BYTES = 29,        /* drop_range 单次重写上限，默认 8GB；0 = 不限 */
+    EBONY_OPT_IN_MEMORY = 30                    /* 0/1，默认 0；纯内存，不落盘、不抢 LOCK */
+};
+
+/* 浮点字段（只接受 set_f64）。 */
+enum {
+    EBONY_OPT_VLOG_GC_THRESHOLD = 100 /* 单段垃圾率阈值，默认 0.20 */
+};
+
+/*
+ * 建一个 Options 句柄（默认值）。失败返回 NULL。
+ * 用完必须 ebony_options_free；句柄在 open 时被**拷贝**，open 之后仍可复用。
+ */
+ebony_options_t *ebony_options_new(void);
+
+/* 归还 Options 句柄。 */
+void ebony_options_free(ebony_options_t *o);
+
+/* 设置 u64 字段。成功返回 EBONY_OK。 */
+int32_t ebony_options_set_u64(ebony_options_t *o, int32_t field, uint64_t v,
+                              ebony_error_t *err);
+
+/* 设置 i32 字段（禁止负数）。 */
+int32_t ebony_options_set_i32(ebony_options_t *o, int32_t field, int32_t v,
+                              ebony_error_t *err);
+
+/* 设置 f64 字段（目前只有 EBONY_OPT_VLOG_GC_THRESHOLD）。 */
+int32_t ebony_options_set_f64(ebony_options_t *o, int32_t field, double v,
+                              ebony_error_t *err);
+
+/* 设置第 level 层的 zstd 级别（0 = 不压缩，1~22 = zstd）。 */
+int32_t ebony_options_set_level_compression(ebony_options_t *o, size_t level,
+                                            int32_t zstd_level,
+                                            ebony_error_t *err);
+
+/*
+ * 用 Options 打开库。目录必须通过 _at 变体传入（本符号里 dir 为空，
+ * 保留它是为了 ABI 清单一致）。
+ */
+ebony_db_t *ebony_db_open_with_options(const ebony_options_t *o,
+                                       ebony_error_t *err);
+
+/*
+ * **推荐的打开入口**：Options + 显式目录。
+ *
+ * 只读打开（EBONY_OPT_READ_ONLY=1）的语义：
+ *   - 持 LOCK 共享锁，可与其它读者共存，与写者互斥；
+ *   - 会**在内存里重放 WAL**，因此能读到"已 ack 但尚未 flush"的数据；
+ *   - 绝不写盘、绝不截断、绝不回收 ⇒ 目录字节不变；
+ *   - 写与维护操作（put/delete/flush/compact/gc/recount）一律返回
+ *     EBONY_ERR_READ_ONLY。
+ *
+ * 抢锁失败返回 NULL 且 err->code = EBONY_ERR_LOCKED（可重试）。
+ * 注意 EBONY_OPT_LOCK_TIMEOUT_MS 默认 **0 = 立即失败**（与 bbolt 的
+ * Timeout=0 表示永久等待相反）；要等待请显式设置，或传 UINT64_MAX 表示永久。
+ *
+ * 纯内存打开（EBONY_OPT_IN_MEMORY=1）的语义：
+ *   - 所有文件都在进程内存里：**不创建目录、不写盘、不抢 LOCK**；
+ *   - dir 只当作内部文件名前缀，不会被创建、也不会被读取；
+ *   - 进程退出即消失，**没有任何持久化承诺**；要留档请用 ebony_backup_to_dir；
+ *   - 同一进程内重复打开同一 dir 得到的是**两个独立空库**（后端不共享）。
+ */
+ebony_db_t *ebony_db_open_with_options_at(const ebony_options_t *o,
+                                          const uint8_t *dir, size_t dir_len,
+                                          ebony_error_t *err);
+
+/* ------------------------------------------------------------------ */
 /* 写                                                                  */
 /* ------------------------------------------------------------------ */
 
@@ -162,6 +284,24 @@ int32_t ebony_delete(ebony_db_t *db, const uint8_t *key, size_t key_len,
 /* **批量写入（推荐）**：一次 FFI 调用完成 n 条写。 */
 int32_t ebony_write_batch(ebony_db_t *db, const ebony_op_t *ops, size_t n,
                           ebony_error_t *err);
+
+/*
+ * 逐条 TTL（DD-095）。`now >= 写入时刻 + ttl_ms` 之后，该键在 get / multi_get /
+ * scan / 游标上一律视为不存在；过期项会在 compaction 中被物理回收。
+ *
+ * ttl_ms = 0 表示"立刻过期"（写入成功但立刻不可见），**不是**"永不过期"；
+ * 永不过期请用 ebony_put。
+ *
+ * 写新库时 manifest version = 2（DD-102）；老引擎打开会得到
+ * EBONY_ERR_FORMAT_UNSUPPORTED，而不是伪装成数据损坏。
+ */
+int32_t ebony_put_ttl(ebony_db_t *db, const uint8_t *key, size_t key_len,
+                      const uint8_t *value, size_t value_len, uint64_t ttl_ms,
+                      ebony_error_t *err);
+
+/* **批量写入 + 整批同一个 TTL**（毫秒）。delete 操作不受 TTL 影响。 */
+int32_t ebony_write_batch_ttl(ebony_db_t *db, const ebony_op_t *ops, size_t n,
+                              uint64_t ttl_ms, ebony_error_t *err);
 
 /* ------------------------------------------------------------------ */
 /* 读                                                                  */
@@ -202,9 +342,36 @@ ebony_cursor_t *ebony_cursor_new(const ebony_db_t *db, const uint8_t *lo,
 /*
  * 取下一批（最多 n 条）。*out_n == 0 表示已扫完。
  * *out_kvs 由 Rust 分配，用 ebony_kv_array_free 归还。
+ *
+ * 反向游标（ebony_cursor_new_v2 的 reverse != 0）返回的批次按键**降序**；
+ * 每批内部仍是升序排列不变，调用方按批消费即可。
  */
 int32_t ebony_cursor_next_n(ebony_cursor_t *cur, size_t n, ebony_kv_t **out_kvs,
                             size_t *out_n, ebony_error_t *err);
+
+/*
+ * 创建游标（v2：支持反向）。语义同 ebony_cursor_new，另外：
+ *
+ *   reverse == 0  正向：结果键升序，区间 [lo, hi)，ebony_cursor_seek 定位到
+ *                 第一个 >= key 的位置；
+ *   reverse != 0  反向：结果键降序，区间 [lo, hi)，ebony_cursor_seek 定位到
+ *                 最后一个 < key 的位置。
+ *
+ * 为什么新增符号：老符号 ebony_cursor_new 的签名不能改（ABI 只增不改）。
+ */
+ebony_cursor_t *ebony_cursor_new_v2(const ebony_db_t *db, const uint8_t *lo,
+                                    size_t lo_len, const uint8_t *hi,
+                                    size_t hi_len, int32_t reverse,
+                                    ebony_error_t *err);
+
+/*
+ * 重新定位游标（M3）。key_len == 0 表示回到起点（清空续扫位置）。
+ * 正向：下一次 ebony_cursor_next_n 从第一个 >= key 且仍在 [lo, hi) 内的键开始；
+ * 反向：从最后一个 < key 且仍在 [lo, hi) 内的键开始。
+ * 位置不会逃出创建游标时的区间：key < lo 会被 lo 夹住，key >= hi 会让游标立即扫完。
+ */
+int32_t ebony_cursor_seek(ebony_cursor_t *cur, const uint8_t *key, size_t key_len,
+                          ebony_error_t *err);
 
 /* 游标是否已扫完（不消耗数据）。 */
 int32_t ebony_cursor_is_done(const ebony_cursor_t *cur);
@@ -215,8 +382,243 @@ void ebony_cursor_free(ebony_cursor_t *cur);
 /* 维护                                                                */
 /* ------------------------------------------------------------------ */
 
-/* flush 当前 memtable 到 L0。 */
+/* flush 当前 memtable 到 L0。只读库返回 EBONY_ERR_READ_ONLY。 */
 int32_t ebony_flush(ebony_db_t *db, ebony_error_t *err);
+
+/* ------------------------------------------------------------------ */
+/* 统计 / 校验 / vLog GC（JSON 输出）                                   */
+/* ------------------------------------------------------------------ */
+
+/*
+ * 下面三个函数都把结果写成 **JSON**（字段只增不改，顶层含 "schema": 1），
+ * 由 Rust 分配、调用方用 ebony_bytes_free(*out_json, *out_len) 归还。
+ *
+ * ebony_stats：库级状态快照（每层文件/字节、SST/内存、vLog、缓存命中率、
+ *              以及 Prometheus 口径的全部计数器）。
+ * ebony_verify：只读一致性校验；顶层 "ok" 为 true 表示全部通过。
+ * ebony_vlog_gc：手动跑一次 vLog GC，返回本轮搬移/释放的字节数。
+ */
+int32_t ebony_stats(ebony_db_t *db, uint8_t **out_json, size_t *out_len,
+                    ebony_error_t *err);
+
+int32_t ebony_verify(ebony_db_t *db, uint8_t **out_json, size_t *out_len,
+                     ebony_error_t *err);
+
+int32_t ebony_vlog_gc(ebony_db_t *db, uint8_t **out_json, size_t *out_len,
+                      ebony_error_t *err);
+
+/* ------------------------------------------------------------------ */
+/* 范围删除（DD-096：真的删数据，不是墓碑）                              */
+/* ------------------------------------------------------------------ */
+
+/*
+ * ebony_drop_range：物理删除 [lo, hi) 区间内**所有键的全部版本**（连同墓碑）。
+ * ebony_drop_prefix：删除某前缀下的所有键（空前缀 = 清空整库）。
+ *
+ * 两者都返回统计 JSON：
+ *   {"schema":1,"files_removed":N,"files_rewritten":N,
+ *    "bytes_rewritten":N,"memtable_entries_dropped":N}
+ * 由 Rust 分配，用 ebony_bytes_free 归还。
+ *
+ * 代价：单次调用会重写整个相交 SST（不是只删区间内的字节）。涉及字节数超过
+ * EBONY_OPT_DROP_RANGE_MAX_BYTES 时返回 EBONY_ERR_STALLED（可重试 / 分批）。
+ * 只读库返回 EBONY_ERR_READ_ONLY；崩溃语义是"部分层已删"，重跑即可收敛。
+ *
+ * 区间写反（lo >= hi）返回成功且四项全 0。
+ */
+int32_t ebony_drop_range(ebony_db_t *db, const uint8_t *lo, size_t lo_len,
+                         const uint8_t *hi, size_t hi_len, uint8_t **out_json,
+                         size_t *out_len, ebony_error_t *err);
+
+int32_t ebony_drop_prefix(ebony_db_t *db, const uint8_t *prefix, size_t prefix_len,
+                          uint8_t **out_json, size_t *out_len, ebony_error_t *err);
+
+/* ------------------------------------------------------------------ */
+/* 自增序列（M4，DD-109）                                              */
+/* ------------------------------------------------------------------ */
+
+/*
+ * 序列 = 保留前缀 \x00ebony/seq/<name> 下的普通 key（值 8 字节大端 u64），
+ * 因此 WAL / flush / compaction / 备份 / 恢复全部自动覆盖，不需要第五种文件
+ * 格式。首次使用从 1 开始（不存在 ⇒ 0，加 step）。
+ *
+ * 单写者下 read-modify-write 在写锁内完成，不会丢号；sync_writes = 0 时崩溃
+ * 可能回退到最后一次已 fsync 的批之前（与普通写同语义）。
+ *
+ * 空名字返回 EBONY_ERR_INVALID_OPTIONS；step = 0 只读不写。
+ * 用户 key 不能以 0x00/0x01 开头：写入时返回 EBONY_ERR_INVALID_OPTIONS
+ * （读不受影响，老库里的存量 key 仍可读）。
+ */
+int32_t ebony_sequence_next(ebony_db_t *db, const uint8_t *name, size_t name_len,
+                            uint64_t step, uint64_t *out_value,
+                            ebony_error_t *err);
+
+int32_t ebony_sequence_set(ebony_db_t *db, const uint8_t *name, size_t name_len,
+                           uint64_t value, ebony_error_t *err);
+
+int32_t ebony_sequence_get(ebony_db_t *db, const uint8_t *name, size_t name_len,
+                           uint64_t *out_value, ebony_error_t *err);
+
+/* ------------------------------------------------------------------ */
+/* 命名空间（M4，DD-109）                                              */
+/* ------------------------------------------------------------------ */
+
+/*
+ * 命名空间 = 一层 key 前缀，没有独立 manifest/WAL，也没有跨命名空间事务。
+ * 布局（绑定侧可以依赖，但**不要自己写**）：
+ *
+ *   数据 key：  [0x01][name_len][name][user_key]
+ *   元数据 key：\x00ebony/ns/<name>        （存在 = 命名空间已创建）
+ *
+ * 首字节 0x00/0x01 是保留字节，公开写接口（ebony_put 等）会拒绝 ⇒ 写入必须
+ * 走 ebony_namespace_put / ebony_namespace_delete。**读不校验**，所以点查与
+ * 游标可以直接用 ebony_namespace_open 返回的前缀拼 key。
+ *
+ * 名字为空或超过 255 字节返回 EBONY_ERR_INVALID_OPTIONS。
+ */
+
+/*
+ * 打开（不存在则创建）命名空间；out_prefix 返回数据前缀
+ * `[0x01][name_len][name]`（用 ebony_bytes_free 归还）。
+ *
+ * 扫描时 hi 取"前缀末字节 +1"（末字节为 0xFF 时向前借位截断）——名字是
+ * UTF-8 时末字节不会是 0xFF，按 +1 处理即可。
+ */
+int32_t ebony_namespace_open(ebony_db_t *db, const uint8_t *name, size_t name_len,
+                             uint8_t **out_prefix, size_t *out_len,
+                             ebony_error_t *err);
+
+int32_t ebony_namespace_put(ebony_db_t *db, const uint8_t *name, size_t name_len,
+                            const uint8_t *key, size_t key_len,
+                            const uint8_t *value, size_t value_len,
+                            ebony_error_t *err);
+
+int32_t ebony_namespace_delete(ebony_db_t *db, const uint8_t *name, size_t name_len,
+                               const uint8_t *key, size_t key_len,
+                               ebony_error_t *err);
+
+/* 物理删除整个命名空间（数据 + 元数据）；返回统计 JSON，字段同 ebony_drop_prefix。 */
+int32_t ebony_namespace_drop(ebony_db_t *db, const uint8_t *name, size_t name_len,
+                             uint8_t **out_json, size_t *out_len,
+                             ebony_error_t *err);
+
+/* ------------------------------------------------------------------ */
+/* 变更订阅（M5，DD-110）                                              */
+/* ------------------------------------------------------------------ */
+
+typedef struct ebony_subscription ebony_subscription_t;
+
+/*
+ * 变更回调。运行在**引擎的投递线程**上（每个订阅一条），因此：
+ *   - ops 只在回调期间有效（返回即失效），想留请自己拷贝；
+ *   - 回调里调用写接口（ebony_put / ebony_delete / ebony_write_batch /
+ *     ebony_put_ttl / ebony_write_batch_ttl）返回 EBONY_ERR_STALLED；
+ *   - 回调慢只会让队列堆积（满了丢最旧），不会拖慢写。
+ *
+ * seqno 是本进程内的投递批次号（从 1 开始，重启归零），**不是**落盘 seqno。
+ */
+typedef void (*ebony_change_cb)(void *ctx, const ebony_op_t *ops, size_t n,
+                                uint64_t seqno);
+
+/*
+ * 订阅变更：**只收订阅之后**发生的写（不追溯历史）。
+ *
+ *   include_values != 0  回调里的 value 非空（delete 恒为空）
+ *   buffer               队列容量（批次数），0 按 1 处理；满了丢最旧
+ *
+ * 覆盖范围：put / delete / write_batch / put_ttl（以及序列自增、命名空间写入）。
+ * **不覆盖** drop_range / drop_prefix / compaction / TTL 过期 —— 这些没有
+ * "一条写对应一条变更"的语义。
+ *
+ * 失败返回 NULL，详情写进 err。
+ */
+ebony_subscription_t *ebony_subscribe(ebony_db_t *db, int32_t include_values, size_t buffer,
+                                      ebony_change_cb cb, void *ctx, ebony_error_t *err);
+
+/* 因队列满被丢弃的批次数（不是条目数）。 */
+uint64_t ebony_subscription_dropped(ebony_subscription_t *sub);
+
+/*
+ * 归还订阅：停止投递线程并注销，**返回后不会再有任何回调**。
+ * 可以在回调内部调用（此时不 join 自己）。
+ */
+void ebony_subscription_free(ebony_subscription_t *sub);
+
+/* ------------------------------------------------------------------ */
+/* 备份 / 恢复（M2，DD-106）                                           */
+/* ------------------------------------------------------------------ */
+
+/*
+ * 备份 = "先 flush，再把 manifest 当前引用的全部文件打包"。备份点之后没有
+ * 只存在于 WAL 的数据；恢复出来的库是干净状态，**不重放 WAL**。
+ *
+ * 目录式（ebony_backup）：产物 dst/ebony-<seqno>/，可直接 ebony_db_open。
+ * 流式（ebony_backup_stream）：EBONY-BACKUP v1 自描述容器，适合跨机传输；
+ *   容器里的每个文件都带 crc32c，恢复侧全部校验通过才落盘。
+ *
+ * 只读库返回 EBONY_ERR_READ_ONLY。备份全程持写锁（写者被阻塞的时长见
+ * Rust 侧 BackupReport::blocked_writes_us）。
+ */
+
+/* 备份输出回调：把 len 字节全部写出。返回 0 = 成功；非 0 = 失败（中止备份）。 */
+typedef int32_t (*ebony_write_cb)(void *ctx, const uint8_t *buf, size_t len);
+
+/* 恢复输入回调：读至多 len 字节到 buf。返回 >0 = 字节数；0 = EOF；<0 = 出错。 */
+typedef int64_t (*ebony_read_cb)(void *ctx, uint8_t *buf, size_t len);
+
+/* 目录式备份到 dst。 */
+int32_t ebony_backup(ebony_db_t *db, const uint8_t *dst, size_t dst_len,
+                     ebony_error_t *err);
+
+/* 流式备份：容器通过 cb 写出。 */
+int32_t ebony_backup_stream(ebony_db_t *db, ebony_write_cb cb, void *ctx,
+                            ebony_error_t *err);
+
+/* 从目录式备份 src 恢复到 dst（dst 必须不存在或为空目录）。 */
+int32_t ebony_restore(const uint8_t *src, size_t src_len, const uint8_t *dst,
+                      size_t dst_len, ebony_error_t *err);
+
+/* 从流式备份恢复到 dst（容器由 cb 逐段提供）。 */
+int32_t ebony_restore_stream(ebony_read_cb cb, void *ctx, const uint8_t *dst,
+                             size_t dst_len, ebony_error_t *err);
+
+/* ------------------------------------------------------------------ */
+/* 快照（当前视图，**不是**时间点读）                                    */
+/* ------------------------------------------------------------------ */
+
+/*
+ * 快照冻结的是"当前视图"：已存在的 Version 与 memtable 身份。
+ *   - 快照之后**一旦 flush**，后续写入落在新 memtable / 新 SST 里，快照完全隔离；
+ *   - 未 flush 时，同一 memtable 上的新写入可能对快照可见（memtable 是共享结构），
+ *     但**已存在的键绝不会丢**。
+ *
+ * 时间点读（读到指定 seqno 的视图）属于格式级能力（需 SST entry 加回 seqno），
+ * 不在本版本范围内；这里刻意不叫 "transaction" 就是这个原因。
+ *
+ * 生命周期：快照与快照游标都必须**先于 ebony_db_free** 释放。
+ */
+typedef struct ebony_snapshot ebony_snapshot_t;
+
+ebony_snapshot_t *ebony_snapshot_new(const ebony_db_t *db, ebony_error_t *err);
+
+/* 快照点查：命中时 *out_value 非空（用 ebony_bytes_free 归还），否则为 NULL。 */
+int32_t ebony_snapshot_get(const ebony_snapshot_t *snap, const uint8_t *key,
+                           size_t key_len, uint8_t **out_value, size_t *out_len,
+                           ebony_error_t *err);
+
+/* 快照批量点查（契约同 ebony_multi_get；每个非空 value 都要 ebony_bytes_free）。 */
+int32_t ebony_snapshot_multi_get(const ebony_snapshot_t *snap,
+                                 const ebony_slice_t *keys, size_t n,
+                                 ebony_kv_t *out, ebony_error_t *err);
+
+/* 在快照上建游标（区间 [lo, hi)；销毁用 ebony_cursor_free）。 */
+ebony_cursor_t *ebony_snapshot_cursor_new(const ebony_snapshot_t *snap,
+                                          const uint8_t *lo, size_t lo_len,
+                                          const uint8_t *hi, size_t hi_len,
+                                          ebony_error_t *err);
+
+/* 归还快照句柄（必须先于 ebony_db_free）。 */
+void ebony_snapshot_free(ebony_snapshot_t *snap);
 
 #ifdef __cplusplus
 } /* extern "C" */

@@ -266,7 +266,7 @@ cargo run --release -p ebony --example profile_hit
 | 1 | RocksDB 用默认 `DEBUG_LEVEL=1` | 断言全开、慢一大截，得出"ebony 快好几倍" | 显式 `DEBUG_LEVEL=0` |
 | 2 | 没对齐 memtable：RocksDB 默认 4 MB，ebony 256 MB | 曾得出"写比 Pebble 快 7.3×"，对齐后其实是**持平** | 两侧统一 write buffer |
 | 3 | 忘了 Pebble 默认开压缩 | 读吞吐被压到 271K，修复后 1.20M | 显式关压缩，或两侧都开 |
-| 4 | 在 `vlog_enabled=false`（默认）下声称"测的是 vLog 路径" | 4KB 数据其实走内联，结论张冠李戴 | 确认 `vlog_enabled` 实际取值 |
+| 4 | 未确认 `vlog_enabled` 实际取值就声称"测的是 vLog 路径" | 默认开（> 512B 自动分离），4KB 数据其实走 vLog；显式关掉的则是内联 | 打印实际生效的配置 |
 | 5 | 磁盘占用在 `close()` 之前测 | WAL 未落盘的字节被算进去 | 关闭后再 `du` |
 
 还有一条**不属于基准、但会伪造结果**的：绑定层有 bug 时（DD-089 的 `is_delete`

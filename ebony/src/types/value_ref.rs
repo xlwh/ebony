@@ -38,7 +38,16 @@ pub enum RefKind {
     Inline = 2,
     /// 实体在 vLog（与 `Value` 同义，用于区分"曾经 GC 搬迁过"的统计口径）。
     VLog = 3,
+    /// 带 TTL 的内联值（DD-095）：实体紧跟引用，布局 `[expire_ms:u64][value]`，
+    /// `len` 含 8 字节前缀。
+    ExpireInline = 4,
+    /// 带 TTL 的 vLog 值（DD-095）：vLog 实体布局 `[expire_ms:u64][value]`，
+    /// `len` 含 8 字节前缀。
+    ExpireVLog = 5,
 }
+
+/// TTL 前缀长度：`expire_ms`（u64 LE）占用的字节数。
+pub const EXPIRY_PREFIX: usize = 8;
 
 impl RefKind {
     #[inline]
@@ -48,6 +57,8 @@ impl RefKind {
             1 => Ok(RefKind::Delete),
             2 => Ok(RefKind::Inline),
             3 => Ok(RefKind::VLog),
+            4 => Ok(RefKind::ExpireInline),
+            5 => Ok(RefKind::ExpireVLog),
             other => Err(DecodeError::BadTag(other)),
         }
     }
@@ -60,13 +71,19 @@ impl RefKind {
     /// 是否在引用之后携带实体字节（用于解析 entry 长度）。
     #[inline]
     pub fn has_payload(self) -> bool {
-        matches!(self, RefKind::Inline)
+        matches!(self, RefKind::Inline | RefKind::ExpireInline)
     }
 
     /// 是否指向 vLog。
     #[inline]
     pub fn in_vlog(self) -> bool {
-        matches!(self, RefKind::Value | RefKind::VLog)
+        matches!(self, RefKind::Value | RefKind::VLog | RefKind::ExpireVLog)
+    }
+
+    /// 是否带 TTL（DD-095）。
+    #[inline]
+    pub fn is_expire(self) -> bool {
+        matches!(self, RefKind::ExpireInline | RefKind::ExpireVLog)
     }
 }
 
@@ -87,6 +104,7 @@ impl std::fmt::Debug for ValueRef {
         match self.kind {
             RefKind::Delete => write!(f, "ValueRef::Delete"),
             RefKind::Inline => write!(f, "ValueRef::Inline(len={})", self.len),
+            RefKind::ExpireInline => write!(f, "ValueRef::ExpireInline(len={})", self.len),
             k => write!(
                 f,
                 "ValueRef::{:?}(seg={}, off={}, len={})",
@@ -142,6 +160,34 @@ impl ValueRef {
         }
     }
 
+    /// 构造带 TTL 的内联引用；`len` 必须**包含** 8 字节 expire 前缀。
+    #[inline]
+    pub fn expire_inline(len: u32) -> Self {
+        debug_assert!(len as usize >= EXPIRY_PREFIX, "TTL inline len 必须含前缀");
+        ValueRef {
+            kind: RefKind::ExpireInline,
+            seg_id: 0,
+            offset: 0,
+            len,
+        }
+    }
+
+    /// 构造带 TTL 的 vLog 引用；`len` 必须**包含** 8 字节 expire 前缀。
+    #[inline]
+    pub fn expire_vlog(seg_id: u32, offset: u64, len: u32) -> Self {
+        assert!(
+            offset <= MAX_OFFSET,
+            "vLog offset 超出 48 位: {offset}（seg_id={seg_id}）"
+        );
+        debug_assert!(len as usize >= EXPIRY_PREFIX, "TTL vLog len 必须含前缀");
+        ValueRef {
+            kind: RefKind::ExpireVLog,
+            seg_id,
+            offset,
+            len,
+        }
+    }
+
     /// 把 vLog 引用改标记为 `RefKind::VLog`（GC 回写用，语义不变）。
     #[inline]
     pub fn mark_migrated(&mut self) {
@@ -186,7 +232,25 @@ impl ValueRef {
     /// 用于 vLog 垃圾计量：只有这类引用的失效才需要给旧段扣减（05 篇 §5）。
     #[inline]
     pub fn is_vlog(&self) -> bool {
-        matches!(self.kind, RefKind::Value | RefKind::VLog)
+        self.kind.in_vlog()
+    }
+
+    /// 是否带 TTL（`ExpireInline` / `ExpireVLog`）。
+    #[inline]
+    pub fn is_expire(&self) -> bool {
+        self.kind.is_expire()
+    }
+
+    /// TTL 引用的逻辑 value 长度（已扣掉 8 字节 expire 前缀）。
+    ///
+    /// 非 TTL 引用返回 `len` 本身。
+    #[inline]
+    pub fn value_len(&self) -> u32 {
+        if self.kind.is_expire() {
+            self.len.saturating_sub(EXPIRY_PREFIX as u32)
+        } else {
+            self.len
+        }
     }
 
     /// 该引用在 entry 中额外占用的字节数（Inline 为 `len`，其余为 0）。
@@ -238,6 +302,14 @@ impl ValueRef {
                 return Err(DecodeError::BadTag(kind.as_u8()));
             }
             RefKind::Inline if seg_id != 0 || offset != 0 => {
+                return Err(DecodeError::BadTag(kind.as_u8()));
+            }
+            RefKind::ExpireInline
+                if seg_id != 0 || offset != 0 || (len as usize) < EXPIRY_PREFIX =>
+            {
+                return Err(DecodeError::BadTag(kind.as_u8()));
+            }
+            RefKind::ExpireVLog if (len as usize) < EXPIRY_PREFIX => {
                 return Err(DecodeError::BadTag(kind.as_u8()));
             }
             // VLog 引用必须指向**非空**实体：0 字节的值走 Inline（写路径

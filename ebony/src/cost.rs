@@ -125,7 +125,22 @@ pub fn estimate(opts: &Options, w: &Workload) -> CostEstimate {
     } else {
         ((total_lsm as f64 / base as f64).ln() / t.ln()).floor()
     };
-    let wa_lsm = 1.0 + promotions;
+    // trivial move 口径（DD-066）：单文件且与下游无重叠时只改 manifest，**不写字节**。
+    // 因此"提升一层 = 重写一遍"只有在真的需要归并时才成立：
+    //   - `churn = 0`（顺序追加）：flush 出的文件区间单调递增，与下游不重叠
+    //     ⇒ 每次提升都是 trivial ⇒ 重写字节为 0；
+    //   - `churn > 0`：覆盖写的 flush 区间会横跨下游已有区间（随机更新时几乎覆盖
+    //     整个 key space），归并无法避免 ⇒ 按完整层数记账。
+    //
+    // 这里不做"按 churn 线性折算"：随机更新只要命中一处，L0 闭包就会把整段重叠文件
+    // 拖进来，收益是**断崖式消失**而不是线性衰减（实测 1M × 64B 顺序写端到端 WA = 1.47，
+    // 剔除 entry 开销后正好等于"只算 flush"；旧模型给 2.95 是把它当成了必然归并）。
+    let rewrite_promotions = if opts.levels.trivial_move && w.churn <= 0.0 {
+        0.0
+    } else {
+        promotions
+    };
+    let wa_lsm = 1.0 + rewrite_promotions;
 
     // 4) WA_vlog：GC 拷贝 + ref 回写。垃圾率稳态 ≈ churn，阈值 r 决定"多脏才回收"
     //    拷贝量 ≈ 存活数据 × 回收轮数 ≈ churn / r
@@ -338,6 +353,30 @@ mod tests {
         let b = estimate(&large, &w);
         assert!(a.active_levels > b.active_levels);
         assert!(a.write_amp_lsm > b.write_amp_lsm);
+    }
+
+    #[test]
+    fn trivial_move_skips_rewrite_for_sequential_writes() {
+        let mut o = big_value_opts();
+        o.levels.base_level_bytes = 1024 * 1024; // 1MB ⇒ 数据远超 L1，必然多次提升
+        let w = Workload {
+            key_bytes: 16,
+            value_bytes: 1024,
+            key_count: 1_000_000,
+            churn: 0.0,
+        };
+        let est = estimate(&o, &w);
+        assert!(
+            (est.write_amp_lsm - 1.0).abs() < 1e-9,
+            "churn=0 且开 trivial move 时提升层不写字节：{:.3}",
+            est.write_amp_lsm
+        );
+        let mut no_tm = o.clone();
+        no_tm.levels.trivial_move = false;
+        assert!(
+            estimate(&no_tm, &w).write_amp_lsm > 1.0,
+            "关掉 trivial move 后同一负载必须重写"
+        );
     }
 
     #[test]

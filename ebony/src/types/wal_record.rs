@@ -248,6 +248,9 @@ pub enum WalValue {
     Ref(ValueRef),
     /// value 内联在 WAL：写 `RefKind::Inline` 引用 + 本体。
     Inline(Vec<u8>),
+    /// 带 TTL 的内联值（DD-095）：写 `RefKind::ExpireInline` 引用 +
+    /// `[expire_ms:u64 LE][value]`。WAL 物理格式不变（`vlen` 含 8B 前缀）。
+    InlineTtl { expire_ms: u64, value: Vec<u8> },
 }
 
 impl WalValue {
@@ -257,6 +260,9 @@ impl WalValue {
         match self {
             WalValue::Ref(r) => *r,
             WalValue::Inline(v) => ValueRef::inline(v.len() as u32),
+            WalValue::InlineTtl { value, .. } => ValueRef::expire_inline(
+                crate::types::value_ref::EXPIRY_PREFIX as u32 + value.len() as u32,
+            ),
         }
     }
 }
@@ -268,11 +274,39 @@ pub enum WalOp {
     Delete { key: Vec<u8> },
 }
 
+impl WalValue {
+    /// value 在 WAL 里占的字节数（引用段之外的 payload）。
+    #[inline]
+    fn payload_len(&self) -> usize {
+        match self {
+            WalValue::Ref(_) => 0,
+            WalValue::Inline(v) => v.len(),
+            WalValue::InlineTtl { value, .. } => {
+                crate::types::value_ref::EXPIRY_PREFIX + value.len()
+            }
+        }
+    }
+}
+
 impl WalOp {
     #[inline]
     pub fn key(&self) -> &[u8] {
         match self {
             WalOp::Put { key, .. } | WalOp::Delete { key } => key,
+        }
+    }
+
+    /// 本 op 编码后的字节数。
+    ///
+    /// 用于给 payload 预留精确容量：4KB×256 的批约 1MB，若沿用固定 48B/op 的
+    /// 预估，`Vec` 要连翻 8 次（累计多拷 ~4MB/批，4 万批就是 1.6GB 的纯浪费）。
+    #[inline]
+    pub fn encoded_len(&self) -> usize {
+        match self {
+            WalOp::Put { key, value } => {
+                1 + 2 + 4 + key.len() + VALUE_REF_SIZE + value.payload_len()
+            }
+            WalOp::Delete { key } => 1 + 2 + key.len(),
         }
     }
 
@@ -293,6 +327,9 @@ impl WalOp {
                 out.extend_from_slice(&r.encode());
                 if let WalValue::Inline(v) = value {
                     out.extend_from_slice(v);
+                } else if let WalValue::InlineTtl { expire_ms, value } = value {
+                    out.extend_from_slice(&expire_ms.to_le_bytes());
+                    out.extend_from_slice(value);
                 }
             }
             WalOp::Delete { .. } => {
@@ -335,7 +372,8 @@ impl WriteBatch {
 
     /// 编码为逻辑 payload。
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(12 + self.ops.len() * 48);
+        let cap = 12 + self.ops.iter().map(WalOp::encoded_len).sum::<usize>();
+        let mut out = Vec::with_capacity(cap);
         let mut hdr = [0u8; 12];
         put_u64(&mut hdr, 0, self.seq);
         put_u32(&mut hdr, 8, self.ops.len() as u32);
@@ -384,7 +422,18 @@ impl WriteBatch {
                             off += vlen as usize;
                             WalValue::Inline(v)
                         }
-                        RefKind::Value | RefKind::VLog => WalValue::Ref(r),
+                        RefKind::ExpireInline => {
+                            let raw = take(payload, off, vlen as usize)?;
+                            off += vlen as usize;
+                            let (head, body) = raw.split_at(crate::types::value_ref::EXPIRY_PREFIX);
+                            let mut b = [0u8; 8];
+                            b.copy_from_slice(head);
+                            WalValue::InlineTtl {
+                                expire_ms: u64::from_le_bytes(b),
+                                value: body.to_vec(),
+                            }
+                        }
+                        RefKind::Value | RefKind::VLog | RefKind::ExpireVLog => WalValue::Ref(r),
                         RefKind::Delete => return Err(DecodeError::BadTag(OP_PUT)),
                     };
                     ops.push(WalOp::Put { key, value });

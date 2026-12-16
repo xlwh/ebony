@@ -129,6 +129,18 @@ impl IoRateLimiter {
     }
 
     /// 尝试获取 `bytes` 额度。返回 `true` 表示可以立即执行。
+    ///
+    /// # 超大批次（单次请求 > 桶容量）
+    ///
+    /// 一次删除/一次 compaction 的输入字节数可能超过 `burst`，compaction 还可能
+    /// 超过 `bytes_per_sec * compactor_share`。这类请求**等多久都拿不到额度**
+    /// （tick 会把 `tokens` 补到 `burst` 就停），旧实现因此让 `acquire_blocking`
+    /// 等满 `max_wait` 后逃逸，调用方只能报 `Error::Stalled` 并永久重试失败
+    /// （`drop_range` 在 100k×4KB 时复现）。
+    ///
+    /// 现在的判据：单次请求本身就不超过上限时按原规则限速；超过上限时**放行**
+    /// 并把代价记成"欠账"——`tokens` 允许变负（后续 tick 慢慢补回）、本 tick
+    /// 周期的 compaction 份额直接记满。这样既不卡死，也不会让限速失效。
     pub fn try_acquire(&self, bytes: u64, class: IoClass) -> bool {
         // I5：前台永不被限速
         if class == IoClass::Foreground || !self.is_enabled() {
@@ -137,24 +149,31 @@ impl IoRateLimiter {
         // LOCK-ORDER: L6 rate-limit
         let mut b = self.bucket.lock().expect("rate limiter 锁中毒");
         let need = bytes as f64;
-        if b.tokens < need {
+        let burst = self.cfg.burst_bytes.max(self.cfg.bytes_per_sec) as f64;
+        let cap = self.cfg.bytes_per_sec as f64 * self.cfg.compactor_share;
+        let oversized = need > burst || (class == IoClass::Compaction && need > cap);
+        if !oversized && b.tokens < need {
             drop(b);
             self.throttled.fetch_add(1, Ordering::Relaxed);
             return false;
         }
         // G1/G2：compaction 受份额约束；GC 只要池子里有额度就能用
         if class == IoClass::Compaction {
-            let cap = self.cfg.bytes_per_sec as f64 * self.cfg.compactor_share;
-            if b.compactor_used + need > cap {
+            if !oversized && b.compactor_used + need > cap {
                 drop(b);
                 self.throttled.fetch_add(1, Ordering::Relaxed);
                 return false;
             }
-            b.compactor_used += need;
+            b.compactor_used = if oversized {
+                cap.max(b.compactor_used)
+            } else {
+                b.compactor_used + need
+            };
             self.granted_compaction.fetch_add(bytes, Ordering::Relaxed);
         } else {
             self.granted_gc.fetch_add(bytes, Ordering::Relaxed);
         }
+        // oversized 时 tokens 会变负，靠后续 tick 补回（这就是"欠账"）。
         b.tokens -= need;
         true
     }
@@ -279,14 +298,58 @@ mod tests {
     fn blocking_acquire_escapes_after_max_wait() {
         let l = limiter(1000);
         assert!(l.try_acquire(1000, IoClass::Gc));
-        // 需要 2000 字节但桶空，最多等 5ms → 应逃逸返回 false
+        // 桶空、需求不超过 burst，1ms 只补 1 字节，最多等 5ms → 应逃逸返回 false
         let ok = l.acquire_blocking(
-            2000,
+            1000,
             IoClass::Gc,
             Duration::from_millis(1),
             Duration::from_millis(5),
         );
         assert!(!ok, "等不到应逃逸而不是卡死");
+    }
+
+    #[test]
+    fn request_larger_than_burst_is_granted_and_carries_debt() {
+        let l = limiter(1000); // burst = 1000
+                               // 单次 4000 字节 > burst：等多久都拿不到，必须直接放行
+        assert!(
+            l.acquire_blocking(
+                4000,
+                IoClass::Gc,
+                Duration::from_millis(1),
+                Duration::from_millis(5)
+            ),
+            "单次请求超过 burst 时必须放行，否则调用方只能永久报 Stalled"
+        );
+        // 代价是欠账：额度为负，后续请求被挡
+        assert!(!l.try_acquire(1, IoClass::Gc), "欠账期内应继续限速");
+        // 3 秒只补 3000，正好还清欠账（tokens = 0）
+        l.tick(Duration::from_secs(3));
+        assert!(!l.try_acquire(1, IoClass::Gc), "刚还清时没有可用额度");
+        // 再补 1 秒才回到满桶
+        l.tick(Duration::from_secs(1));
+        assert!(l.try_acquire(1000, IoClass::Gc), "欠账还清后恢复可用");
+        assert_eq!(l.granted().0, 5000);
+    }
+
+    #[test]
+    fn oversized_compaction_exceeds_share_cap_once() {
+        let l = limiter(1000); // burst = 1000，compaction 份额 0.5 → 每周期 500
+                               // 单次 2000 既超 burst 又超份额：任何等待都拿不到，必须放行
+        assert!(
+            l.try_acquire(2000, IoClass::Compaction),
+            "超过份额上限的单次 compaction 必须放行"
+        );
+        // 补 1.5s：tokens 回到 500（未满桶，compactor_used 不被重置）
+        l.tick(Duration::from_millis(1500));
+        // 额度够 400，但本周期 compaction 份额已记满 → 仍被挡
+        assert!(
+            !l.try_acquire(400, IoClass::Compaction),
+            "本周期份额应已记满"
+        );
+        // GC 不受份额约束，额度够就能用（G2）
+        assert!(l.try_acquire(400, IoClass::Gc));
+        assert_eq!(l.granted().1, 2000);
     }
 
     #[test]

@@ -54,9 +54,14 @@ fn layer_rank(module: &str) -> Option<u8> {
         // 唯一允许出现 `unsafe` 的 L0 模块（SSE4.2 CRC），见 DD-077。
         "types" | "simd" => 0,
         "io" => 1,
-        "lsm" | "vlog" => 2,
+        // `verify` 只读 manifest / SST / vLog，不碰编排层 ⇒ 与 lsm/vlog 同层。
+        // `lock` 只依赖 `io`（`Error` 在 crate 根，不算模块）⇒ 也在此层。
+        "lock" | "lsm" | "vlog" | "verify" => 2,
         // 编排层（原 `ebony` crate 的顶层模块 + crate 根）
-        "db" | "options" | "cost" | "metrics" | "loglimit" | "lib" => 3,
+        // `backup` / `namespace` / `watch` 都是"在 `DB` 之上加一层语义"的模块，
+        // 只被 `db` 调用（M2/M4/M5），与 `db` 同层。
+        "db" | "options" | "cost" | "metrics" | "loglimit" | "lib" | "backup" | "namespace"
+        | "watch" => 3,
         // C ABI 边界层（DD-081）：只在 `db` 之上，**不允许**被下层反向依赖。
         // 它是唯一允许 `extern "C"` 的模块，也是唯一做 `catch_unwind` 的地方。
         "capi" => 4,
@@ -120,17 +125,22 @@ fn module_dependency_direction_matches_design() {
     assert_eq!(
         declared,
         BTreeSet::from([
+            "backup".to_string(),
             "capi".to_string(),
             "cost".to_string(),
             "db".to_string(),
             "io".to_string(),
             "loglimit".to_string(),
             "lsm".to_string(),
+            "lock".to_string(),
             "metrics".to_string(),
+            "namespace".to_string(),
             "options".to_string(),
             "simd".to_string(),
             "types".to_string(),
+            "verify".to_string(),
             "vlog".to_string(),
+            "watch".to_string(),
         ]),
         "顶层模块集合与 12 篇 §1.1 不一致"
     );
@@ -300,6 +310,12 @@ fn every_error_variant_has_constructor_and_unique_prefix() {
         ),
         ("ReadOnly", "库已只读:", Error::ReadOnly("x".into())),
         ("Stalled", "写入被水位拒绝", Error::Stalled("x".into())),
+        ("Locked", "目录被占用（可重试）:", Error::Locked("x".into())),
+        (
+            "FormatUnsupported",
+            "格式版本不受支持（需要升级引擎）:",
+            Error::FormatUnsupported("x".into()),
+        ),
     ];
 
     let mut src = String::new();
@@ -597,6 +613,9 @@ fn error_codes_are_stable_and_never_reused() {
         (8, ErrorCode::InvalidOptions),
         (9, ErrorCode::ReadOnly),
         (10, ErrorCode::Stalled),
+        (11, ErrorCode::InternalPanic),
+        (12, ErrorCode::Locked),
+        (13, ErrorCode::FormatUnsupported),
     ];
 
     // ① 码与变体双向一致
@@ -620,6 +639,8 @@ fn error_codes_are_stable_and_never_reused() {
         Error::InvalidOptions("x".into()),
         Error::ReadOnly("x".into()),
         Error::Stalled("x".into()),
+        Error::Locked("x".into()),
+        Error::FormatUnsupported("x".into()),
     ];
     let mut codes = std::collections::BTreeSet::new();
     for e in &samples {
@@ -633,4 +654,5 @@ fn error_codes_are_stable_and_never_reused() {
     );
     assert_eq!(Error::ReadOnly("x".into()).code(), ErrorCode::ReadOnly);
     assert_eq!(Error::Stalled("x".into()).code(), ErrorCode::Stalled);
+    assert_eq!(Error::Locked("x".into()).code(), ErrorCode::Locked);
 }

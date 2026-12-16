@@ -417,17 +417,62 @@ fn build_compaction(
             });
         }
 
-        // L0：全部文件（见模块注释）
-        let mut inputs: Vec<FileMeta> = v.files_at_level(0).into_iter().cloned().collect();
-        if inputs.is_empty() {
+        // L0：取"最老文件 + 与它区间重叠的全部 L0 文件"这一个闭包。
+        //
+        // 旧实现把**整个 L0** 一次性吞下：100k×4KB（write_buffer=64MB）在写满
+        // 8 个 L0 文件（655MB）时触发一次 655MB→640MB 的重写，耗时 1.09s，
+        // 而这段时间完全落在触发它的那一个 `put` 上（同步 compaction）。
+        //
+        // 闭包语义保证：同一个 key 的多版本只会出现在重叠的文件里，所以闭包内
+        // 一定能看到该 key 的全部版本（墓碑/旧版本丢弃规则仍然安全）；闭包之外
+        // 的文件与闭包区间不相交，可以留给下一轮。顺序写的场景（每次 flush 覆盖
+        // 一段连续 key）闭包通常只有 1 个文件，于是退化成"单文件下移"，配合
+        // 下面的 L0 trivial move 判定几乎零成本。
+        let mut pending: Vec<FileMeta> = v.files_at_level(0).into_iter().cloned().collect();
+        if pending.is_empty() {
             return None;
         }
         // 按 seqno_max 升序排列，输出顺序稳定（旧→新）
-        inputs.sort_by_key(|f| (f.seqno_max, f.sst_id));
-        let (lo, hi) = range_of(&inputs);
+        pending.sort_by_key(|f| (f.seqno_max, f.sst_id));
+        let mut inputs: Vec<FileMeta> = vec![pending.remove(0)];
+        let (mut lo, mut hi) = range_of(&inputs);
+        loop {
+            let mut grew = false;
+            let mut i = 0;
+            while i < pending.len() {
+                let f = &pending[i];
+                if f.largest_key >= lo && f.smallest_key <= hi {
+                    if f.smallest_key < lo {
+                        lo = f.smallest_key.clone();
+                    }
+                    if f.largest_key > hi {
+                        hi = f.largest_key.clone();
+                    }
+                    inputs.push(pending.remove(i));
+                    grew = true;
+                } else {
+                    i += 1;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
         let overlaps = overlapping(v, output_level, &lo, &hi);
+        // 合并范围必须把 overlaps 一起并进来：输出文件的 key 区间是
+        // **inputs ∪ overlaps**，而 `is_bottommost`（墓碑能否丢，DD-012）与
+        // grandparent 重叠都按这个完整区间判定。
+        //
+        // 漏掉这一步会让"闭包比 overlap 窄"时丢错墓碑：实测（differential seed 1）
+        // 闭包 [k003,k034]、L1 重叠文件 [k001,k039]，k001 的墓碑只存在于 overlap 里，
+        // 按闭包区间看 L2 的 k001 文件"不重叠"⇒ 墓碑被丢 ⇒ 删除的数据复活。
+        absorb(&overlaps, &mut lo, &mut hi);
         let grandparents = overlapping(v, output_level.saturating_add(1), &lo, &hi);
         let is_bottommost = is_bottommost(v, opts, output_level, &lo, &hi);
+        // 单文件 + 与目标层无重叠 ⇒ 下移是"改 manifest"而不是重写数据
+        // （LevelDB 只在 L>=1 做 trivial move；L0 单文件下移同样安全：它就是该
+        //  区间的唯一写入者，L0 里剩下的文件都在它之后、读路径仍先查 L0）。
+        let is_trivial_move = opts.trivial_move && inputs.len() == 1 && overlaps.is_empty();
         return Some(Compaction {
             level,
             output_level,
@@ -435,7 +480,7 @@ fn build_compaction(
             overlaps,
             grandparents,
             max_grandparent_overlap_bytes: opts.max_grandparent_overlap_bytes,
-            is_trivial_move: false,
+            is_trivial_move,
             is_bottommost,
             drop_inputs: false,
             reason,
@@ -454,8 +499,10 @@ fn build_compaction(
         .unwrap_or(0);
     let chosen = files[idx].clone();
     let inputs = vec![chosen.clone()];
-    let (lo, hi) = range_of(&inputs);
+    let (mut lo, mut hi) = range_of(&inputs);
     let overlaps = overlapping(v, output_level, &lo, &hi);
+    // 同 L0 分支：输出区间 = inputs ∪ overlaps，判定必须用完整区间。
+    absorb(&overlaps, &mut lo, &mut hi);
     let grandparents = overlapping(v, output_level.saturating_add(1), &lo, &hi);
 
     // trivial move：单文件 + 下层无重叠
@@ -478,15 +525,20 @@ fn build_compaction(
 fn range_of(files: &[FileMeta]) -> (Vec<u8>, Vec<u8>) {
     let mut lo = files[0].smallest_key.clone();
     let mut hi = files[0].largest_key.clone();
-    for f in &files[1..] {
-        if f.smallest_key < lo {
-            lo = f.smallest_key.clone();
+    absorb(&files[1..], &mut lo, &mut hi);
+    (lo, hi)
+}
+
+/// 把 `files` 的 key 区间并进 `[lo, hi]`（取并集的最小/最大）。
+fn absorb(files: &[FileMeta], lo: &mut Vec<u8>, hi: &mut Vec<u8>) {
+    for f in files {
+        if f.smallest_key < *lo {
+            *lo = f.smallest_key.clone();
         }
-        if f.largest_key > hi {
-            hi = f.largest_key.clone();
+        if f.largest_key > *hi {
+            *hi = f.largest_key.clone();
         }
     }
-    (lo, hi)
 }
 
 /// 某层与 `[lo, hi]` 有重叠的文件（按 key 升序）。
@@ -575,7 +627,7 @@ mod tests {
     }
 
     #[test]
-    fn l0_picks_all_files_when_over_soft_limit() {
+    fn l0_picks_oldest_file_when_ranges_are_disjoint() {
         let files: Vec<FileMeta> = (0..8)
             .map(|i| {
                 meta(
@@ -592,11 +644,61 @@ mod tests {
         let c = pick(&v, &LevelOptions::default()).expect("应选中 L0");
         assert_eq!(c.level, 0);
         assert_eq!(c.output_level, 1);
-        assert_eq!(c.inputs.len(), 8, "L0 必须全取");
+        // 区间互不相交 ⇒ 闭包只有最老的一个文件（避免一次性重写整个 L0）
+        assert_eq!(c.inputs.len(), 1, "L0 只取最老文件的闭包");
+        assert_eq!(c.inputs[0].seqno_max, 1);
+        assert!(c.is_trivial_move, "单文件且与 L1 无重叠 ⇒ 下移不重写数据");
         assert!(matches!(c.reason, PickReason::L0FileCount { files: 8 }));
+    }
+
+    #[test]
+    fn l0_picks_whole_overlap_closure() {
+        // 8 个文件的区间互相重叠 ⇒ 闭包必须包含全部（同一 key 的多版本不能被拆批）
+        let files: Vec<FileMeta> = (0..8)
+            .map(|i| meta(i + 1, 0, "a", "z", 1000, i + 1))
+            .collect();
+        let v = version_with(files);
+        let c = pick(&v, &LevelOptions::default()).expect("应选中 L0");
+        assert_eq!(c.inputs.len(), 8, "重叠闭包必须全取");
         // 输入按 seqno 升序（旧→新）
         assert_eq!(c.inputs[0].seqno_max, 1);
         assert_eq!(c.inputs[7].seqno_max, 8);
+        assert!(!c.is_trivial_move);
+    }
+
+    /// 回归：`is_bottommost` 必须按 **inputs ∪ overlaps** 的区间判定。
+    ///
+    /// 复现 differential seed 1 的数据丢失：闭包 `[k003,k034]`、L1 重叠文件
+    /// `[k001,k039]`、L2 有 `[k001,k001]`。只看闭包区间会认为"L2 不重叠 ⇒ 可以丢墓碑"，
+    /// 但 k001 的墓碑就在 overlap 文件里，丢掉后删除的 k001 会从 L2 的旧值复活。
+    #[test]
+    fn bottommost_covers_overlap_range() {
+        let mut files = vec![
+            meta(1, 0, "k007", "k029", 1000, 1), // 最老 ⇒ 闭包起点
+            meta(2, 0, "k003", "k034", 1000, 2), // 与上重叠 ⇒ 进闭包，区间扩到 k003..k034
+            meta(3, 1, "k001", "k039", 1000, 3), // L1 重叠：k001 的墓碑在这里
+            meta(4, 2, "k001", "k001", 1000, 4), // L2 旧值：k001 不能复活
+        ];
+        // 凑到 8 个 L0 文件触发 L0 评分，且这 6 个区间与闭包不相交
+        for i in 0..6u64 {
+            files.push(meta(
+                i + 5,
+                0,
+                &format!("z{i}"),
+                &format!("z{i}z"),
+                1000,
+                i + 3,
+            ));
+        }
+        let v = version_with(files);
+        let c = pick(&v, &LevelOptions::default()).expect("应选中 L0");
+        assert_eq!(c.level, 0);
+        assert_eq!(c.inputs.len(), 2, "闭包只含两个重叠文件");
+        assert_eq!(c.overlaps.len(), 1);
+        assert!(
+            !c.is_bottommost,
+            "输出区间含 overlap 的 k001，L2 有旧值 ⇒ 绝不能当最底层丢墓碑"
+        );
     }
 
     #[test]

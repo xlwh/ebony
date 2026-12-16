@@ -33,22 +33,27 @@ value 通常多大？
 按影响从大到小排。**一次只改一个**，改完用 [`performance.md`](performance.md) §2
 的命令量一遍。
 
-### 2.1 `vlog_enabled` + `inline_max_bytes`
+### 2.1 `vlog_enabled` + `inline_max_bytes`（默认开，按值大小自动分离）
 
 决定 value 放哪儿，是**结构性**选择，影响写放大、磁盘占用、读延迟三件事。
+
+默认 `vlog_enabled=true`：`≤ inline_max_bytes`（512B）的值内联，超过的进 vLog。
 
 | 配置 | 写放大 | 磁盘 | 命中读 | 适用 |
 |---|---|---|---|---|
 | `vlog_enabled=false` | 高（value 跟着 LSM 搬） | 大 | 快（值就在节点里） | value < 1KB |
 | `vlog_enabled=true`，`inline_max_bytes=512` | **低** | **小** | 慢一次随机读 | value ≥ 1KB |
 
-实测（4KB value，同一引擎）：开 vLog 后**写快 10%、磁盘省 24%、读慢 13%**
-（[`performance.md`](performance.md) §3.3）。
+实测（本地 4KB value、10 万键，同一引擎同口径，3 轮中位数）：写 / 点读两者在噪声内
+持平（写 151k vs 146–153k，读 255k vs 251k），收益在占用与写放大：**磁盘省 12%、
+常驻内存 904MB → 64MB**（远端口径）；代价是 `sync_writes=true` 时批写 44k → 27k ops/s
+—— vLog 要先 fsync 段、再 fsync WAL。
 
 ```rust
 let mut o = Options::new("/data/mydb");
-o.vlog_enabled = true;
 o.inline_max_bytes = 512;   // ≤ block_bytes / 4，否则启动校验失败
+// 写入密集且开 sync_writes 时，如果值只有几百字节，可以关掉整个分离：
+// o.vlog_enabled = false;
 ```
 
 **约束**：`inline_max_bytes ≤ block_bytes / 4`。默认 512 对应 block 16KB；

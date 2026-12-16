@@ -1,0 +1,398 @@
+# stage write              at=97ms
+# stage reverse_scan       at=162ms
+# check engine=ebony workload=ttl_expire alive=0/10000 (want 0)
+# stage ttl                at=616ms
+# stage seq_next           at=634ms
+# stage ns                 at=665ms
+# check engine=ebony workload=subscribe_write delivered=9986 dropped=0
+# stage subscribe          at=680ms
+# check engine=ebony workload=restore live=120003 restored=120003
+# stage backup+restore     at=885ms
+# stage close              at=885ms
+# check engine=ebony workload=readonly_write err=ebony: code=9 库已只读: 库以只读方式打开（read_only=true），写入不可用
+# stage readonly           at=1.08s
+# check engine=ebony workload=mem_mode dir_created=no
+# stage mem                at=1.324s
+# check engine=ebony workload=drop before=120003 deleted=20000 want=20000 after=100003 pfx=k00000009 range=[k000000040000,k000000050000)
+# stage drop               at=1.677s
+# stage write              at=1.795s
+# stage reverse_scan       at=1.856s
+# check engine=ebony workload=ttl_expire alive=0/10000 (want 0)
+# stage ttl                at=2.317s
+# stage seq_next           at=2.327s
+# stage ns                 at=2.353s
+# check engine=ebony workload=subscribe_write delivered=9984 dropped=0
+# stage subscribe          at=2.367s
+# check engine=ebony workload=restore live=120003 restored=120003
+# stage backup+restore     at=2.568s
+# stage close              at=2.568s
+# check engine=ebony workload=readonly_write err=ebony: code=9 库已只读: 库以只读方式打开（read_only=true），写入不可用
+# stage readonly           at=2.811s
+# check engine=ebony workload=mem_mode dir_created=no
+# stage mem                at=3.105s
+# check engine=ebony workload=drop before=120003 deleted=20000 want=20000 after=100003 pfx=k00000009 range=[k000000040000,k000000050000)
+# stage drop               at=3.412s
+# stage write              at=3.484s
+# stage reverse_scan       at=3.538s
+# check engine=ebony workload=ttl_expire alive=0/10000 (want 0)
+# stage ttl                at=3.985s
+# stage seq_next           at=3.996s
+# stage ns                 at=4.026s
+# check engine=ebony workload=subscribe_write delivered=9985 dropped=0
+# stage subscribe          at=4.04s
+# check engine=ebony workload=restore live=120003 restored=120003
+# stage backup+restore     at=4.251s
+# stage close              at=4.251s
+# check engine=ebony workload=readonly_write err=ebony: code=9 库已只读: 库以只读方式打开（read_only=true），写入不可用
+# stage readonly           at=4.441s
+# check engine=ebony workload=mem_mode dir_created=no
+# stage mem                at=4.687s
+# check engine=ebony workload=drop before=120003 deleted=20000 want=20000 after=100003 pfx=k00000009 range=[k000000040000,k000000050000)
+# stage drop               at=4.995s
+# summary engine=ebony backup_MBps=309 restore_MBps=1092
+# stage write              at=84ms
+# stage reverse_scan       at=136ms
+# check engine=ebony-vlog workload=ttl_expire alive=0/10000 (want 0)
+# stage ttl                at=584ms
+# stage seq_next           at=597ms
+# stage ns                 at=631ms
+# check engine=ebony-vlog workload=subscribe_write delivered=4096 dropped=0
+# stage subscribe          at=642ms
+# check engine=ebony-vlog workload=restore live=120003 restored=120003
+# stage backup+restore     at=861ms
+# stage close              at=861ms
+# check engine=ebony-vlog workload=readonly_write err=ebony: code=9 库已只读: 库以只读方式打开（read_only=true），写入不可用
+# stage readonly           at=1.124s
+# check engine=ebony-vlog workload=mem_mode dir_created=no
+# stage mem                at=1.364s
+# check engine=ebony-vlog workload=drop before=120003 deleted=20000 want=20000 after=100003 pfx=k00000009 range=[k000000040000,k000000050000)
+# stage drop               at=1.631s
+# stage write              at=1.718s
+# stage reverse_scan       at=1.769s
+# check engine=ebony-vlog workload=ttl_expire alive=0/10000 (want 0)
+# stage ttl                at=2.218s
+# stage seq_next           at=2.229s
+# stage ns                 at=2.259s
+# check engine=ebony-vlog workload=subscribe_write delivered=9991 dropped=0
+# stage subscribe          at=2.27s
+# check engine=ebony-vlog workload=restore live=120003 restored=120003
+# stage backup+restore     at=2.491s
+# stage close              at=2.491s
+# check engine=ebony-vlog workload=readonly_write err=ebony: code=9 库已只读: 库以只读方式打开（read_only=true），写入不可用
+# stage readonly           at=2.707s
+# check engine=ebony-vlog workload=mem_mode dir_created=no
+# stage mem                at=2.975s
+# check engine=ebony-vlog workload=drop before=120003 deleted=20000 want=20000 after=100003 pfx=k00000009 range=[k000000040000,k000000050000)
+# stage drop               at=3.304s
+# stage write              at=3.39s
+# stage reverse_scan       at=3.472s
+# check engine=ebony-vlog workload=ttl_expire alive=0/10000 (want 0)
+# stage ttl                at=3.92s
+# stage seq_next           at=3.932s
+# stage ns                 at=3.96s
+# check engine=ebony-vlog workload=subscribe_write delivered=9987 dropped=0
+# stage subscribe          at=3.97s
+# check engine=ebony-vlog workload=restore live=120003 restored=120003
+# stage backup+restore     at=4.172s
+# stage close              at=4.172s
+# check engine=ebony-vlog workload=readonly_write err=ebony: code=9 库已只读: 库以只读方式打开（read_only=true），写入不可用
+# stage readonly           at=4.447s
+# check engine=ebony-vlog workload=mem_mode dir_created=no
+# stage mem                at=4.686s
+# check engine=ebony-vlog workload=drop before=120003 deleted=20000 want=20000 after=100003 pfx=k00000009 range=[k000000040000,k000000050000)
+# stage drop               at=4.964s
+# summary engine=ebony-vlog backup_MBps=312 restore_MBps=1007
+# stage write              at=137ms
+# stage reverse_scan       at=148ms
+# stage ttl                at=148ms
+# stage seq_next           at=290ms
+# stage ns                 at=516ms
+# stage subscribe          at=516ms
+# check engine=bbolt workload=restore live=100000 restored=100000
+# stage backup+restore     at=562ms
+# stage close              at=563ms
+# check engine=bbolt workload=readonly_write err=database is in read-only mode
+# stage readonly           at=726ms
+# stage mem                at=726ms
+# check engine=bbolt workload=drop before=100000 deleted=20000 want=20000 after=80000 pfx=k00000009 range=[k000000040000,k000000050000)
+# stage drop               at=748ms
+# stage write              at=869ms
+# stage reverse_scan       at=879ms
+# stage ttl                at=879ms
+# stage seq_next           at=996ms
+# stage ns                 at=1.195s
+# stage subscribe          at=1.195s
+# check engine=bbolt workload=restore live=100000 restored=100000
+# stage backup+restore     at=1.269s
+# stage close              at=1.271s
+# check engine=bbolt workload=readonly_write err=database is in read-only mode
+# stage readonly           at=1.421s
+# stage mem                at=1.421s
+# check engine=bbolt workload=drop before=100000 deleted=20000 want=20000 after=80000 pfx=k00000009 range=[k000000040000,k000000050000)
+# stage drop               at=1.45s
+# stage write              at=1.557s
+# stage reverse_scan       at=1.568s
+# stage ttl                at=1.568s
+# stage seq_next           at=1.687s
+# stage ns                 at=1.868s
+# stage subscribe          at=1.868s
+# check engine=bbolt workload=restore live=100000 restored=100000
+# stage backup+restore     at=1.908s
+# stage close              at=1.909s
+# check engine=bbolt workload=readonly_write err=database is in read-only mode
+# stage readonly           at=2.074s
+# stage mem                at=2.074s
+# check engine=bbolt workload=drop before=100000 deleted=20000 want=20000 after=80000 pfx=k00000009 range=[k000000040000,k000000050000)
+# stage drop               at=2.098s
+# summary engine=bbolt backup_MBps=2327 restore_MBps=1706
+# stage write              at=191ms
+# stage reverse_scan       at=267ms
+# check engine=badger workload=ttl_expire alive=0/10000 (want 0)
+# stage ttl                at=868ms
+# stage seq_next           at=953ms
+# stage ns                 at=1.036s
+# check engine=badger workload=subscribe_write delivered=10025 dropped=0
+# stage subscribe          at=1.082s
+# check engine=badger workload=restore live=120002 restored=120002
+# stage backup+restore     at=1.653s
+# stage close              at=1.71s
+# check engine=badger workload=readonly_write err=No sets or deletes are allowed in a read-only transaction
+# stage readonly           at=2.134s
+# check engine=badger workload=mem_mode dir_created=no
+# stage mem                at=2.604s
+# check engine=badger workload=drop before=120002 deleted=10000 want=10000 after=110002 pfx=k00000009 range=[k000000040000,k000000050000)
+# stage drop               at=2.904s
+# stage write              at=3.061s
+# stage reverse_scan       at=3.141s
+# check engine=badger workload=ttl_expire alive=0/10000 (want 0)
+# stage ttl                at=3.784s
+# stage seq_next           at=3.896s
+# stage ns                 at=4.001s
+# check engine=badger workload=subscribe_write delivered=10025 dropped=0
+# stage subscribe          at=4.052s
+# check engine=badger workload=restore live=120002 restored=120002
+# stage backup+restore     at=4.558s
+# stage close              at=4.61s
+# check engine=badger workload=readonly_write err=No sets or deletes are allowed in a read-only transaction
+# stage readonly           at=5.046s
+# check engine=badger workload=mem_mode dir_created=no
+# stage mem                at=5.431s
+# check engine=badger workload=drop before=120002 deleted=10000 want=10000 after=110002 pfx=k00000009 range=[k000000040000,k000000050000)
+# stage drop               at=5.683s
+# stage write              at=5.853s
+# stage reverse_scan       at=5.931s
+# check engine=badger workload=ttl_expire alive=0/10000 (want 0)
+# stage ttl                at=6.554s
+# stage seq_next           at=6.636s
+# stage ns                 at=6.718s
+# check engine=badger workload=subscribe_write delivered=10025 dropped=0
+# stage subscribe          at=6.759s
+# check engine=badger workload=restore live=120002 restored=120002
+# stage backup+restore     at=7.325s
+# stage close              at=7.403s
+# check engine=badger workload=readonly_write err=No sets or deletes are allowed in a read-only transaction
+# stage readonly           at=7.812s
+# check engine=badger workload=mem_mode dir_created=no
+# stage mem                at=8.238s
+# check engine=badger workload=drop before=120002 deleted=10000 want=10000 after=110002 pfx=k00000009 range=[k000000040000,k000000050000)
+# stage drop               at=8.48s
+# summary engine=badger backup_MBps=123 restore_MBps=61
+# stage write              at=1.011s
+# stage reverse_scan       at=1.513s
+# check engine=ebony workload=ttl_expire alive=0/10000 (want 0)
+# stage ttl                at=2.145s
+# stage seq_next           at=2.16s
+# stage ns                 at=8.072s
+# check engine=ebony workload=subscribe_write delivered=9985 dropped=0
+# stage subscribe          at=8.129s
+# check engine=ebony workload=restore live=120003 restored=120003
+# stage backup+restore     at=10.605s
+# stage close              at=10.627s
+# check engine=ebony workload=readonly_write err=ebony: code=9 库已只读: 库以只读方式打开（read_only=true），写入不可用
+# stage readonly           at=11.177s
+# check engine=ebony workload=mem_mode dir_created=no
+# stage mem                at=12.898s
+# check engine=ebony workload=drop before=120003 deleted=20000 want=20000 after=100003 pfx=k00000009 range=[k000000040000,k000000050000)
+# stage drop               at=14.881s
+# stage write              at=16.018s
+# stage reverse_scan       at=16.503s
+# check engine=ebony workload=ttl_expire alive=0/10000 (want 0)
+# stage ttl                at=17.158s
+# stage seq_next           at=17.17s
+# stage ns                 at=23.018s
+# check engine=ebony workload=subscribe_write delivered=10000 dropped=0
+# stage subscribe          at=23.073s
+# check engine=ebony workload=restore live=120003 restored=120003
+# stage backup+restore     at=25.536s
+# stage close              at=25.555s
+# check engine=ebony workload=readonly_write err=ebony: code=9 库已只读: 库以只读方式打开（read_only=true），写入不可用
+# stage readonly           at=26.083s
+# check engine=ebony workload=mem_mode dir_created=no
+# stage mem                at=28.25s
+# check engine=ebony workload=drop before=120003 deleted=20000 want=20000 after=100003 pfx=k00000009 range=[k000000040000,k000000050000)
+# stage drop               at=30.589s
+# stage write              at=32.268s
+# stage reverse_scan       at=32.773s
+# check engine=ebony workload=ttl_expire alive=0/10000 (want 0)
+# stage ttl                at=33.42s
+# stage seq_next           at=33.431s
+# stage ns                 at=38.674s
+# check engine=ebony workload=subscribe_write delivered=9989 dropped=0
+# stage subscribe          at=38.755s
+# check engine=ebony workload=restore live=120003 restored=120003
+# stage backup+restore     at=41.608s
+# stage close              at=41.634s
+# check engine=ebony workload=readonly_write err=ebony: code=9 库已只读: 库以只读方式打开（read_only=true），写入不可用
+# stage readonly           at=42.335s
+# check engine=ebony workload=mem_mode dir_created=no
+# stage mem                at=44.624s
+# check engine=ebony workload=drop before=120003 deleted=20000 want=20000 after=100003 pfx=k00000009 range=[k000000040000,k000000050000)
+# stage drop               at=46.809s
+# summary engine=ebony backup_MBps=910 restore_MBps=1175
+# stage write              at=438ms
+# stage reverse_scan       at=803ms
+# check engine=ebony-vlog workload=ttl_expire alive=0/10000 (want 0)
+# stage ttl                at=1.415s
+# stage seq_next           at=1.43s
+# stage ns                 at=1.552s
+# check engine=ebony-vlog workload=subscribe_write delivered=9985 dropped=0
+# stage subscribe          at=1.853s
+# check engine=ebony-vlog workload=restore live=120003 restored=120003
+# stage backup+restore     at=3.914s
+# stage close              at=3.938s
+# check engine=ebony-vlog workload=readonly_write err=ebony: code=9 库已只读: 库以只读方式打开（read_only=true），写入不可用
+# stage readonly           at=4.654s
+# check engine=ebony-vlog workload=mem_mode dir_created=no
+# stage mem                at=7.088s
+# check engine=ebony-vlog workload=drop before=120003 deleted=20000 want=20000 after=100003 pfx=k00000009 range=[k000000040000,k000000050000)
+# stage drop               at=7.939s
+# stage write              at=8.626s
+# stage reverse_scan       at=9.098s
+# check engine=ebony-vlog workload=ttl_expire alive=0/10000 (want 0)
+# stage ttl                at=9.72s
+# stage seq_next           at=9.741s
+# stage ns                 at=9.9s
+# check engine=ebony-vlog workload=subscribe_write delivered=9985 dropped=0
+# stage subscribe          at=10.246s
+# check engine=ebony-vlog workload=restore live=120003 restored=120003
+# stage backup+restore     at=12.394s
+# stage close              at=12.409s
+# check engine=ebony-vlog workload=readonly_write err=ebony: code=9 库已只读: 库以只读方式打开（read_only=true），写入不可用
+# stage readonly           at=12.937s
+# check engine=ebony-vlog workload=mem_mode dir_created=no
+# stage mem                at=14.76s
+# check engine=ebony-vlog workload=drop before=120003 deleted=20000 want=20000 after=100003 pfx=k00000009 range=[k000000040000,k000000050000)
+# stage drop               at=15.68s
+# stage write              at=16.451s
+# stage reverse_scan       at=16.93s
+# check engine=ebony-vlog workload=ttl_expire alive=0/10000 (want 0)
+# stage ttl                at=17.582s
+# stage seq_next           at=17.601s
+# stage ns                 at=17.733s
+# check engine=ebony-vlog workload=subscribe_write delivered=9987 dropped=0
+# stage subscribe          at=18.044s
+# check engine=ebony-vlog workload=restore live=120003 restored=120003
+# stage backup+restore     at=20.408s
+# stage close              at=20.425s
+# check engine=ebony-vlog workload=readonly_write err=ebony: code=9 库已只读: 库以只读方式打开（read_only=true），写入不可用
+# stage readonly           at=20.923s
+# check engine=ebony-vlog workload=mem_mode dir_created=no
+# stage mem                at=23.25s
+# check engine=ebony-vlog workload=drop before=120003 deleted=20000 want=20000 after=100003 pfx=k00000009 range=[k000000040000,k000000050000)
+# stage drop               at=24.389s
+# summary engine=ebony-vlog backup_MBps=748 restore_MBps=1088
+# stage write              at=978ms
+# stage reverse_scan       at=1.204s
+# stage ttl                at=1.204s
+# stage seq_next           at=1.324s
+# stage ns                 at=1.951s
+# stage subscribe          at=1.952s
+# check engine=bbolt workload=restore live=100000 restored=100000
+# stage backup+restore     at=3.01s
+# stage close              at=3.037s
+# check engine=bbolt workload=readonly_write err=database is in read-only mode
+# stage readonly           at=3.431s
+# stage mem                at=3.431s
+# check engine=bbolt workload=drop before=100000 deleted=20000 want=20000 after=80000 pfx=k00000009 range=[k000000040000,k000000050000)
+# stage drop               at=3.73s
+# stage write              at=4.705s
+# stage reverse_scan       at=4.867s
+# stage ttl                at=4.867s
+# stage seq_next           at=4.981s
+# stage ns                 at=5.395s
+# stage subscribe          at=5.395s
+# check engine=bbolt workload=restore live=100000 restored=100000
+# stage backup+restore     at=6.351s
+# stage close              at=6.369s
+# check engine=bbolt workload=readonly_write err=database is in read-only mode
+# stage readonly           at=6.746s
+# stage mem                at=6.746s
+# check engine=bbolt workload=drop before=100000 deleted=20000 want=20000 after=80000 pfx=k00000009 range=[k000000040000,k000000050000)
+# stage drop               at=7.017s
+# stage write              at=9.029s
+# stage reverse_scan       at=9.167s
+# stage ttl                at=9.167s
+# stage seq_next           at=9.266s
+# stage ns                 at=9.772s
+# stage subscribe          at=9.772s
+# check engine=bbolt workload=restore live=100000 restored=100000
+# stage backup+restore     at=10.655s
+# stage close              at=10.672s
+# check engine=bbolt workload=readonly_write err=database is in read-only mode
+# stage readonly           at=11.018s
+# stage mem                at=11.018s
+# check engine=bbolt workload=drop before=100000 deleted=20000 want=20000 after=80000 pfx=k00000009 range=[k000000040000,k000000050000)
+# stage drop               at=11.304s
+# summary engine=bbolt backup_MBps=2476 restore_MBps=1518
+# stage write              at=465ms
+# stage reverse_scan       at=614ms
+# check engine=badger workload=ttl_expire alive=0/10000 (want 0)
+# stage ttl                at=1.386s
+# stage seq_next           at=1.486s
+# stage ns                 at=1.647s
+# check engine=badger workload=subscribe_write delivered=10025 dropped=0
+# stage subscribe          at=1.99s
+# check engine=badger workload=restore live=120002 restored=120002
+# stage backup+restore     at=3.96s
+# stage close              at=4s
+# check engine=badger workload=readonly_write err=No sets or deletes are allowed in a read-only transaction
+# stage readonly           at=4.518s
+# check engine=badger workload=mem_mode dir_created=no
+# stage mem                at=5.843s
+# check engine=badger workload=drop before=120002 deleted=10000 want=10000 after=110002 pfx=k00000009 range=[k000000040000,k000000050000)
+# stage drop               at=6.214s
+# stage write              at=6.712s
+# stage reverse_scan       at=6.868s
+# check engine=badger workload=ttl_expire alive=0/10000 (want 0)
+# stage ttl                at=7.625s
+# stage seq_next           at=7.719s
+# stage ns                 at=7.879s
+# check engine=badger workload=subscribe_write delivered=10025 dropped=0
+# stage subscribe          at=8.176s
+# check engine=badger workload=restore live=120002 restored=120002
+# stage backup+restore     at=10.38s
+# stage close              at=10.413s
+# check engine=badger workload=readonly_write err=No sets or deletes are allowed in a read-only transaction
+# stage readonly           at=10.933s
+# check engine=badger workload=mem_mode dir_created=no
+# stage mem                at=12.266s
+# check engine=badger workload=drop before=120002 deleted=10000 want=10000 after=110002 pfx=k00000009 range=[k000000040000,k000000050000)
+# stage drop               at=12.628s
+# stage write              at=13.072s
+# stage reverse_scan       at=13.213s
+# check engine=badger workload=ttl_expire alive=0/10000 (want 0)
+# stage ttl                at=13.968s
+# stage seq_next           at=14.058s
+# stage ns                 at=14.239s
+# check engine=badger workload=subscribe_write delivered=10025 dropped=0
+# stage subscribe          at=14.775s
+# check engine=badger workload=restore live=120002 restored=120002
+# stage backup+restore     at=16.894s
+# stage close              at=16.933s
+# check engine=badger workload=readonly_write err=No sets or deletes are allowed in a read-only transaction
+# stage readonly           at=17.45s
+# check engine=badger workload=mem_mode dir_created=no
+# stage mem                at=18.929s
+# check engine=badger workload=drop before=120002 deleted=10000 want=10000 after=110002 pfx=k00000009 range=[k000000040000,k000000050000)
+# stage drop               at=19.306s
+# summary engine=badger backup_MBps=571 restore_MBps=513

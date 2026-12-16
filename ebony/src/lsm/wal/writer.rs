@@ -98,6 +98,31 @@ impl WalWriter {
         })
     }
 
+    /// 只读打开（DD-093）：**不 create、不 truncate、不 append**。
+    ///
+    /// 只读库仍然需要这个句柄 —— `Core` 的字段是无条件存在的，而且
+    /// `offset()`/`log_number()` 对诊断有用。所有写入入口在只读库上会提前
+    /// 返回 `Error::ReadOnly`，因此这里的 fd 永远不会被写。
+    pub fn open_read_only(
+        io: &dyn IoBackend,
+        dir: &Path,
+        log_number: u64,
+    ) -> Result<Self, WalError> {
+        let path = dir.join(wal_file_name(log_number));
+        let file = io.open(&path, OpenOpts::read_only())?;
+        let offset = file.size()?;
+        Ok(WalWriter {
+            file,
+            path,
+            log_number,
+            offset,
+            synced_len: offset,
+            limit: WAL_FILE_BYTES_MIN,
+            buf: Vec::new(),
+            flushed: offset,
+        })
+    }
+
     /// 单文件上限（生效值）。
     pub fn limit(&self) -> u64 {
         self.limit
@@ -144,30 +169,29 @@ impl WalWriter {
         let block_off = (self.offset % WAL_BLOCK_SIZE as u64) as usize;
         let plan = plan_fragments(payload.len(), block_off);
         let mut cursor = 0usize;
-        let mut scratch: Vec<u8> = Vec::with_capacity(64);
+        let start = self.buf.len();
+        // 直接往攒批缓冲里写，不经中间 `scratch`：4KB×256 的批约 1MB，
+        // 多一次中转就多一次全量 memcpy（实测占该负载约 1/8 的写时间）。
         for piece in plan {
-            scratch.clear();
             match piece {
                 PlanPiece::ZeroPad(n) => {
-                    scratch.resize(n, 0);
+                    self.buf.resize(self.buf.len() + n, 0);
                 }
                 PlanPiece::Record {
                     rec_type,
                     payload_len,
                 } => {
                     append_phys_record(
-                        &mut scratch,
+                        &mut self.buf,
                         rec_type,
                         &payload[cursor..cursor + payload_len],
                     );
                     cursor += payload_len;
                 }
             }
-            // M3：进用户态缓冲攒批，不再逐片段 pwrite。
-            self.buf.extend_from_slice(&scratch);
-            self.offset += scratch.len() as u64;
         }
         debug_assert_eq!(cursor, payload.len(), "切分未覆盖全部 payload");
+        self.offset += (self.buf.len() - start) as u64;
         if self.buf.len() >= WAL_BUF_FLUSH_BYTES {
             self.flush_buf()?;
         }

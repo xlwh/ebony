@@ -97,7 +97,7 @@ fn decode_entry<'a>(
 
     let r = ValueRef::decode(take(data, cur, VALUE_REF_SIZE)?)?;
     cur += VALUE_REF_SIZE;
-    let inline = if r.kind() == RefKind::Inline {
+    let inline = if r.kind().has_payload() {
         let v = take(data, cur, r.len() as usize)?;
         cur += r.len() as usize;
         Some(v)
@@ -166,12 +166,14 @@ impl BlockBuilder {
     /// - `inline` 与 `value_ref` 的 kind 不匹配。
     pub fn add(&mut self, key: &[u8], value_ref: &ValueRef, inline: Option<&[u8]>) {
         match (value_ref.kind(), inline) {
-            (RefKind::Inline, Some(v)) => assert_eq!(
+            (RefKind::Inline | RefKind::ExpireInline, Some(v)) => assert_eq!(
                 v.len(),
                 value_ref.len() as usize,
                 "inline 字节数与 ValueRef.len 不一致"
             ),
-            (RefKind::Inline, None) => panic!("RefKind::Inline 必须提供 inline 字节"),
+            (RefKind::Inline | RefKind::ExpireInline, None) => {
+                panic!("内联引用必须提供 inline 字节")
+            }
             (_, Some(_)) => panic!("非 Inline 引用不得携带 inline 字节"),
             (_, None) => {}
         }

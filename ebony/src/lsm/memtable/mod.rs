@@ -18,7 +18,7 @@ pub mod arena;
 pub mod skiplist;
 
 pub use arena::Arena;
-pub use skiplist::{Entry, MemError, MemPayload, SkipIter, SkipList, MAX_HEIGHT};
+pub use skiplist::{Entry, MemError, MemPayload, SkipIter, SkipIterRev, SkipList, MAX_HEIGHT};
 
 use crate::types::internal_key::{append_into, user_key_of, ValueKind};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -169,6 +169,17 @@ impl MemTable {
     pub fn iter_from(&self, user_key: &[u8]) -> SkipIter<'_> {
         let probe = crate::types::internal_key::lookup_key(user_key);
         self.list.iter_from(&probe)
+    }
+
+    /// 反向迭代：从 `< user_key` 的最后一条开始递减（M3）。
+    pub fn iter_before(&self, user_key: &[u8]) -> SkipIterRev<'_> {
+        let probe = crate::types::internal_key::lookup_key(user_key);
+        self.list.iter_before(&probe)
+    }
+
+    /// 反向迭代：从最大 key 开始递减（M3）。
+    pub fn iter_rev(&self) -> SkipIterRev<'_> {
+        self.list.iter_rev()
     }
 
     /// 只返回每个 user_key 的**首版**（即最新版本）的迭代器。

@@ -170,8 +170,10 @@ impl<'a> SstWriter<'a> {
         self.entry_count += 1;
         match value_ref.kind() {
             RefKind::Delete => self.deleted_count += 1,
-            RefKind::Inline => self.inline_bytes += u64::from(value_ref.len()),
-            RefKind::Value | RefKind::VLog => {
+            RefKind::Inline | RefKind::ExpireInline => {
+                self.inline_bytes += u64::from(value_ref.len());
+            }
+            RefKind::Value | RefKind::VLog | RefKind::ExpireVLog => {
                 let e = self.vlog_refs.entry(value_ref.seg_id()).or_insert((0, 0));
                 e.0 += u64::from(value_ref.len());
                 e.1 += 1;
