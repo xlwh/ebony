@@ -19,7 +19,7 @@
 └───────────────────────┬──────────────────────────────────┘
                         │
 ┌───────────────────────▼──────────────────────────────────┐
-│  DB { core: RwLock<Core> }  —— 读并发 + 单写者             │
+│  DB { core: RwLock<Core>, write_mu }  —— 读并发 + 单写者     │
 └──────────────────────────────────────────────────────────┘
 ```
 
@@ -53,7 +53,9 @@ Go 绑定已经把这些封装掉了：返回值都是 Go 自己持有的副本�
 
 ### 2.3 线程安全
 
-- `ebony_db_t` **可跨线程使用**：内部 `RwLock`，多读并发、单写者串行。
+- `ebony_db_t` **可跨线程使用**：内部 `RwLock<Core>` + 独立写锁 `write_mu`，
+  多读并发、写者串行；flush 的 SST 落盘与 compaction 重写都在 `core` 写锁**之外**
+  执行，读者只等"提交 bookkeeping"的短临界区（DD-125）。
 - `ebony_cursor_t` **不是线程安全的**：一个游标只能串行使用。
 - **`ebony_cursor_free` 必须先于 `ebony_db_free`**：游标只保存字节串，不持有
   数据库的生命周期。
@@ -521,6 +523,122 @@ defer db.Close()
 - 内存库的容量只受进程内存限制：没有 IO 限速、没有后台 compaction 线程差异，
   memtable 阈值仍然生效（flush 只是把数据写进内存 SST）。
 - 不支持 `map_readonly`：数据在 `Vec<u8>` 里，读路径走 `pread` 而不是 mmap。
+
+### 3.12 TTL 读、key-only、快照反向与订阅前缀（DD-122~124）
+
+这一组补的是"宿主语言拿不到、只能自己包装"的四个缺口。**新符号只增不改**，
+v1 的 `ebony_get` / `ebony_cursor_new` / `ebony_subscribe` / 快照正向游标
+（`ebony_snapshot_cursor_new`）全部保留。
+
+**① 点查带过期时刻**（DD-122）：`ebony_get_with_expiry` / `GetWithExpiry`。
+过期时刻返回绝对 unix 毫秒，`0` 表示无 TTL；已过期与不存在等价（`found = 0`），
+不需要调用方自己比时间。
+
+```c
+uint8_t *val = NULL; size_t vlen = 0;
+int32_t found = 0; uint64_t expires_at = 0;
+ebony_get_with_expiry(db, (const uint8_t *)"sess:1", 6,
+                      &val, &vlen, &found, &expires_at, &err);
+if (found) {
+    /* expires_at == 0 表示永不过期；否则是 unix 毫秒 */
+    ebony_bytes_free(val, vlen);
+}
+```
+
+**② key-only 扫描**（DD-123）：`ebony_cursor_new_v3(..., key_only=1)` /
+`NewCursorKeyOnly` / `NewCursorRevKeyOnly`。引擎**不读 value 体**，省掉 vLog
+随机读与值拷贝；TTL 判定仍然生效（内联 TTL 行直接解出过期时刻，vLog TTL 行
+只多读 8 字节前缀）。
+
+```c
+ebony_cursor_t *cur = ebony_cursor_new_v3(
+    db, (const uint8_t *)"idx:", 4, (const uint8_t *)"idx;", 4,
+    /*reverse=*/0, /*key_only=*/1, &err);
+
+for (;;) {
+    uint8_t *buf; size_t len, n;
+    /* key-only 游标**必须**用 v2 帧：v1 帧没有 expires_at 字段 */
+    ebony_cursor_next_buf_v2(cur, 512, &buf, &len, &n, &err);
+    if (n == 0) break;
+    /* 解析 [u32 n_rows]([u32 klen][u32 vlen][u64 exp][key][value])×n
+       key-only 行 vlen 恒为 0、无 value 字节 */
+}
+ebony_cursor_free(cur);
+```
+
+对 key-only 游标调 `ebony_cursor_next_buf`（v1 帧）会返回
+`EBONY_ERR_INVALID_OPTIONS`（8）；调 `ebony_cursor_next_n` 则每行 value 为空。
+
+**③ 快照游标反向 + key-only**（DD-123）：
+`ebony_snapshot_cursor_new_v2(snap, ..., reverse, key_only, &err)` /
+`Snapshot.NewCursorRev` / `Snapshot.NewCursorRevKeyOnly`。此前快照游标只有正向，
+与 `Snapshot.PrefixScan` 支持 Reverse 的契约不一致；现在两个开关可自由组合。
+区间仍是半开 `[lo, hi)`，`reverse` 只改遍历方向。
+
+```c
+ebony_snapshot_t *snap = ebony_snapshot_new(db, &err);
+ebony_cursor_t *rev = ebony_snapshot_cursor_new_v2(
+    snap, NULL, 0, NULL, 0, /*reverse=*/1, /*key_only=*/1, &err);
+/* 取数同样用 ebony_cursor_next_buf_v2；销毁用 ebony_cursor_free */
+```
+
+**④ 订阅前缀下沉**（DD-124）：`ebony_subscribe_v2` / `SubscribePrefix`。
+过滤在**引擎内**完成，未命中的批次根本不入队，因此 `dropped` 仍然表示
+"与你相关的写丢了"；若在绑定层过滤，不相干的写会占队列槽位，计数就失去意义。
+
+```c
+ebony_subscription_t *s = ebony_subscribe_v2(
+    db, (const uint8_t *)"order:", 6, /*include_values=*/0, /*buffer=*/1024,
+    on_change, my_ctx, &err);
+uint64_t lost = ebony_subscription_dropped(s); /* 批次数，不是条目数 */
+```
+
+Go 侧四个缺口都已是方法，不必再手工拼帧：
+
+```go
+// ① TTL 点查
+val, expiresAt, found, err := db.GetWithExpiry([]byte("sess:1"))
+
+// ② key-only 扫描（必须用 NextBatchV2 取数）
+cur, err := db.NewCursorKeyOnly([]byte("idx:"), []byte("idx;"))
+defer cur.Close()
+for {
+    rows, err := cur.NextBatchV2(512)
+    if err != nil { return err }
+    if len(rows) == 0 { break }
+    for _, r := range rows {
+        _ = r.Key             // key
+        _ = r.ExpiresAt       // 绝对 unix 毫秒；0 = 无 TTL
+        // r.Value 在 key-only 游标下恒为空
+    }
+}
+
+// ③ 快照反向 key-only（带 value 的快照反向用 snap.NewCursorRev）
+snap, err := db.NewSnapshot()
+defer snap.Close()
+rcur, err := snap.NewCursorRevKeyOnly(nil, nil)
+defer rcur.Close()
+
+// ④ 订阅前缀
+sub, err := db.SubscribePrefix([]byte("order:"), 1024, false) // prefix, buffer, includeValues
+defer sub.Close()
+for ev := range sub.Events() { _ = ev }
+lost := sub.Dropped() // 批次数
+```
+
+**语义要点**
+
+- `expires_at` 是**绝对** unix 毫秒，与 `PutTTL` 的"相对时长"口径不同：写入用
+  相对时长，读出用绝对时刻（`0` = 无 TTL）。
+- 过期条目**不会出现在任何读结果里**（`get` / `multi_get` / 游标 / 快照），
+  所以 `expires_at` 只对"还活着"的行有意义。
+- key-only 省的是 vLog 读与值拷贝，**不省 TTL 判定**：带 TTL 的行仍然会被
+  正确过滤，不会因为没读 value 就把过期数据扫出来。
+- 快照的 `reverse` / `key_only` 可以一起用；`Snapshot.NewCursorRev` 是带 value
+  的反向游标，`NewCursorRevKeyOnly` 才是 key-only。
+- 前缀为空（C 侧 `prefix == NULL && prefix_len == 0`，Go 侧 `nil`）等价于不过滤，
+  与 v1 行为一致；`prefix == NULL` 但 `prefix_len > 0` 返回
+  `EBONY_ERR_INVALID_OPTIONS`。
 
 ## 4. 性能边界（必须如实理解）
 

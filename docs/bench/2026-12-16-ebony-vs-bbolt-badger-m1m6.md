@@ -924,6 +924,9 @@ memtable、group commit、range tombstone 三项仍未做（§14.6 逐项说明�
   切换与退出 drain；当前 flush 在写锁内同步做，100B 写 1.29M ops/s 已高于两个对手（§14.4），
   收益主要在"大 value + 高写入"下的 flush 停顿（4KB `write_sync` 1ms 级）。代价是错误处理、
   崩溃恢复边界、`Drop` 语义都要重写，收益/风险比不如本轮读路径。
+
+  > 后续：DD-125 已把 flush 的 SST 落盘与 compaction 重写移到 `core` 写锁**之外**，
+  > 读不再等待（证据见 §16.1）。后台线程仍未做，剩下的收益只是"下一次写不被 flush 拖慢"。
 - **③ 并发 group commit**。现在 `sync_writes=true` 时每次 ack 自己 fsync，4 线程不合并
   （100B `write_sync` 2.05k ops/s，bbolt 1.75k / badger 2.58k）。要做就得让写锁内让出 CPU
   （condvar + 提交队列），与"单写者串行"的简单模型正面冲突。

@@ -319,8 +319,8 @@ int32_t ebony_get(ebony_db_t *db, const uint8_t *key, size_t key_len,
 /*
  * 单条读取 + 过期时刻。契约同 ebony_get，另外：
  *
- *   *out_expires_at  绝对 unix 毫秒（与 ebony_put_ttl 的口径一致）；
- *                    0 表示该 key **没有 TTL**（永不过期）。
+ *   *out_expires_at  绝对 unix 毫秒（写入侧 ebony_put_ttl 的 ttl_ms 是相对时长，
+ *                    这里是换算后的绝对时刻）；0 表示该 key **没有 TTL**（永不过期）。
  *
  * 未命中（*out_found == 0）或已过期（引擎判定为不存在）时，*out_expires_at
  * 恒为 0，*out_val 为 NULL。

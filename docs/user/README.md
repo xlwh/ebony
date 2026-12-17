@@ -15,6 +15,8 @@ KV 分离），目标是在"半读半写、value 4KB"的负载下用**默认配�
 | [`tuning.md`](tuning.md) | 调优指南：决策树、关键参数、按场景的配置、并发模型 | 负载偏离默认目标时 |
 | [`troubleshooting.md`](troubleshooting.md) | 错误码速查、故障排查、备份/监控/升级 | 出问题、上生产 |
 | [`multilang.md`](multilang.md) | C ABI 与 Go/Python/Java 接入、内存所有权、一致性测试 | 非 Rust 语言接入 |
+| [`../dev/README.md`](../dev/README.md) | **开发文档**：模块地图、读写路径、锁模型、测试门禁、扩展流程 | 改引擎代码 |
+| [`../marketing/README.md`](../marketing/README.md) | **推广一页纸**：定位、差异化、实测数据、适用/不适用场景 | 选型、对外介绍 |
 
 **建议阅读顺序**：先本文 → 要评估性能看 `performance.md` → 要上生产看
 `tuning.md` 与 `troubleshooting.md`。
@@ -146,6 +148,11 @@ db.close()?;
 段、LSM 里只留 16B `ValueRef`。所以只有"值在 512B~1KB 之间、又想内联"这类场景才需要动它：
 调大 `inline_max_bytes` 即可，不必整个关掉。
 
+> 语言差异：Rust `Options::new()` 与 C 的 `ebony_db_open` / `ebony_options_new()`
+> 默认 `vlog_enabled = true`。**Go 的 `ebony.Options{}` 零值会把 `VlogEnabled=false`
+> 显式传给引擎**，需要 `ebony.Options{VlogEnabled: true}` 才与 Rust 默认一致
+> （C 的 `ebony_db_open_v2` 同样按传入的 `vlog_enabled` 取值）。
+
 | 负载 | 建议 | 理由 |
 |---|---|---|
 | value < 512B | 默认（自动内联） | 分离对它们不生效 |
@@ -186,9 +193,89 @@ o.levels.fifo_max_bytes = 8 * 1024 * 1024 * 1024; // 8GB 上限
 
 ---
 
-## 5. 运维工具
+## 5. 常用能力：TTL、过期时刻、订阅、快照、备份
 
-### 5.1 `ebony-inspect`
+### 5.1 逐条 TTL 与"读过期时刻"
+
+```rust
+use std::time::Duration;
+
+db.put_with_ttl(b"session:abc", b"...", Duration::from_secs(1800))?;
+// 也可直接给绝对时刻（unix 毫秒）：
+db.expire_at(b"session:abc", ebony::now_unix_ms() + 60_000)?;
+
+// 拿 value + 绝对过期时刻（None = 永不过期）：
+if let Some((v, expires_at)) = db.get_with_expiry(b"session:abc")? {
+    // expires_at: Option<u64>，unix 毫秒
+}
+```
+
+- 过期是**读时不可见**：已过期的 key 与不存在等价（`get` 返回 `None`），
+  数据由 compaction 回收（DD-095）。
+- 过期时刻**不额外占空间**：它编码在 value 的前 8 字节里，`get` 会剥掉。
+- 批量写用 `WriteBatch::put_with_ttl`（相对 TTL，提交时折算成绝对时刻）。
+
+### 5.2 变更订阅
+
+```rust
+let sub = db.subscribe_prefix(4096, true, b"order:")?;  // 队列 4096，带 value
+loop {
+    let Some(batch) = sub.recv_timeout(Duration::from_secs(1)) else {
+        if !sub.is_active() { break; }   // 超时则继续等，close 后退出
+        continue;
+    };
+    for ch in &batch.changes {
+        // ch.key / ch.kind / ch.value（include_values=false 时为 None）
+    }
+}
+```
+
+`subscribe(buffer, include_values)` 订阅全量；`subscribe_prefix` 在**引擎内**按 key
+前缀过滤，所以 `dropped_events()` 只统计"该投递却被队列挤掉"的批次（DD-124）。
+生产上务必把它接进监控：非零说明消费跟不上。
+
+### 5.3 快照扫描与反向遍历
+
+```rust
+// 正向：游标内部持快照，扫描期间写入不影响结果
+let mut cur = db.scan_cursor(b"user:", b"user;");
+loop {
+    let batch = cur.next_batch(1000)?;
+    if batch.is_empty() { break; }
+}
+
+// 反向：按键降序（M3）
+let mut rev = db.scan_cursor_rev(b"user:", b"user;");
+loop {
+    let batch = rev.next_batch(1000)?;
+    if batch.is_empty() { break; }
+}
+
+// 只取 key 不取 value（DD-123）：引擎不读 vLog、不验 CRC
+let snap = db.scan_snapshot();
+let (rows, _more) = db.scan_page_key_only_with(
+    &snap, Some(b"user:"), None, Some(b"user;"), 1000, /*key_only=*/true,
+)?;
+```
+
+`ScanCursor` / `RevScanCursor` 每批之间释放读锁，写线程能插进来；峰值内存与批大小
+成正比，与区间大小无关。C ABI / Go 侧的快照游标同样支持反向与 key-only（见
+[`multilang.md`](multilang.md) §3.12）。
+
+### 5.4 备份与恢复
+
+```rust
+db.backup_to(Path::new("/backup/ebony-2026-12-17"))?;      // 在线热备
+DB::restore_from_dir(src, dst)?;                          // 恢复到新目录
+```
+
+备份是"manifest + 仍被引用的 SST/vLog 段"的一致快照（M2），可以在写入进行中执行。
+
+---
+
+## 6. 运维工具
+
+### 6.1 `ebony-inspect`
 
 ```bash
 ebony-inspect verify   /data/mydb   # 10 项一致性检查，0=健康 1=有问题 2=用法错
@@ -202,7 +289,7 @@ ebony-inspect sst      /data/mydb <sst_id>   # 单文件块级详情
 SST footer/索引/bloom 可解析、SST 内 key 有序、vLog 段引用有效、无孤儿 `.tmp`、
 seqno 单调。
 
-### 5.2 指标
+### 6.2 指标
 
 ```rust
 let m = db.metrics();
@@ -213,7 +300,7 @@ println!("{}", m.render_prometheus()); // Prometheus 文本格式
 关键指标：写放大（`sst_bytes_written / user_bytes_written`）、stall 次数、
 vLog 活/垃圾字节。
 
-### 5.3 代价模型与建议器
+### 6.3 代价模型与建议器
 
 ```rust
 let report = ebony::cost::estimate(&opts, workload);
@@ -226,27 +313,28 @@ for s in ebony::cost::suggest(&opts, &report) {
 
 ---
 
-## 6. 已知边界
+## 7. 已知边界
 
 | 边界 | 说明 |
 |---|---|
-| 单写者 | **读可并发、写必须串行**：`DB` 内部是 `RwLock<Core>`，`get`/`scan` 等走读锁可多线程并发，`put`/`write` 等走写锁。多线程写请由调用方加锁（DD-032 的同步 compaction 依赖此前提）。详见 [`tuning.md`](tuning.md) §6 |
+| 单写者 | **读可并发、写要串行**：`DB` 用一把独立写锁（`write_mu`）串行化写者，`get`/`scan` 等只碰读锁，**多线程读没问题**；多线程写请由调用方串行化。详见 [`tuning.md`](tuning.md) §6 与 DD-125 |
+| 读不被写阻塞 | flush 的 SST 落盘、compaction 的重写都在 `core` 写锁**之外**执行，读者只在"提交 bookkeeping"的短临界区等待（DD-125）。大批次写入不会把读延迟拖到秒级 |
 | 单 flusher | 同一时刻只有一个 memtable 在 flush（DD-015 的新鲜度模型依赖它） |
-| 同步 compaction | compaction 在写路径上执行，不占后台线程；大 compaction 会让写入短暂变慢 |
-| 无 TTL | 过期数据请用 Fifo 层或应用层删除 |
+| 无后台线程 | flush / compaction 仍在**调用方的写线程**上执行（已不阻塞读者），大 compaction 会让下一次写变慢 |
+| TTL | 支持逐条 TTL（`put_with_ttl` / `expire_at`，DD-095）：过期条目读时不可见、compaction 回收。**没有**"整库/整层过期策略"，日志型负载仍可配合 `Fifo` 层 |
 | io_uring | Linux 专属；初始化失败自动降级 `pread`/`pwrite`（08 篇 §3），用 `cargo run -p ebony-io --features io-uring --example backend` 查看实际生效后端 |
-| 无事务 | 只保证单批 `write` 的原子可见性，没有跨批事务 |
+| 无事务 | 只保证单批 `write` 的原子可见性（WAL 一条记录），没有跨批事务、没有 SSI 回滚 |
 
 ---
 
-## 6.1 出问题了去哪查
+## 7.1 出问题了去哪查
 
 错误码速查、写入被 `Stalled` 拒绝怎么退避、数据校验失败怎么处置、备份/监控/升级，
 都在 [`troubleshooting.md`](troubleshooting.md)。
 
 ---
 
-## 7. 参数校验
+## 8. 参数校验
 
 `Options` 在 `DB::open` 时**统一校验**，非法组合立刻失败并说清原因，不会
 让你运行几小时后才以"性能莫名其妙地差"的形式发现。

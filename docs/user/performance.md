@@ -184,7 +184,7 @@ ONLY_SURVEY=1 OUT=/root/bench/results N=100000 REPS=3 ./run.sh    # 17 个能力
 | pebble | 1,240,390 | 713,053 | 557,615 | 5.5 MB |
 | bbolt | 472,544 | 1,216,311 | 2,195,595 | 16.0 MB |
 
-**4 KB value，内联路径（`vlog_enabled=false`，默认）**
+**4 KB value，内联路径（显式 `vlog_enabled=false`；下表是本文数据采集时的旧默认）**
 
 | 引擎 | 写 | 命中读 | 未命中读 | 磁盘 |
 |---|---|---|---|---|
@@ -209,6 +209,9 @@ ONLY_SURVEY=1 OUT=/root/bench/results N=100000 REPS=3 ./run.sh    # 17 个能力
 - **未命中读一直是 ebony 快 1.5~2.3×**：bloom + 不取 value，路径更短。
 - **vLog 让 4KB 写反超 Pebble（0.95×）且磁盘 260.8 → 197.8 MB**，代价是命中读
   再慢 13%。注意本基准**读前不 flush**，值还在 memtable，vLog 的优势被低估了。
+- **默认值已经变了**：`vlog_enabled` 现在默认 `true`（> `inline_max_bytes` 自动分离），
+  所以 4KB 负载默认走第三张表（vLog 行）。上面的内联数据只用于对照"关掉分离会怎样"；
+  Go 绑定 `Options{}` 的零值会显式传 `false`，需要 `VlogEnabled: true` 才与 Rust 默认一致。
 
 ### 3.3 vLog 开关的影响（同一引擎，4KB）
 

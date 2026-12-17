@@ -214,32 +214,45 @@ o.vlog_enabled = false;             // 小内存下别开，省一次随机读�
 
 ## 6. 并发模型（调参前必须理解）
 
-`DB` 内部是 `RwLock<Core>`：
+`DB` 内部是"一把读者共享读锁 + 一把写者串行锁"（DD-125）：
 
 | 操作 | 锁 | 并发度 |
 |---|---|---|
-| `get` / `multi_get` / `scan` / `scan_range` / `stats` / `metrics` | 读锁 | **多读者并发** |
-| `put` / `delete` / `write` / `write_batch` / `flush` / `compact_range` | 写锁 | **单写者** |
+| `get` / `multi_get` / `scan` / `scan_cursor` / `stats` / `metrics` | `core` 读锁 | **多读者并发** |
+| `put` / `delete` / `write` / `write_batch` / `flush` / `compact_range` / `gc_once` | `write_mu` → 短持 `core` 写锁 | **单写者** |
+
+关键变化：**写者内部再分两段**。追加 WAL、写 memtable、提交 manifest 这些
+毫秒级以下的操作持 `core` 写锁；flush 的 SST 落盘与 compaction 的重写在
+`core` 写锁**之外**执行（`write_mu` 仍持有，所以写者之间依旧串行）。
 
 所以：
 
 - **多线程读没问题**，把 `DB` 放进 `Arc` 即可；
-- **写必须串行**。多线程写请在调用方加锁，或让一个线程专职写、其余线程读；
-- **长扫描不阻塞点查**（都是读锁），但**会阻塞写**（写锁要等所有读者退出）。
+- **写必须串行**。多线程写会在 `write_mu` 上排队，不需要调用方再加锁；
+- **长扫描不阻塞点查**（都是读锁），但**会阻塞写**（写锁要等所有读者退出）；
+- **flush / compaction 不再阻塞读**：读者只在"提交 bookkeeping"的短临界区等待。
+  全量重建索引那种大批次写入，不会再让点查延迟跳到秒级。
 
 长扫描 + 高写入的场景，用 `ScanCursor` 分批取，而不是 `scan()` 一次拿全量：
 
 ```rust
 let mut cur = db.scan_cursor(b"user:", b"user;");
-while let Ok(batch) = cur.next_batch(1000) {
+loop {
+    let batch = cur.next_batch(1000)?;
     if batch.is_empty() { break; }
     for (k, v) in batch { /* ... */ }
     // 每批之间会释放读锁，写线程能插进来
 }
 ```
 
-`scan_cursor` 拿的是**快照**（冻结文件集合 + memtable），所以扫描期间即使有写入，
-结果也是一致的、不会重复或漏 key。峰值内存与批大小成正比，与区间大小无关。
+`scan_cursor` 拿的是**快照**（冻结文件集合 + `mem` + `imm`），所以扫描期间即使有
+写入和 flush，结果也是一致的、不会重复或漏 key。峰值内存与批大小成正比，与区间
+大小无关。
+
+**写者要避开的唯一反模式**：在持有 `DB` 引用时做长事务式逻辑（先在读线程里
+攒几秒数据再一把 `write_batch`）。此时那一次提交本身是短的，但 memtable 会在
+一次提交里变大，随后的一次 flush 也更长 —— 换来的是写线程更长的停顿，而不是
+读延迟（读已经不受影响）。需要时用固定大小的批次循环提交。
 
 ---
 
