@@ -72,7 +72,7 @@ impl Inner {
         if !self.active.load(Ordering::Relaxed) {
             return;
         }
-        // LOCK-ORDER: L8 watch
+        // LOCK-ORDER: L8b state
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.closed {
             return;
@@ -110,7 +110,7 @@ impl Registry {
             dropped: AtomicU64::new(0),
             active: AtomicBool::new(true),
         });
-        // LOCK-ORDER: L8 watch
+        // LOCK-ORDER: L8a registry
         self.lock().push(Arc::clone(&inner));
         Subscription {
             inner,
@@ -120,51 +120,49 @@ impl Registry {
 
     /// 写路径调用：把一批变更推进每个订阅的队列。**不回调、不阻塞**。
     pub(crate) fn publish(&self, seqno: u64, ops: &[WriteOp]) {
-        // LOCK-ORDER: L8 watch
+        // LOCK-ORDER: L8a registry
         let subs = self.lock();
         if subs.is_empty() {
             return;
         }
-        let batch = Arc::new(ChangeBatch {
-            seqno,
-            changes: ops
-                .iter()
-                .map(|(k, v)| Change {
-                    key: k.clone(),
-                    kind: if v.is_some() {
-                        ChangeKind::Put
-                    } else {
-                        ChangeKind::Delete
-                    },
-                    value: v.clone(),
-                })
-                .collect(),
-        });
+        // 两份批次都**按需**构建，且同类订阅共享同一个 `Arc`：
+        // - 没有任何订阅要 value 时，`ops` 里的 value 一次都不 clone（大 value 场景
+        //   这是写锁内最贵的一步）；
+        // - 要去 value 的订阅共用一份"只带 key"的副本，不再每个订阅各克隆一遍。
+        let mut full: Option<Arc<ChangeBatch>> = None;
+        let mut bare: Option<Arc<ChangeBatch>> = None;
         for s in subs.iter() {
             let batch = if s.include_values {
-                Arc::clone(&batch)
+                Arc::clone(full.get_or_insert_with(|| Arc::new(build_batch(seqno, ops, true))))
             } else {
-                // 不需要值：单独做一份去掉 value 的副本，避免把大 value 留在队列里。
-                Arc::new(ChangeBatch {
-                    seqno,
-                    changes: batch
-                        .changes
-                        .iter()
-                        .map(|c| Change {
-                            key: c.key.clone(),
-                            kind: c.kind,
-                            value: None,
-                        })
-                        .collect(),
-                })
+                Arc::clone(bare.get_or_insert_with(|| Arc::new(build_batch(seqno, ops, false))))
             };
             s.push(batch);
         }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Arc<Inner>>> {
-        // LOCK-ORDER: L8 watch
+        // LOCK-ORDER: L8a registry
         self.subs.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// 按订阅需求构建变更批次；`with_values = false` 时不克隆 value。
+fn build_batch(seqno: u64, ops: &[WriteOp], with_values: bool) -> ChangeBatch {
+    ChangeBatch {
+        seqno,
+        changes: ops
+            .iter()
+            .map(|(k, v)| Change {
+                key: k.clone(),
+                kind: if v.is_some() {
+                    ChangeKind::Put
+                } else {
+                    ChangeKind::Delete
+                },
+                value: if with_values { v.clone() } else { None },
+            })
+            .collect(),
     }
 }
 
@@ -256,7 +254,7 @@ impl Subscription {
     /// 用途：C ABI 的投递线程退出前先 `close`，保证 `recv_timeout` 不再挂住。
     pub fn close(&self) {
         self.inner.active.store(false, Ordering::Relaxed);
-        // LOCK-ORDER: L8 watch
+        // LOCK-ORDER: L8b state
         let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         st.closed = true;
         st.queue.clear();
@@ -267,9 +265,15 @@ impl Subscription {
 
 impl Drop for Subscription {
     fn drop(&mut self) {
+        // 顺序与 `Registry::subscribe` / `publish` 一致（**registry → state**）：
+        // 先把 `Inner` 摘出注册表（此后写路径不会再为它构建批次），再关状态。
+        // 反序（先 state 再 registry）会和上面两处形成 ABBA 环。
+        {
+            // LOCK-ORDER: L8a registry
+            let mut subs = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            subs.retain(|s| !Arc::ptr_eq(s, &self.inner));
+        }
+        // 即便已经不在表里也要关：唤醒可能正阻塞在 `recv_timeout` 的消费者。
         self.close();
-        // LOCK-ORDER: L8 watch
-        let mut subs = self.registry.lock().unwrap_or_else(|e| e.into_inner());
-        subs.retain(|s| !Arc::ptr_eq(s, &self.inner));
     }
 }

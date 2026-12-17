@@ -2,18 +2,9 @@
 
 use ebony::db::KeyValue;
 use ebony::{Options, DB};
-use std::path::PathBuf;
 
-fn tmp(name: &str) -> PathBuf {
-    let p = std::env::temp_dir().join(format!(
-        "ebony-ns-{name}-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    let _ = std::fs::remove_dir_all(&p);
-    std::fs::create_dir_all(&p).unwrap();
-    p
-}
+mod common;
+use common::TempDir;
 
 fn open(dir: &std::path::Path) -> DB {
     let mut o = Options::new(dir);
@@ -23,7 +14,8 @@ fn open(dir: &std::path::Path) -> DB {
 
 #[test]
 fn namespaces_isolate_keys() {
-    let dir = tmp("iso");
+    let dir_td = TempDir::new("iso");
+    let dir = dir_td.path().to_path_buf();
     let db = open(&dir);
     let a = db.namespace(b"tenant-a").unwrap();
     let b = db.namespace(b"tenant-b").unwrap();
@@ -52,7 +44,8 @@ fn namespaces_isolate_keys() {
 #[test]
 fn prefix_does_not_collide_across_names() {
     // [0x01][len][name] 方案下，"ab"+"c" 与 "a"+"bc" 不冲突。
-    let dir = tmp("collide");
+    let dir_td = TempDir::new("collide");
+    let dir = dir_td.path().to_path_buf();
     let db = open(&dir);
     let ab = db.namespace(b"ab").unwrap();
     let a = db.namespace(b"a").unwrap();
@@ -74,7 +67,8 @@ fn prefix_does_not_collide_across_names() {
 
 #[test]
 fn scan_strips_prefix_and_orders_by_user_key() {
-    let dir = tmp("scan");
+    let dir_td = TempDir::new("scan");
+    let dir = dir_td.path().to_path_buf();
     let db = open(&dir);
     let ns = db.namespace(b"orders").unwrap();
     for k in [b"c".as_slice(), b"a", b"d", b"b"] {
@@ -100,7 +94,8 @@ fn scan_strips_prefix_and_orders_by_user_key() {
 
 #[test]
 fn exists_and_list() {
-    let dir = tmp("list");
+    let dir_td = TempDir::new("list");
+    let dir = dir_td.path().to_path_buf();
     let db = open(&dir);
     assert!(!db.namespace_exists(b"n1").unwrap());
     assert!(db.list_namespaces().unwrap().is_empty());
@@ -118,7 +113,8 @@ fn exists_and_list() {
 
 #[test]
 fn drop_removes_data_and_metadata() {
-    let dir = tmp("drop");
+    let dir_td = TempDir::new("drop");
+    let dir = dir_td.path().to_path_buf();
     let db = open(&dir);
     let ns = db.namespace(b"tmp").unwrap();
     for i in 0..500 {
@@ -144,7 +140,8 @@ fn drop_removes_data_and_metadata() {
 
 #[test]
 fn namespace_survives_reopen() {
-    let dir = tmp("reopen");
+    let dir_td = TempDir::new("reopen");
+    let dir = dir_td.path().to_path_buf();
     {
         let db = open(&dir);
         let ns = db.namespace(b"persist").unwrap();
@@ -160,7 +157,8 @@ fn namespace_survives_reopen() {
 
 #[test]
 fn bad_names_are_rejected() {
-    let dir = tmp("bad");
+    let dir_td = TempDir::new("bad");
+    let dir = dir_td.path().to_path_buf();
     let db = open(&dir);
     assert!(db.namespace(b"").is_err(), "空名字");
     assert!(db.namespace(&vec![b'x'; 256]).is_err(), "超过 255 字节");

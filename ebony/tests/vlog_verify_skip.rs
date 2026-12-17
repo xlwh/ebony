@@ -12,6 +12,9 @@
 use ebony::{Options, DB};
 use std::path::{Path, PathBuf};
 
+mod common;
+use common::TempDir;
+
 fn find_vlog(dir: &Path) -> Option<PathBuf> {
     fn walk(d: &std::path::Path, out: &mut Vec<PathBuf>) {
         let Ok(rd) = std::fs::read_dir(d) else {
@@ -34,15 +37,9 @@ fn find_vlog(dir: &Path) -> Option<PathBuf> {
 
 /// 跑一遍：写入 → flush → 首读 → 篡改段文件 → 再读。返回再读是否报错。
 fn corrupt_after_first_read(verify_entries: usize) -> bool {
-    let dir = std::env::temp_dir().join(format!(
-        "ebony-vvs-{}-{}",
-        std::process::id(),
-        verify_entries
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new(&format!("vvs-{verify_entries}"));
 
-    let mut o = Options::new(&dir);
+    let mut o = Options::new(dir.path());
     o.sync_writes = false;
     o.vlog_enabled = true;
     o.inline_max_bytes = 64; // 4KB 值必须落到 vLog
@@ -57,7 +54,7 @@ fn corrupt_after_first_read(verify_entries: usize) -> bool {
     assert_eq!(db.get(b"big-key").unwrap().as_deref(), Some(&val[..]));
 
     // 篡改段文件里该 entry 的 value 区域。
-    let path = find_vlog(&dir).expect("找不到 .vlog 段文件");
+    let path = find_vlog(dir.path()).expect("找不到 .vlog 段文件");
     let mut raw = std::fs::read(&path).unwrap();
     let n = raw.len();
     assert!(n > 200, "段文件太小：{n}");
@@ -69,7 +66,6 @@ fn corrupt_after_first_read(verify_entries: usize) -> bool {
     let second = db.get(b"big-key");
     let errored = second.is_err();
     db.close().unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
     errored
 }
 

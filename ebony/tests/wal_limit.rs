@@ -16,33 +16,9 @@
 //! 这些用例在修复前**必须失败**，否则说明没测到真问题。
 
 use ebony::{Options, DB};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("ebony-wallim-{}-{}-{}", std::process::id(), tag, n));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir { path }
-    }
-    fn dir(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+mod common;
+use common::TempDir;
 
 const VAL: usize = 4096;
 /// 写入总量约 200MB，**超过旧的 128MB 硬上限**。
@@ -89,7 +65,7 @@ fn verify_sample(db: &DB) {
 #[test]
 fn default_options_survive_writes_beyond_wal_file_bytes() {
     let tmp = TempDir::new("default");
-    let mut o = Options::new(tmp.dir());
+    let mut o = Options::new(tmp.path());
     o.sync_writes = false; // 本用例测容量不变量，不测持久性
     let db = DB::open(o).expect("打开失败");
 
@@ -103,7 +79,7 @@ fn default_options_survive_writes_beyond_wal_file_bytes() {
 #[test]
 fn explicit_large_write_buffer_still_works() {
     let tmp = TempDir::new("largebuf");
-    let mut o = Options::new(tmp.dir());
+    let mut o = Options::new(tmp.path());
     o.sync_writes = false;
     o.write_buffer_bytes = 256 * 1024 * 1024; // 旧默认值：远大于 WAL 上限
     let db = DB::open(o).expect("打开失败");
@@ -117,14 +93,14 @@ fn explicit_large_write_buffer_still_works() {
 #[test]
 fn single_batch_larger_than_wal_limit_is_rejected() {
     let tmp = TempDir::new("onebatch");
-    let mut o = Options::new(tmp.dir());
+    let mut o = Options::new(tmp.path());
     o.sync_writes = false;
     let db = DB::open(o).expect("打开失败");
 
     // 一批 200MB，超过 WAL 上限（自动推导为 512MB 时也可能不超；
     // 因此显式把 WAL 上限压到最小，构造"单批必然过大"的场景）。
     drop(db);
-    let mut o2 = Options::new(tmp.dir());
+    let mut o2 = Options::new(tmp.path());
     o2.sync_writes = false;
     o2.wal_file_bytes = 128 * 1024 * 1024; // 显式 128MB 上限
     let db2 = DB::open(o2).expect("打开失败");

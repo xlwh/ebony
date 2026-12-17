@@ -3,33 +3,10 @@
 //! 这三个接口是 12 篇明确列出的公共契约，之前只有底层 `write(&[WriteOp])`。
 
 use ebony::{Options, WriteBatch, DB};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::path::Path;
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("ebony-api-{}-{}-{}", std::process::id(), tag, n));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir { path }
-    }
-    fn dir(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+mod common;
+use common::TempDir;
 
 fn opts(dir: &Path) -> Options {
     let mut o = Options::new(dir);
@@ -44,7 +21,7 @@ fn opts(dir: &Path) -> Options {
 #[test]
 fn write_batch_puts_and_deletes_in_one_record() {
     let d = TempDir::new("batch");
-    let db = DB::open(opts(d.dir())).unwrap();
+    let db = DB::open(opts(d.path())).unwrap();
 
     db.put(b"gone", b"x").unwrap();
 
@@ -68,7 +45,7 @@ fn write_batch_puts_and_deletes_in_one_record() {
 #[test]
 fn write_batch_respects_max_batch_bytes() {
     let d = TempDir::new("batch-limit");
-    let mut o = opts(d.dir());
+    let mut o = opts(d.path());
     o.max_batch_bytes = 4096;
     let db = DB::open(o).unwrap();
 
@@ -85,7 +62,7 @@ fn write_batch_respects_max_batch_bytes() {
 #[test]
 fn multi_get_returns_per_key_results() {
     let d = TempDir::new("multi");
-    let db = DB::open(opts(d.dir())).unwrap();
+    let db = DB::open(opts(d.path())).unwrap();
     db.put(b"a", b"1").unwrap();
     db.put(b"c", b"3").unwrap();
     db.delete(b"b").unwrap();
@@ -104,7 +81,7 @@ fn multi_get_returns_per_key_results() {
 #[test]
 fn stats_reflect_levels_and_caches() {
     let d = TempDir::new("stats");
-    let db = DB::open(opts(d.dir())).unwrap();
+    let db = DB::open(opts(d.path())).unwrap();
 
     let s0 = db.stats();
     assert!(s0.level_files.iter().all(|n| *n == 0), "新库各层应为空");
@@ -137,7 +114,7 @@ fn write_batch_is_atomic_across_reopen() {
     // 一批写入后立刻重开（不做 flush）：整批必须都还在（WAL 一条记录）
     let d = TempDir::new("batch-reopen");
     {
-        let db = DB::open(opts(d.dir())).unwrap();
+        let db = DB::open(opts(d.path())).unwrap();
         let mut b = WriteBatch::new();
         for i in 0..50u32 {
             b.put(format!("k{i:03}").as_bytes(), format!("v{i}").as_bytes());
@@ -145,7 +122,7 @@ fn write_batch_is_atomic_across_reopen() {
         db.write_batch(&b).unwrap();
         db.close().unwrap();
     }
-    let db = DB::open(opts(d.dir())).unwrap();
+    let db = DB::open(opts(d.path())).unwrap();
     for i in 0..50u32 {
         assert_eq!(
             db.get(format!("k{i:03}").as_bytes())
@@ -160,7 +137,7 @@ fn write_batch_is_atomic_across_reopen() {
 #[test]
 fn compact_range_pushes_data_down_without_losing_it() {
     let d = TempDir::new("compact-range");
-    let db = DB::open(opts(d.dir())).unwrap();
+    let db = DB::open(opts(d.path())).unwrap();
 
     // 三批写入 + flush，制造多个 L0 文件（key 区间连续）
     for round in 0..3u32 {
@@ -207,7 +184,7 @@ fn compact_range_pushes_data_down_without_losing_it() {
 #[test]
 fn compact_range_empty_or_inverted_range_is_noop() {
     let d = TempDir::new("compact-empty");
-    let db = DB::open(opts(d.dir())).unwrap();
+    let db = DB::open(opts(d.path())).unwrap();
     db.put(b"k", b"v").unwrap();
     assert_eq!(db.compact_range(b"z", b"a").unwrap(), 0, "逆序区间应无操作");
     assert_eq!(db.compact_range(b"a", b"a").unwrap(), 0, "空区间应无操作");

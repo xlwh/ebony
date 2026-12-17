@@ -15,16 +15,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-fn tmp(name: &str) -> PathBuf {
-    let p = std::env::temp_dir().join(format!(
-        "ebony-ttl-test-{name}-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    let _ = std::fs::remove_dir_all(&p);
-    std::fs::create_dir_all(&p).unwrap();
-    p
-}
+mod common;
+use common::TempDir;
 
 fn fake_clock(start: u64) -> (Clock, Arc<AtomicU64>) {
     let t = Arc::new(AtomicU64::new(start));
@@ -41,7 +33,8 @@ fn opts_with_clock(dir: &PathBuf, clock: Clock) -> Options {
 
 #[test]
 fn ttl_visibility_is_shared_by_get_and_scan() {
-    let d = tmp("vis");
+    let d_td = TempDir::new("vis");
+    let d = d_td.path().to_path_buf();
     let (clock, now) = fake_clock(1_000_000);
     let db = DB::open(opts_with_clock(&d, clock)).unwrap();
 
@@ -75,7 +68,8 @@ fn ttl_visibility_is_shared_by_get_and_scan() {
 
 #[test]
 fn ttl_batch_and_expire_at() {
-    let d = tmp("batch");
+    let d_td = TempDir::new("batch");
+    let d = d_td.path().to_path_buf();
     let (clock, now) = fake_clock(2_000_000);
     let db = DB::open(opts_with_clock(&d, clock)).unwrap();
 
@@ -108,7 +102,8 @@ fn ttl_batch_and_expire_at() {
 
 #[test]
 fn expired_entries_stay_invisible_across_flush_reopen() {
-    let d = tmp("persist");
+    let d_td = TempDir::new("persist");
+    let d = d_td.path().to_path_buf();
     let (clock, now) = fake_clock(3_000_000);
     let o = opts_with_clock(&d, clock);
     {
@@ -132,7 +127,8 @@ fn expired_entries_stay_invisible_across_flush_reopen() {
 
 #[test]
 fn compaction_reclaims_expired_entries() {
-    let d = tmp("compact");
+    let d_td = TempDir::new("compact");
+    let d = d_td.path().to_path_buf();
     let (clock, now) = fake_clock(4_000_000);
     let o = opts_with_clock(&d, clock);
     let db = DB::open(o.clone()).unwrap();
@@ -175,7 +171,8 @@ fn compaction_reclaims_expired_entries() {
 
 #[test]
 fn vlog_values_support_ttl() {
-    let d = tmp("vlog");
+    let d_td = TempDir::new("vlog");
+    let d = d_td.path().to_path_buf();
     let (clock, now) = fake_clock(5_000_000);
     let mut o = opts_with_clock(&d, clock);
     o.write_buffer_bytes = 32 * 1024;
@@ -211,7 +208,8 @@ fn vlog_values_support_ttl() {
 
 #[test]
 fn manifest_version_is_two_and_newer_is_unsupported() {
-    let d = tmp("manifest");
+    let d_td = TempDir::new("manifest");
+    let d = d_td.path().to_path_buf();
     {
         let db = DB::open(Options::new(&d)).unwrap();
         db.put(b"a", b"1").unwrap();

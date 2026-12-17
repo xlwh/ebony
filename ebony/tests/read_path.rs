@@ -9,33 +9,10 @@
 //! | 跨 3 层 + 多 run 的 scan：严格升序、无重复、无复活墓碑 | §11 第 7 条 |
 
 use ebony::{Options, DB};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::path::Path;
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("ebony-read-{}-{}-{}", std::process::id(), tag, n));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir { path }
-    }
-    fn dir(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+mod common;
+use common::TempDir;
 
 fn opts(dir: &Path) -> Options {
     let mut o = Options::new(dir);
@@ -56,7 +33,7 @@ fn push_down(db: &mut DB) {
 #[test]
 fn newest_version_wins_across_memtable_l0_l1() {
     let d = TempDir::new("3layers");
-    let mut db = DB::open(opts(d.dir())).unwrap();
+    let mut db = DB::open(opts(d.path())).unwrap();
 
     // L1：最旧的值
     db.put(b"k", b"v1").unwrap();
@@ -86,7 +63,7 @@ fn newest_version_wins_across_memtable_l0_l1() {
 #[test]
 fn tombstone_in_l0_terminates_and_does_not_resurrect_l1() {
     let d = TempDir::new("tombstone");
-    let mut db = DB::open(opts(d.dir())).unwrap();
+    let mut db = DB::open(opts(d.path())).unwrap();
 
     // L1：有旧值
     db.put(b"k", b"old").unwrap();
@@ -117,7 +94,7 @@ fn bloom_false_positive_returns_none_not_error() {
     // 人为把 bloom 调到最小（1 bit/key）⇒ 假阳性率极高。
     // 关键断言：假阳性只允许"多读一次 SST"，**绝不能**返回错值或报错。
     let d = TempDir::new("bloom");
-    let mut o = opts(d.dir());
+    let mut o = opts(d.path());
     o.bloom_bits_per_key = 1;
     let mut db = DB::open(o).unwrap();
 
@@ -149,7 +126,7 @@ fn restart_boundary_keys_are_found() {
     // block 的 restart interval 是 16：让 key 恰好落在 restart 上、以及紧邻它，
     // 都能被 `Block::get` 命中（前缀压缩的边界容易写错）。
     let d = TempDir::new("restart");
-    let mut o = opts(d.dir());
+    let mut o = opts(d.path());
     o.block_bytes = 4096;
     let db = DB::open(o).unwrap();
 
@@ -175,7 +152,7 @@ fn restart_boundary_keys_are_found() {
 #[test]
 fn scan_across_three_levels_is_sorted_and_unique() {
     let d = TempDir::new("scan3");
-    let mut db = DB::open(opts(d.dir())).unwrap();
+    let mut db = DB::open(opts(d.path())).unwrap();
 
     // 三层各放一部分 key，且有覆盖（旧层有旧值）
     for i in (0..90u32).step_by(3) {
@@ -223,7 +200,7 @@ fn scan_across_three_levels_is_sorted_and_unique() {
 #[test]
 fn get_after_delete_then_reinsert_sees_new_value() {
     let d = TempDir::new("reinsert");
-    let mut db = DB::open(opts(d.dir())).unwrap();
+    let mut db = DB::open(opts(d.path())).unwrap();
     db.put(b"k", b"v1").unwrap();
     db.flush().unwrap();
     push_down(&mut db);

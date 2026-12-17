@@ -9,34 +9,10 @@
 //! （`O_DIRECT`/`mmap` 均未接入，见 DD-035/DD-067），故不在此文件覆盖。
 
 use ebony::io::{FaultConfig, FaultyFs, IoBackend, OpenOpts, SyncIo};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("ebony-ioc-{}-{}-{}", std::process::id(), tag, n));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir { path }
-    }
-    fn dir(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+mod common;
+use common::TempDir;
 
 /// 验收项 1：短写必须**续写至完成**，落盘内容与预期逐字节一致。
 ///
@@ -58,7 +34,7 @@ fn pwrite_all_survives_short_writes_byte_exactly() {
     );
     let io: &dyn IoBackend = &fs;
 
-    let path = d.dir().join("payload.bin");
+    let path = d.path().join("payload.bin");
     let f = io.open(&path, OpenOpts::create_rw()).unwrap();
 
     // 内容刻意做成"能被识别错位"的模式：第 i 字节 = i % 251
@@ -96,7 +72,7 @@ fn persistent_short_write_eventually_errors() {
         },
     );
     let io: &dyn IoBackend = &fs;
-    let p = d.dir().join("y.bin");
+    let p = d.path().join("y.bin");
     let f = io.open(&p, OpenOpts::create_rw()).unwrap();
     let data = vec![9u8; 4096];
     let err = f

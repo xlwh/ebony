@@ -8,33 +8,10 @@
 //! 有一条**独立**的精确重算路径来对照 —— 这就是 `DB::recount_vlog()`。
 
 use ebony::{Options, WriteBatch, DB};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::path::Path;
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("ebony-vacc-{}-{}-{}", std::process::id(), tag, n));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir { path }
-    }
-    fn dir(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+mod common;
+use common::TempDir;
 
 /// 小段 + 低阈值：让段很快 sealed、GC 容易触发。
 fn opts(dir: &Path) -> Options {
@@ -87,7 +64,7 @@ fn gc_to_convergence(db: &mut DB) -> u64 {
 #[test]
 fn live_bytes_deviation_within_0_1_percent() {
     let d = TempDir::new("live");
-    let db = DB::open(opts(d.dir())).unwrap();
+    let db = DB::open(opts(d.path())).unwrap();
 
     // 第一轮：写入 1200 个 key 的 512B 值（全走 vLog，约 600KB > 段大小 ⇒ 必有 sealed 段）
     let mut b = WriteBatch::new();
@@ -150,7 +127,7 @@ fn live_bytes_deviation_within_0_1_percent() {
 fn needs_recount_corrects_after_unclean_close() {
     let d = TempDir::new("recount");
     {
-        let db = DB::open(opts(d.dir())).unwrap();
+        let db = DB::open(opts(d.path())).unwrap();
         let mut b = WriteBatch::new();
         for i in 0..1200u32 {
             b.put(format!("k{i:04}").as_bytes(), &vec![(i % 251) as u8; 512]);
@@ -169,7 +146,7 @@ fn needs_recount_corrects_after_unclean_close() {
         // 直接 drop：模拟非干净关闭
     }
 
-    let db = DB::open(opts(d.dir())).unwrap();
+    let db = DB::open(opts(d.path())).unwrap();
     // 重放让计量不可信；第一次重算应把记录值校正到精确值
     let first = db.recount_vlog().unwrap();
     for r in &first {
@@ -202,7 +179,7 @@ fn needs_recount_corrects_after_unclean_close() {
 #[test]
 fn discardable_reaches_zero_after_100k_overwrites() {
     let d = TempDir::new("100k");
-    let mut o = opts(d.dir());
+    let mut o = opts(d.path());
     o.inline_max_bytes = 8; // 32B 的值必须走 vLog，才能产生 vLog 垃圾
                             // 阈值取极小值（校验要求 (0,1) 开区间）：只要段里有垃圾就回收。
                             // 默认 0.2 会放过"大部分存活"的段，那部分垃圾永远收不掉，无法验证"归零"。

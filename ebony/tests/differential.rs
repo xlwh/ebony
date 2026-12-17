@@ -9,33 +9,10 @@
 
 use ebony::{Options, DB};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::path::Path;
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("ebony-diff-{}-{}-{}", std::process::id(), tag, n));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir { path }
-    }
-    fn dir(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+mod common;
+use common::TempDir;
 
 /// 确定性伪随机（xorshift64*），保证失败可复现。
 struct Rng(u64);
@@ -93,7 +70,7 @@ fn run_seed(seed: u64, steps: usize) {
     let d = TempDir::new(&format!("s{seed}"));
     let mut rng = Rng::new(seed);
     let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
-    let mut db = DB::open(opts(d.dir())).unwrap();
+    let mut db = DB::open(opts(d.path())).unwrap();
     let key_space = 40u64;
 
     for step in 0..steps {
@@ -116,12 +93,12 @@ fn run_seed(seed: u64, steps: usize) {
             88..=93 => {
                 // 不 close 直接重开：验证 WAL 恢复
                 drop(db);
-                db = DB::open(opts(d.dir())).unwrap();
+                db = DB::open(opts(d.path())).unwrap();
             }
             _ => {
                 // close（会 flush）后重开
                 db.close().unwrap();
-                db = DB::open(opts(d.dir())).unwrap();
+                db = DB::open(opts(d.path())).unwrap();
             }
         }
 
@@ -182,7 +159,7 @@ fn reopen_after_mixed_workload() {
     let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
 
     {
-        let db = DB::open(opts(d.dir())).unwrap();
+        let db = DB::open(opts(d.path())).unwrap();
         for _ in 0..300 {
             let k = key_of(rng.below(30));
             if rng.below(10) < 8 {
@@ -206,7 +183,7 @@ fn reopen_after_mixed_workload() {
         // 不 close：靠 WAL 恢复
     }
 
-    let db = DB::open(opts(d.dir())).unwrap();
+    let db = DB::open(opts(d.path())).unwrap();
     for i in 0..30u64 {
         let key = key_of(i);
         assert_eq!(db.get(&key).unwrap(), model.get(&key).cloned(), "key={i}");

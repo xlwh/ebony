@@ -9,34 +9,11 @@
 
 use ebony::io::{FaultConfig, FaultyFs, IoBackend, SyncIo};
 use ebony::{Options, DB};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::path::Path;
 use std::sync::Arc;
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("ebony-db-{}-{}-{}", std::process::id(), tag, n));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir { path }
-    }
-    fn dir(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+mod common;
+use common::TempDir;
 
 fn opts(dir: &Path) -> Options {
     let mut o = Options::new(dir);
@@ -49,7 +26,7 @@ fn opts(dir: &Path) -> Options {
 #[test]
 fn put_get_delete_roundtrip() {
     let d = TempDir::new("basic");
-    let db = DB::open(opts(d.dir())).unwrap();
+    let db = DB::open(opts(d.path())).unwrap();
 
     db.put(b"a", b"1").unwrap();
     db.put(b"b", b"2").unwrap();
@@ -70,14 +47,14 @@ fn put_get_delete_roundtrip() {
 fn reopen_recovers_unflushed_writes_from_wal() {
     let d = TempDir::new("walrecover");
     {
-        let db = DB::open(opts(d.dir())).unwrap();
+        let db = DB::open(opts(d.path())).unwrap();
         for i in 0..100u32 {
             db.put(format!("k{i:04}").as_bytes(), format!("v{i}").as_bytes())
                 .unwrap();
         }
         // 不 flush，直接 drop（模拟进程退出，WAL 已 fsync）
     }
-    let db = DB::open(opts(d.dir())).unwrap();
+    let db = DB::open(opts(d.path())).unwrap();
     for i in 0..100u32 {
         assert_eq!(
             db.get(format!("k{i:04}").as_bytes()).unwrap().as_deref(),
@@ -92,7 +69,7 @@ fn reopen_recovers_unflushed_writes_from_wal() {
 fn flush_then_reopen_reads_from_sst() {
     let d = TempDir::new("flush");
     {
-        let db = DB::open(opts(d.dir())).unwrap();
+        let db = DB::open(opts(d.path())).unwrap();
         for i in 0..200u32 {
             db.put(format!("k{i:04}").as_bytes(), format!("v{i}").as_bytes())
                 .unwrap();
@@ -104,7 +81,7 @@ fn flush_then_reopen_reads_from_sst() {
         assert_eq!(db.get(b"after").unwrap().as_deref(), Some(&b"flush"[..]));
     }
 
-    let db = DB::open(opts(d.dir())).unwrap();
+    let db = DB::open(opts(d.path())).unwrap();
     assert_eq!(db.l0_file_count(), 1, "重启后应看到同一个 L0 文件");
     for i in 0..200u32 {
         assert_eq!(
@@ -119,7 +96,7 @@ fn flush_then_reopen_reads_from_sst() {
 #[test]
 fn newest_wins_across_memtable_and_l0() {
     let d = TempDir::new("newest");
-    let db = DB::open(opts(d.dir())).unwrap();
+    let db = DB::open(opts(d.path())).unwrap();
     db.put(b"k", b"v1").unwrap();
     db.flush().unwrap();
     db.put(b"k", b"v2").unwrap(); // 在 memtable 里
@@ -133,7 +110,7 @@ fn newest_wins_across_memtable_and_l0() {
 
     // 重启后仍然是最新值
     drop(db);
-    let db = DB::open(opts(d.dir())).unwrap();
+    let db = DB::open(opts(d.path())).unwrap();
     assert_eq!(db.get(b"k").unwrap().as_deref(), Some(&b"v2"[..]));
 }
 
@@ -141,14 +118,14 @@ fn newest_wins_across_memtable_and_l0() {
 fn tombstone_survives_flush_and_reopen() {
     let d = TempDir::new("tomb");
     {
-        let db = DB::open(opts(d.dir())).unwrap();
+        let db = DB::open(opts(d.path())).unwrap();
         db.put(b"gone", b"v").unwrap();
         db.flush().unwrap();
         db.delete(b"gone").unwrap();
         db.flush().unwrap();
         assert!(db.get(b"gone").unwrap().is_none());
     }
-    let db = DB::open(opts(d.dir())).unwrap();
+    let db = DB::open(opts(d.path())).unwrap();
     assert!(
         db.get(b"gone").unwrap().is_none(),
         "墓碑必须跨重启生效（上层 L0 覆盖下层）"
@@ -158,7 +135,7 @@ fn tombstone_survives_flush_and_reopen() {
 #[test]
 fn scan_returns_sorted_live_keys() {
     let d = TempDir::new("scan");
-    let db = DB::open(opts(d.dir())).unwrap();
+    let db = DB::open(opts(d.path())).unwrap();
     for k in ["b", "a", "d", "c"] {
         db.put(k.as_bytes(), b"v").unwrap();
     }
@@ -177,7 +154,7 @@ fn scan_returns_sorted_live_keys() {
 #[test]
 fn auto_flush_triggers_on_write_buffer() {
     let d = TempDir::new("autoflush");
-    let mut o = opts(d.dir());
+    let mut o = opts(d.path());
     o.write_buffer_bytes = 16 * 1024; // 最小合法值（>= 4 个 block），保证能触发
     o.sync_writes = false; // 加速
     let db = DB::open(o).unwrap();
@@ -202,7 +179,7 @@ fn crash_after_ack_keeps_all_data() {
     let io = Arc::new(FaultyFs::new(Arc::new(SyncIo::new()), FaultConfig::none()));
     {
         // sync_writes = true → 每次 put 返回前 WAL 已 fsync
-        let db = DB::open_with_io(opts(d.dir()), Arc::clone(&io) as Arc<dyn IoBackend>).unwrap();
+        let db = DB::open_with_io(opts(d.path()), Arc::clone(&io) as Arc<dyn IoBackend>).unwrap();
         for i in 0..50u32 {
             db.put(format!("k{i:04}").as_bytes(), format!("v{i}").as_bytes())
                 .unwrap();
@@ -211,7 +188,7 @@ fn crash_after_ack_keeps_all_data() {
     // 掉电：截断到最后一次成功 fsync 的长度
     io.simulate_crash().unwrap();
 
-    let db = DB::open_with_io(opts(d.dir()), Arc::clone(&io) as Arc<dyn IoBackend>).unwrap();
+    let db = DB::open_with_io(opts(d.path()), Arc::clone(&io) as Arc<dyn IoBackend>).unwrap();
     for i in 0..50u32 {
         assert_eq!(
             db.get(format!("k{i:04}").as_bytes()).unwrap().as_deref(),
@@ -226,7 +203,7 @@ fn unacked_writes_may_be_lost_but_db_still_opens() {
     let d = TempDir::new("crashnoack");
     let io = Arc::new(FaultyFs::new(Arc::new(SyncIo::new()), FaultConfig::none()));
     {
-        let mut o = opts(d.dir());
+        let mut o = opts(d.path());
         o.sync_writes = false; // 不 fsync：允许丢
         let db = DB::open_with_io(o, Arc::clone(&io) as Arc<dyn IoBackend>).unwrap();
         for i in 0..20u32 {
@@ -242,7 +219,7 @@ fn unacked_writes_may_be_lost_but_db_still_opens() {
     io.simulate_crash().unwrap();
 
     // 关键断言：能打开、不 panic、不返回错值（数据可以全丢）
-    let mut o = opts(d.dir());
+    let mut o = opts(d.path());
     o.sync_writes = false;
     let db = DB::open_with_io(o, Arc::clone(&io) as Arc<dyn IoBackend>).unwrap();
     for i in 0..20u32 {
@@ -257,7 +234,7 @@ fn unacked_writes_may_be_lost_but_db_still_opens() {
 #[test]
 fn many_keys_roundtrip() {
     let d = TempDir::new("many");
-    let mut o = opts(d.dir());
+    let mut o = opts(d.path());
     o.sync_writes = false;
     o.write_buffer_bytes = 1 << 20;
     let db = DB::open(o).unwrap();
@@ -285,7 +262,7 @@ fn many_keys_roundtrip() {
 #[ignore]
 fn one_million_keys_roundtrip() {
     let d = TempDir::new("million");
-    let mut o = opts(d.dir());
+    let mut o = opts(d.path());
     o.sync_writes = false;
     o.write_buffer_bytes = 64 << 20;
     let db = DB::open(o).unwrap();

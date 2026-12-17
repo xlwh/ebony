@@ -11,33 +11,9 @@
 use ebony::loglimit::LogLimiter;
 use ebony::{Options, WriteBatch, DB};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("ebony-stob-{}-{}-{}", std::process::id(), tag, n));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir { path }
-    }
-    fn dir(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+mod common;
+use common::TempDir;
 
 /// 把 `key=value` 形式的单行记录解析成 map（数组值保留原文）。
 fn parse_log_line(line: &str) -> BTreeMap<String, String> {
@@ -59,7 +35,7 @@ fn parse_log_line(line: &str) -> BTreeMap<String, String> {
 #[test]
 fn stall_event_log_line_can_reconstruct_the_scene() {
     let d = TempDir::new("stall");
-    let mut o = Options::new(d.dir());
+    let mut o = Options::new(d.path());
     o.write_buffer_bytes = 32 * 1024;
     o.block_bytes = 4096;
     o.target_file_bytes = 8192;

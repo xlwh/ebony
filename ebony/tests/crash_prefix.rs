@@ -24,38 +24,15 @@
 use ebony::io::{FaultConfig, FaultyFs, IoBackend, SyncIo};
 use ebony::{Options, DB};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::path::Path;
 use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
 // 基础设施
 // ---------------------------------------------------------------------------
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("ebony-pfx-{}-{}-{}", std::process::id(), tag, n));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir { path }
-    }
-    fn dir(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+mod common;
+use common::TempDir;
 
 /// 确定性伪随机（xorshift64*）。
 struct Rng(u64);
@@ -284,8 +261,8 @@ fn reopen_and_verify(dir: &Path, sync: bool) -> Snapshot {
 fn sync_crash_recovers_exactly_the_acked_state() {
     for crash_after in [15usize, 40, 70] {
         let d = TempDir::new(&format!("sync{crash_after}"));
-        let (expect, _history) = run_until_crash(d.dir(), true, 0xC0FFEE, crash_after);
-        let got = reopen_and_verify(d.dir(), true);
+        let (expect, _history) = run_until_crash(d.path(), true, 0xC0FFEE, crash_after);
+        let got = reopen_and_verify(d.path(), true);
         assert_eq!(
             got.len(),
             expect.len(),
@@ -308,8 +285,8 @@ fn sync_crash_recovers_exactly_the_acked_state() {
 fn relaxed_crash_recovers_some_acked_prefix() {
     for crash_after in [20usize, 45, 75] {
         let d = TempDir::new(&format!("relaxed{crash_after}"));
-        let (last, history) = run_until_crash(d.dir(), false, 0xBADF00D, crash_after);
-        let got = reopen_and_verify(d.dir(), false);
+        let (last, history) = run_until_crash(d.path(), false, 0xBADF00D, crash_after);
+        let got = reopen_and_verify(d.path(), false);
 
         // 恢复态必须命中历史中的某个快照（= 某个已 ack 前缀）
         let matched = history.iter().position(|snap| *snap == got);
@@ -339,8 +316,8 @@ fn relaxed_crash_recovers_some_acked_prefix() {
 #[test]
 fn recovered_state_never_invents_values() {
     let d = TempDir::new("invent");
-    let (last, history) = run_until_crash(d.dir(), false, 0x5EED, 60);
-    let got = reopen_and_verify(d.dir(), false);
+    let (last, history) = run_until_crash(d.path(), false, 0x5EED, 60);
+    let got = reopen_and_verify(d.path(), false);
 
     for (k, v) in &got {
         let seen = history

@@ -22,43 +22,22 @@
 
 use ebony::io::{CrashPoint, FaultConfig, FaultyFs, IoBackend, SyncIo};
 use ebony::{Options, WriteBatch, DB};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::path::Path;
 use std::sync::Arc;
 
-struct TempDir {
-    path: PathBuf,
-}
+mod common;
+use common::TempDir;
 
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("ebony-gcr-{}-{}-{}", std::process::id(), tag, n));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir { path }
-    }
-    fn dir(&self) -> &Path {
-        &self.path
-    }
-    fn segments(&self) -> Vec<String> {
-        let mut v: Vec<String> = std::fs::read_dir(&self.path)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.file_name().to_string_lossy().to_string())
-            .filter(|n| n.ends_with(".vlog"))
-            .collect();
-        v.sort();
-        v
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
+/// 目录下所有 vLog 段文件名（升序）。
+fn segments(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.ends_with(".vlog"))
+        .collect();
+    v.sort();
+    v
 }
 
 fn opts(dir: &Path) -> Options {
@@ -125,7 +104,7 @@ fn r3_crash_during_gc_copy_keeps_old_segment() {
     let d = TempDir::new("r3");
     let fs = faulty(None);
     {
-        let mut db = DB::open_with_io(opts(d.dir()), as_backend(&fs)).unwrap();
+        let mut db = DB::open_with_io(opts(d.path()), as_backend(&fs)).unwrap();
         seed(&mut db, 6);
         // 从这里开始注入
         fs.arm(FaultConfig {
@@ -148,7 +127,7 @@ fn r3_crash_during_gc_copy_keeps_old_segment() {
     fs.simulate_crash().unwrap();
 
     // 恢复：所有 key 必须可读（旧段完好，走旧 ref）
-    let db = DB::open_with_io(opts(d.dir()), clean()).unwrap();
+    let db = DB::open_with_io(opts(d.path()), clean()).unwrap();
     for i in 0..200u32 {
         let v = db
             .get(format!("k{i:04}").as_bytes())
@@ -171,7 +150,7 @@ fn r3_crash_during_gc_copy_keeps_old_segment() {
 fn r6_orphan_segment_after_manifest_commit_is_cleaned() {
     let d = TempDir::new("r6");
     let (seg_id, freed) = {
-        let mut db = DB::open(opts(d.dir())).unwrap();
+        let mut db = DB::open(opts(d.path())).unwrap();
         seed(&mut db, 6);
         // 回收掉至少一段（一次 `gc_once` 就够，垃圾率已远超阈值）
         let o = db
@@ -181,17 +160,17 @@ fn r6_orphan_segment_after_manifest_commit_is_cleaned() {
         (o.seg_id, o.freed_bytes)
     };
     let name = format!("{seg_id:08}.vlog");
-    assert!(!d.dir().join(&name).exists(), "GC 完成后段文件应已删除");
+    assert!(!d.path().join(&name).exists(), "GC 完成后段文件应已删除");
 
     // 模拟"manifest 已提交、unlink 前崩溃"：把文件重新造出来（内容无所谓，
     // 因为 manifest 已经不引用它 —— 这正是孤儿）
-    std::fs::write(d.dir().join(&name), vec![0u8; freed as usize]).unwrap();
-    assert!(d.dir().join(&name).exists());
+    std::fs::write(d.path().join(&name), vec![0u8; freed as usize]).unwrap();
+    assert!(d.path().join(&name).exists());
 
     // 重启：孤儿必须被清理
-    let db = DB::open(opts(d.dir())).unwrap();
+    let db = DB::open(opts(d.path())).unwrap();
     assert!(
-        !d.dir().join(&name).exists(),
+        !d.path().join(&name).exists(),
         "R6：manifest 未引用的段文件必须在打开时被清理（否则永久泄漏 {freed} 字节）"
     );
     // 数据仍然完好
@@ -209,13 +188,13 @@ fn r6_orphan_segment_after_manifest_commit_is_cleaned() {
 fn r6_live_segments_are_never_cleaned() {
     let d = TempDir::new("r6b");
     {
-        let mut db = DB::open(opts(d.dir())).unwrap();
+        let mut db = DB::open(opts(d.path())).unwrap();
         seed(&mut db, 3);
     }
-    let before = d.segments();
+    let before = segments(d.path());
     assert!(!before.is_empty(), "应有 vLog 段");
-    let db = DB::open(opts(d.dir())).unwrap();
-    let after = d.segments();
+    let db = DB::open(opts(d.path())).unwrap();
+    let after = segments(d.path());
     for name in &before {
         assert!(
             after.contains(name),
@@ -236,7 +215,7 @@ fn r6_live_segments_are_never_cleaned() {
 #[test]
 fn r7_after_unlink_everything_readable() {
     let d = TempDir::new("r7");
-    let mut db = DB::open(opts(d.dir())).unwrap();
+    let mut db = DB::open(opts(d.path())).unwrap();
     seed(&mut db, 6);
 
     let mut rounds = 0;
@@ -254,7 +233,7 @@ fn r7_after_unlink_everything_readable() {
     }
     drop(db);
     // 重启后仍可读（manifest 与文件系统一致）
-    let db = DB::open(opts(d.dir())).unwrap();
+    let db = DB::open(opts(d.path())).unwrap();
     for i in 0..200u32 {
         assert!(db.get(format!("k{i:04}").as_bytes()).unwrap().is_some());
     }
@@ -272,7 +251,7 @@ fn r7_after_unlink_everything_readable() {
 fn r8_corrupt_segment_isolates_errors() {
     let d = TempDir::new("r8");
     {
-        let db = DB::open(opts(d.dir())).unwrap();
+        let db = DB::open(opts(d.path())).unwrap();
         // 写到跨多个段
         for i in 0..800u32 {
             db.put(format!("k{i:04}").as_bytes(), &vec![(i % 251) as u8; 512])
@@ -280,7 +259,7 @@ fn r8_corrupt_segment_isolates_errors() {
         }
         db.flush().unwrap();
     }
-    let segs = d.segments();
+    let segs = segments(d.path());
     assert!(
         segs.len() >= 2,
         "需要多个段才能验证隔离，实际 {}",
@@ -288,13 +267,13 @@ fn r8_corrupt_segment_isolates_errors() {
     );
 
     // 破坏**最早**的段：翻掉第一条 entry 的 CRC 字段（entry 头 4B 是 crc）
-    let victim = d.dir().join(&segs[0]);
+    let victim = d.path().join(&segs[0]);
     let mut raw = std::fs::read(&victim).unwrap();
     assert!(raw.len() > 16);
     raw[0] ^= 0xFF;
     std::fs::write(&victim, &raw).unwrap();
 
-    let db = DB::open(opts(d.dir())).expect("单个段损坏不应导致无法打开");
+    let db = DB::open(opts(d.path())).expect("单个段损坏不应导致无法打开");
     let mut errs = 0;
     let mut oks = 0;
     for i in 0..800u32 {
@@ -336,9 +315,9 @@ fn unlink_happens_only_after_manifest_commit() {
     let fs = faulty(None);
     let segs_before;
     {
-        let mut db = DB::open_with_io(opts(d.dir()), as_backend(&fs)).unwrap();
+        let mut db = DB::open_with_io(opts(d.path()), as_backend(&fs)).unwrap();
         seed(&mut db, 6);
-        segs_before = d.segments();
+        segs_before = segments(d.path());
         assert!(!segs_before.is_empty());
 
         fs.arm(FaultConfig {
@@ -361,7 +340,7 @@ fn unlink_happens_only_after_manifest_commit() {
     fs.simulate_crash().unwrap();
 
     // 崩溃发生在 DropSegment 提交之前 ⇒ 所有段文件都还在
-    let after = d.segments();
+    let after = segments(d.path());
     for name in &segs_before {
         assert!(
             after.contains(name),
@@ -369,7 +348,7 @@ fn unlink_happens_only_after_manifest_commit() {
         );
     }
     // 数据全部可读（走旧 ref）
-    let db = DB::open(opts(d.dir())).unwrap();
+    let db = DB::open(opts(d.path())).unwrap();
     for i in 0..200u32 {
         assert!(
             db.get(format!("k{i:04}").as_bytes()).unwrap().is_some(),

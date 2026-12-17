@@ -112,7 +112,9 @@ impl Default for LevelOptions {
             tiered_runs: 4,
             fifo_max_bytes: 0,
             trivial_move: true,
-            // 10 × 默认 target_file_bytes(32MB)
+            // 祖父层重叠上限：**绝对值** 320MB，与 `target_file_bytes` 无关。
+            // （历史上按"10 × 默认 32MB"取这个数，但二者并不联动：把
+            //  `target_file_bytes` 改小后这个上限只是变得更宽松，不是错误。）
             max_grandparent_overlap_bytes: 320 * 1024 * 1024,
         }
     }

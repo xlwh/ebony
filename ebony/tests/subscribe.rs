@@ -4,23 +4,15 @@
 //! 以及"写路径不因订阅而阻塞"。
 
 use ebony::{ChangeKind, Options, DB};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-static DIR_SEQ: AtomicUsize = AtomicUsize::new(0);
+mod common;
+use common::TempDir;
 
-fn tmp_dir(tag: &str) -> PathBuf {
-    let n = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-    let p = std::env::temp_dir().join(format!("ebony-sub-{tag}-{}-{n}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&p);
-    p
-}
-
-fn open(tag: &str) -> (DB, PathBuf) {
-    let dir = tmp_dir(tag);
-    let mut o = Options::new(&dir);
+fn open(tag: &str) -> (DB, TempDir) {
+    let dir = TempDir::new(tag);
+    let mut o = Options::new(dir.path());
     // 订阅语义与 fsync 无关，关掉只影响耗时。
     o.sync_writes = false;
     let db = DB::open(o).expect("open");
@@ -80,7 +72,7 @@ fn events_are_ordered_and_complete() {
     assert_eq!(sub.dropped_events(), 0, "队列足够大时不应丢");
     drop(sub);
     drop(db);
-    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(dir.path());
 }
 
 /// 队列满：丢**最旧**，`dropped_events` 记的是批次数。
@@ -106,7 +98,7 @@ fn overflow_drops_oldest_and_counts_batches() {
     // include_values = false：队列里不带值。
     drop(sub);
     drop(db);
-    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(dir.path());
 }
 
 /// 注销之后不再产生事件；重新订阅只收新写。
@@ -129,7 +121,7 @@ fn drop_unsubscribes() {
 
     drop(second);
     drop(db);
-    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(dir.path());
 }
 
 /// `close` 之后 `recv_timeout` 立即返回 None（不会挂住投递线程）。
@@ -156,7 +148,7 @@ fn close_wakes_waiters() {
         "close 应立刻唤醒：{elapsed:?}"
     );
     drop(db);
-    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(dir.path());
 }
 
 /// 慢消费者不能拖慢写：写 2 万条时消费者故意不取，写耗时不因订阅而爆炸。
@@ -173,5 +165,5 @@ fn slow_consumer_does_not_block_writer() {
     assert!(sub.dropped_events() > 0, "小队列 + 不消费必然丢");
     drop(sub);
     drop(db);
-    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(dir.path());
 }

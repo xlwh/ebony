@@ -4,37 +4,10 @@
 //! 计数器漏加、重复加、gauge 不刷新，都会在这里暴露。
 
 use ebony::{Options, DB};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::path::Path;
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "ebony-metrics-{}-{}-{}",
-            std::process::id(),
-            tag,
-            n
-        ));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir { path }
-    }
-    fn dir(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+mod common;
+use common::TempDir;
 
 fn opts(dir: &Path) -> Options {
     let mut o = Options::new(dir);
@@ -51,7 +24,7 @@ fn opts(dir: &Path) -> Options {
 #[test]
 fn counters_track_operations() {
     let d = TempDir::new("counters");
-    let db = DB::open(opts(d.dir())).unwrap();
+    let db = DB::open(opts(d.path())).unwrap();
 
     for i in 0..10u32 {
         db.put(format!("k{i}").as_bytes(), b"value").unwrap();
@@ -88,7 +61,7 @@ fn counters_track_operations() {
 #[test]
 fn compaction_counters_and_write_amp() {
     let d = TempDir::new("compaction");
-    let db = DB::open(opts(d.dir())).unwrap();
+    let db = DB::open(opts(d.path())).unwrap();
     // 造多批 flush 触发 compaction
     for round in 0..6u32 {
         for i in 0..40u32 {
@@ -111,7 +84,7 @@ fn compaction_counters_and_write_amp() {
 #[test]
 fn vlog_gauges_reflect_live_and_garbage() {
     let d = TempDir::new("vlog");
-    let mut o = opts(d.dir());
+    let mut o = opts(d.path());
     o.vlog_enabled = true;
     o.inline_max_bytes = 64;
     o.vlog_gc_min_bytes = 0;
@@ -150,7 +123,7 @@ fn vlog_gauges_reflect_live_and_garbage() {
 #[test]
 fn prometheus_output_is_well_formed() {
     let d = TempDir::new("prom");
-    let db = DB::open(opts(d.dir())).unwrap();
+    let db = DB::open(opts(d.path())).unwrap();
     db.put(b"a", b"1").unwrap();
     let text = db.metrics().render_prometheus();
     assert!(text.contains("# TYPE ebony_puts_total counter"));
@@ -173,7 +146,7 @@ fn prometheus_output_is_well_formed() {
 #[test]
 fn stall_events_are_counted_when_watermark_hit() {
     let d = TempDir::new("stall");
-    let mut o = opts(d.dir());
+    let mut o = opts(d.path());
     // 把水位压到极低，任何 L0 文件都会触发
     o.levels.l0_soft_files = 1;
     o.levels.l0_slow_files = 2;
@@ -218,7 +191,7 @@ fn stall_events_are_counted_when_watermark_hit() {
 fn get_levels_probed_is_recorded() {
     // 07 篇 §9/§11：点查探测层数的中位数 ≤ 2，是 bloom 与层剪枝有效性的定量证据。
     let d = TempDir::new("levels");
-    let db = DB::open(opts(d.dir())).unwrap();
+    let db = DB::open(opts(d.path())).unwrap();
 
     // memtable 命中：0 层
     db.put(b"k", b"v").unwrap();

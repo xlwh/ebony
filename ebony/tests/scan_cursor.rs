@@ -6,33 +6,10 @@
 //! 且不重复、不遗漏、严格升序。
 
 use ebony::{Options, DB};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::path::Path;
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("ebony-cur-{}-{}-{}", std::process::id(), tag, n));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir { path }
-    }
-    fn dir(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+mod common;
+use common::TempDir;
 
 fn opts(dir: &Path) -> Options {
     let mut o = Options::new(dir);
@@ -63,7 +40,7 @@ fn collect_cursor(db: &DB, lo: &[u8], hi: &[u8], batch: usize) -> Vec<(Vec<u8>, 
 #[test]
 fn cursor_matches_scan_range_exactly() {
     let tmp = TempDir::new("diff");
-    let db = DB::open(opts(tmp.dir())).unwrap();
+    let db = DB::open(opts(tmp.path())).unwrap();
 
     for i in 0..5000u32 {
         db.put(format!("k{i:06}").as_bytes(), format!("v{i}").as_bytes())
@@ -120,7 +97,7 @@ fn cursor_matches_scan_range_exactly() {
 #[test]
 fn cursor_is_strictly_ascending_and_complete() {
     let tmp = TempDir::new("order");
-    let db = DB::open(opts(tmp.dir())).unwrap();
+    let db = DB::open(opts(tmp.path())).unwrap();
 
     for i in 0..3000u32 {
         db.put(format!("p{i:05}").as_bytes(), b"x").unwrap();
@@ -159,7 +136,7 @@ fn cursor_is_strictly_ascending_and_complete() {
 #[test]
 fn cursor_survives_flush_between_batches() {
     let tmp = TempDir::new("flushmid");
-    let db = DB::open(opts(tmp.dir())).unwrap();
+    let db = DB::open(opts(tmp.path())).unwrap();
 
     for i in 0..2000u32 {
         db.put(format!("f{i:05}").as_bytes(), b"v0").unwrap();
@@ -203,7 +180,7 @@ fn cursor_survives_flush_between_batches() {
 #[test]
 fn cursor_handles_zero_batch_size_gracefully() {
     let tmp = TempDir::new("zero");
-    let db = DB::open(opts(tmp.dir())).unwrap();
+    let db = DB::open(opts(tmp.path())).unwrap();
     for i in 0..50u32 {
         db.put(format!("z{i:03}").as_bytes(), b"v").unwrap();
     }
@@ -229,7 +206,7 @@ fn cursor_snapshot_never_loses_keys_across_flush() {
     let tmp = TempDir::new("snap");
     // 小 write buffer：让 flush 在扫描过程中真的发生。
     // 注意下限：写缓冲至少容纳 4 个 block（4×4096 = 16KiB），否则参数校验会拒绝。
-    let mut o = opts(tmp.dir());
+    let mut o = opts(tmp.path());
     o.write_buffer_bytes = 16 * 1024;
     let db = DB::open(o).unwrap();
 
@@ -276,7 +253,7 @@ fn cursor_snapshot_never_loses_keys_across_flush() {
 #[test]
 fn scan_snapshot_is_cheap_and_stable() {
     let tmp = TempDir::new("snapcheap");
-    let db = DB::open(opts(tmp.dir())).unwrap();
+    let db = DB::open(opts(tmp.path())).unwrap();
     for i in 0..100u32 {
         db.put(format!("q{i:03}").as_bytes(), b"v").unwrap();
     }

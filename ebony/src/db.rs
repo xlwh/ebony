@@ -59,18 +59,6 @@ pub type KeyValue = (Vec<u8>, Vec<u8>);
 /// 一次写入操作：`(key, Some(value))` = put，`(key, None)` = delete。
 pub type WriteOp = (Vec<u8>, Option<Vec<u8>>);
 
-/// 扫描行的落地方式（[`Core::scan_rows`] 的唯一出口）。
-///
-/// 两条路径共享同一套归并 / 边界判定 / TTL 过滤循环，只有"值写去哪"不同：
-///
-/// - `Visit`：写进跨行复用的 `scratch`，随后回调一次（Rust 闭包 / 旧 C 接口）；
-/// - `Buf`：**直写**序列化输出缓冲（C ABI 批量接口），值只落地一次 —— 4KB 值
-///   下比"先读进 `RowBuf.value`、再拷进输出缓冲"少一次整行 memcpy。
-pub(crate) enum RowSink<'a> {
-    Visit(&'a mut dyn FnMut(&[u8], &[u8])),
-    Buf(&'a mut Vec<u8>),
-}
-
 /// 批量写入（12 篇 §2）。
 ///
 /// 一个 `WriteBatch` 共享**同一个 seqno 区间**：崩溃恢复时整批要么全在、要么全不在
@@ -398,11 +386,16 @@ impl Options {
     }
 
     /// 第 `level` 层使用的压缩方式与级别：`(0=none|1=zstd, level)`。
+    ///
+    /// `level_compression` 比层数短时，**更深层继承最后一项**，而不是回落到 0：
+    /// 否则调大 `levels.max_level`（或只写前几层）会让深层静默变成不压缩，
+    /// 磁盘占用随层数悄悄上涨且没有任何报错。空表 = 一律不压缩。
     pub fn compression_for(&self, level: u8) -> (u8, i32) {
         match self
             .level_compression
             .get(level as usize)
             .copied()
+            .or_else(|| self.level_compression.last().copied())
             .unwrap_or(0)
         {
             lvl if lvl > 0 => (1, lvl),
@@ -494,7 +487,7 @@ fn key_in_range(key: &[u8], lo: &[u8], hi: Option<&[u8]>) -> bool {
 }
 
 /// 前缀的字典序上界：`b"ab" -> b"ac"`、`b"a\xff" -> b"b"`、全 `0xFF` / 空 → `None`。
-fn prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
     let mut v = prefix.to_vec();
     while let Some(last) = v.last_mut() {
         if *last < 0xFF {
@@ -583,6 +576,11 @@ pub enum Error {
     ///
     /// **不可重试**（重试不会变好），也不是数据损坏：需要升级引擎才能打开。
     FormatUnsupported(String),
+    /// 在既有错误上补充**进度上下文**（如"已提交到第 3/7 组"）。
+    ///
+    /// 只改 [`Display`](std::fmt::Display)；[`Error::code`] 与"是否致命写错误"的
+    /// 判定全部**透传内层**，跨语言调用方看到的错误码不变。不要用它来分类错误。
+    Context(String, Box<Error>),
 }
 
 impl std::fmt::Display for Error {
@@ -600,11 +598,23 @@ impl std::fmt::Display for Error {
             Error::Stalled(m) => write!(f, "写入被水位拒绝（可重试）: {m}"),
             Error::Locked(m) => write!(f, "目录被占用（可重试）: {m}"),
             Error::FormatUnsupported(m) => write!(f, "格式版本不受支持（需要升级引擎）: {m}"),
+            Error::Context(ctx, inner) => write!(f, "{ctx}；{inner}"),
         }
     }
 }
 
 impl std::error::Error for Error {}
+
+impl Error {
+    /// 给"不可回滚的多步操作"补一句**进度上下文**（如 `drop_range` 已提交到第几组）。
+    ///
+    /// 用 [`Error::Context`] 包一层：`Display` 变成 `"{进度}；{原错误}"`，
+    /// 错误码与致命性判定照旧透传。运维看到 `io: …` 时最需要知道的恰恰是
+    /// "前面已经提交了几组、能不能重跑"，而这句话只能由调用点提供。
+    pub(crate) fn context(self, ctx: impl std::fmt::Display) -> Self {
+        Error::Context(ctx.to_string(), Box::new(self))
+    }
+}
 
 /// **稳定错误码**（跨 FFI / 跨语言契约）。
 ///
@@ -697,6 +707,7 @@ impl Error {
             Error::Stalled(_) => ErrorCode::Stalled,
             Error::Locked(_) => ErrorCode::Locked,
             Error::FormatUnsupported(_) => ErrorCode::FormatUnsupported,
+            Error::Context(_, inner) => inner.code(),
         }
     }
 }
@@ -709,6 +720,7 @@ fn is_fatal_write_error(e: &Error) -> bool {
         Error::Io(io) => io.kind.fatal_for_write(),
         Error::Wal(WalError::Io(io)) => io.kind.fatal_for_write(),
         Error::Vlog(VlogError::Io(io)) => io.kind.fatal_for_write(),
+        Error::Context(_, inner) => is_fatal_write_error(inner),
         _ => false,
     }
 }
@@ -1169,6 +1181,18 @@ impl Core {
         internal: bool,
     ) -> Result<(), Error> {
         debug_assert!(ttls.map_or(true, |t| t.len() == ops.len()));
+        // key 长度上限：格式里所有 key 长度字段都是 u16，内部 key 还要拼 9 字节
+        // tag。不在这里拦住，第一次编码时就会 panic（或把长度截断成错误值）。
+        // 内部写入同样要查 —— 命名空间 key 是"前缀 + 用户 key"，一样受同一上限约束。
+        for (k, _) in ops {
+            if k.len() > crate::types::internal_key::MAX_USER_KEY_BYTES {
+                return Err(Error::InvalidOptions(format!(
+                    "key 过长（{} > {} 字节）",
+                    k.len(),
+                    crate::types::internal_key::MAX_USER_KEY_BYTES
+                )));
+            }
+        }
         if !internal {
             for (k, _) in ops {
                 check_user_key(k)?;
@@ -1636,7 +1660,7 @@ impl Core {
     fn version_readers(&self) -> Option<Vec<(u64, Arc<SstReader>)>> {
         let mut readers = Vec::new();
         for level in 0..=self.opts.levels.max_level {
-            for f in self.version.files_at_level(level as u8) {
+            for f in self.version.files_at_level(level) {
                 readers.push((f.sst_id, self.tables.get(f.sst_id, f.level).ok()?));
             }
         }
@@ -1781,6 +1805,18 @@ impl Core {
         }
 
         let keep = |k: &[u8]| !key_in_range(k, lo, hi);
+        // 提前数好"有活要干的层数"，只为出错时能说清**已提交到第几组**。
+        // drop_range 是逐层提交的，部分提交不可回滚；没有这个数字，运维看到
+        // 一句 "IO error" 根本不知道该不该重跑。
+        let total_groups = (0..=max_level)
+            .filter(|&level| {
+                self.version
+                    .files_at_level(level)
+                    .iter()
+                    .any(|f| file_overlaps_open(f, lo, hi))
+            })
+            .count();
+        let mut done_groups = 0usize;
         for level in 0..=max_level {
             let inputs: Vec<FileMeta> = self
                 .version
@@ -1806,7 +1842,12 @@ impl Core {
                         sst_id: f.sst_id,
                     })
                     .collect();
-                self.manifest.append_many(&edits)?;
+                self.manifest.append_many(&edits).map_err(|e| {
+                    Error::from(e).context(format!(
+                        "drop_range 在 L{level}（第 {}/{total_groups} 组）摘除整文件时失败，已提交部分不可回滚",
+                        done_groups + 1
+                    ))
+                })?;
                 let v = Arc::make_mut(&mut self.version);
                 for e in &edits {
                     v.apply(e);
@@ -1815,6 +1856,7 @@ impl Core {
                 out.files_removed += fully.len();
             }
             if partial.is_empty() {
+                done_groups += 1;
                 continue;
             }
             let n = partial.len();
@@ -1841,13 +1883,19 @@ impl Core {
                     "drop_range 未获得 IO 带宽，已删除的部分已提交，请重试".into(),
                 ));
             }
-            let outcome = self.run_and_commit_filtered(&plan, Some(&keep))?;
+            let outcome = self.run_and_commit_filtered(&plan, Some(&keep)).map_err(|e| {
+                e.context(format!(
+                    "drop_range 在 L{level}（第 {}/{total_groups} 组）重写部分文件时失败，已提交部分不可回滚",
+                    done_groups + 1
+                ))
+            })?;
             if outcome.outputs.is_empty() {
                 out.files_removed += n;
             } else {
                 out.files_rewritten += n;
                 out.bytes_rewritten += outcome.output_bytes;
             }
+            done_groups += 1;
         }
         Ok(out)
     }
@@ -2023,10 +2071,6 @@ impl Core {
     ///
     /// 结果**物化**成 `Vec<KeyValue>` 返回（DD-056）：没有迭代器逃逸，
     /// 因此不存在"迭代器持有旧文件"的引用计数问题。
-    pub fn scan(&self) -> Result<Vec<KeyValue>, Error> {
-        self.scan_inner(None, None)
-    }
-
     /// 半开区间 `[lo, hi)` 的有序扫描（键升序）。
     ///
     /// 归并顺序本身就是键升序，因此 `hi` 一旦命中即可**提前结束**，
@@ -2125,7 +2169,7 @@ impl Core {
         Ok((out, has_more))
     }
 
-    /// 正向扫描的公共循环；行的落地方式由 [`RowSink`] 决定。
+    /// 正向扫描的公共循环；行按 `[klen][vlen][key][value]` 帧**直写** `out`。
     ///
     /// 语义与 [`Self::scan_page`] 一致（`lo` 含、`after` 不含、`hi` 不含），
     /// 返回 `(行数, has_more)`。`last_key` 非空时记下**最后一行**的 key（游标续扫用），
@@ -2137,7 +2181,7 @@ impl Core {
         after: Option<&[u8]>,
         hi: Option<&[u8]>,
         limit: Option<usize>,
-        sink: &mut RowSink<'_>,
+        out: &mut Vec<u8>,
         mut last_key: Option<&mut Vec<u8>>,
     ) -> Result<(usize, bool), Error> {
         Counters::inc(&self.counters.scans);
@@ -2155,7 +2199,6 @@ impl Core {
             it.seek(s)?;
         }
         let mut buf = RowBuf::default();
-        let mut scratch = Vec::new();
         let mut stage = Vec::new();
         let mut count = 0usize;
         let mut has_more = false;
@@ -2183,7 +2226,7 @@ impl Core {
                 }
             }
             // TTL 过期的行按 `get` 同一口径丢弃（DD-095）。
-            if self.emit_row(sink, &row, &mut scratch, &mut stage)? {
+            if self.emit_row(out, &row, &mut stage)? {
                 count += 1;
                 if let Some(l) = last_key.as_deref_mut() {
                     l.clear();
@@ -2194,40 +2237,26 @@ impl Core {
         Ok((count, has_more))
     }
 
-    /// 把一行按 [`RowSink`] 落地；返回 `false` 表示该行被 TTL 过滤。
+    /// 把一行按 C ABI 批量帧写进 `out`；返回 `false` 表示该行被 TTL 过滤。
     fn emit_row(
         &self,
-        sink: &mut RowSink<'_>,
+        out: &mut Vec<u8>,
         row: &Row<'_>,
-        scratch: &mut Vec<u8>,
         stage: &mut Vec<u8>,
     ) -> Result<bool, Error> {
-        match sink {
-            RowSink::Visit(f) => {
-                scratch.clear();
-                if !self.row_value_into(row, scratch, stage)? {
-                    return Ok(false);
-                }
-                (**f)(row.key, scratch);
-                Ok(true)
-            }
-            RowSink::Buf(out) => {
-                // 值**直接**写进输出缓冲：vLog 值一次 `get_into`，内联值一次拷贝，
-                // 中间不再有 `RowBuf.value` 那次中转（4KB 值下每行省 4KB memcpy）。
-                let buf: &mut Vec<u8> = out;
-                let start = buf.len();
-                buf.extend_from_slice(&[0u8; 8]); // klen/vlen 占位
-                buf.extend_from_slice(row.key);
-                if !self.row_value_into(row, buf, stage)? {
-                    buf.truncate(start); // 过期行整行回滚
-                    return Ok(false);
-                }
-                let vlen = (buf.len() - start - 8 - row.key.len()) as u32;
-                buf[start..start + 4].copy_from_slice(&(row.key.len() as u32).to_le_bytes());
-                buf[start + 4..start + 8].copy_from_slice(&vlen.to_le_bytes());
-                Ok(true)
-            }
+        // 值**直接**写进输出缓冲：vLog 值一次 `get_into`，内联值一次拷贝，
+        // 中间不再有 `RowBuf.value` 那次中转（4KB 值下每行省 4KB memcpy）。
+        let start = out.len();
+        out.extend_from_slice(&[0u8; 8]); // klen/vlen 占位
+        out.extend_from_slice(row.key);
+        if !self.row_value_into(row, out, stage)? {
+            out.truncate(start); // 过期行整行回滚
+            return Ok(false);
         }
+        let vlen = (out.len() - start - 8 - row.key.len()) as u32;
+        out[start..start + 4].copy_from_slice(&(row.key.len() as u32).to_le_bytes());
+        out[start + 4..start + 8].copy_from_slice(&vlen.to_le_bytes());
+        Ok(true)
     }
 
     /// 正向扫描的来源收集：按新鲜度排序 + 按 key range 剪枝（DD-076）。
@@ -2351,7 +2380,7 @@ impl Core {
         before: Option<&[u8]>,
         hi: Option<&[u8]>,
         limit: Option<usize>,
-        sink: &mut RowSink<'_>,
+        out: &mut Vec<u8>,
         mut last_key: Option<&mut Vec<u8>>,
     ) -> Result<(usize, bool), Error> {
         Counters::inc(&self.counters.scans);
@@ -2365,7 +2394,6 @@ impl Core {
         let mut it = MergingIterRev::new(mem_it, ssts);
         it.seek_before(upper)?;
         let mut buf = RowBuf::default();
-        let mut scratch = Vec::new();
         let mut stage = Vec::new();
         let mut count = 0usize;
         let mut has_more = false;
@@ -2388,7 +2416,7 @@ impl Core {
                     break;
                 }
             }
-            if self.emit_row(sink, &row, &mut scratch, &mut stage)? {
+            if self.emit_row(out, &row, &mut stage)? {
                 count += 1;
                 if let Some(l) = last_key.as_deref_mut() {
                     l.clear();
@@ -2729,12 +2757,13 @@ impl Core {
             if !r.is_expire() {
                 return false;
             }
-            let expire = match inline.and_then(|p| p.get(..crate::types::value_ref::EXPIRY_PREFIX))
-            {
-                Some(head) => u64::from_le_bytes(head.try_into().unwrap()),
+            // 内联 TTL 直接读前缀；vLog TTL 要回读实体。两处都走 `expiry_of`
+            // 的长度检查，读不到就当"没有过期时间"——绝不 panic。
+            let expire = match inline.and_then(crate::types::value_ref::expiry_of) {
+                Some(t) => t,
                 None => match reader.get(r.seg_id(), r.offset(), r.len()) {
-                    Ok(v) => match v.get(..crate::types::value_ref::EXPIRY_PREFIX) {
-                        Some(head) => u64::from_le_bytes(head.try_into().unwrap()),
+                    Ok(v) => match crate::types::value_ref::expiry_of(&v) {
+                        Some(t) => t,
                         None => return false,
                     },
                     Err(_) => return false,
@@ -3599,12 +3628,52 @@ impl DB {
         self.r().multi_get(keys)
     }
 
+    /// 扫全库（按 key 字节序），物化成 `Vec<KeyValue>`。
+    ///
+    /// # 一致性（12 篇 §2.1）
+    ///
+    /// **文件集合是时点的**：进入时取一次 version 快照，之后只在这个快照上扫；
+    /// 期间 flush / compaction 产出的新文件不会进入结果。但 **memtable 部分是活的** ——
+    /// 扫描分块进行，块与块之间会重新取 memtable，所以扫描过程中新写入的 key
+    /// 可能出现在结果里（07 篇 §7.2 已披露的限制）。需要严格一致的视图只能靠
+    /// 快照，而 v1 没有快照（DD-046）。
+    ///
+    /// **不长时间持读锁**：每块最多 8192 行，块间释放读锁再续扫，
+    /// 避免一次全库扫描把写者饿住（大库首次启动的预热扫描尤其明显）。
     pub fn scan(&self) -> Result<Vec<KeyValue>, Error> {
-        self.r().scan()
+        self.scan_chunked(None, None)
     }
 
+    /// 扫 `[lo, hi)`（`lo` 含、`hi` 不含），语义与 [`DB::scan`] 相同：
+    /// 文件集合是**时点**的、memtable 部分活着、分块释放读锁。
     pub fn scan_range(&self, lo: &[u8], hi: &[u8]) -> Result<Vec<KeyValue>, Error> {
-        self.r().scan_range(lo, hi)
+        self.scan_chunked(Some(lo), Some(hi))
+    }
+
+    /// 分块物化 `[lo, hi)`（`lo` 含、`hi` 不含）。
+    ///
+    /// 每块重新取一次读锁再放开：大库全量扫描可能持续几百毫秒，若全程占着读锁
+    /// 会把写者整段堵住。快照在循环前固定（文件集合 + memtable 身份都不漂移），
+    /// 所以分块只改变"锁的持有粒度"，不改变结果。
+    fn scan_chunked(&self, lo: Option<&[u8]>, hi: Option<&[u8]>) -> Result<Vec<KeyValue>, Error> {
+        const CHUNK_ROWS: usize = 8192;
+        let snap = self.scan_snapshot();
+        let mut out: Vec<KeyValue> = Vec::new();
+        let mut after: Option<Vec<u8>> = None;
+        loop {
+            let (rows, has_more) =
+                self.r()
+                    .scan_page(&snap, lo, after.as_deref(), hi, Some(CHUNK_ROWS))?;
+            // 续扫边界必须在 `extend` 之前取：之后 `rows` 已被移走。
+            let next_after = rows.last().map(|(k, _)| k.clone());
+            out.extend(rows);
+            match next_after {
+                // 没有新行、或已经到底 ⇒ 结束（同时也兜住空页死循环）。
+                Some(k) if has_more => after = Some(k),
+                _ => break,
+            }
+        }
+        Ok(out)
     }
 
     /// 半开区间 `[lo, hi)` 的流式游标（推荐用于大范围扫描与 FFI）。
@@ -3686,37 +3755,6 @@ impl DB {
             .scan_page(snapshot, lo, after, hi, Some(limit.max(1)))
     }
 
-    /// 流式一批扫描：每行回调一次 `f(key, value)`，不物化结果集。
-    ///
-    /// 语义与 [`Self::scan_page_with`] 完全一致（`lo` 含、`after` 不含、`hi` 不含），
-    /// `reverse != 0` 时按键降序（此时 `after` 的含义是"只取 `< after`"的续扫上界）。
-    /// 返回 `(行数, has_more)`。
-    ///
-    /// **热路径请优先用 [`Self::scan_serialize_with`]**：它把值直接写进输出缓冲，
-    /// 省掉"每行一次 `scratch` 中转 + 两次跨语言拷贝"。
-    pub fn scan_visit_with<F>(
-        &self,
-        snapshot: &ScanSnapshot,
-        lo: Option<&[u8]>,
-        after: Option<&[u8]>,
-        hi: Option<&[u8]>,
-        limit: usize,
-        reverse: bool,
-        f: &mut F,
-    ) -> Result<(usize, bool), Error>
-    where
-        F: FnMut(&[u8], &[u8]),
-    {
-        let limit = Some(limit.max(1));
-        if reverse {
-            self.r()
-                .scan_rows_rev(snapshot, lo, after, hi, limit, &mut RowSink::Visit(f), None)
-        } else {
-            self.r()
-                .scan_rows(snapshot, lo, after, hi, limit, &mut RowSink::Visit(f), None)
-        }
-    }
-
     /// 流式一批扫描并**直接序列化**进 `out`（C ABI 批量游标的底层）。
     ///
     /// 布局（小端）：`[u32 n_rows]` + 每行 `[u32 klen][u32 vlen][key…][value…]`。
@@ -3740,25 +3778,11 @@ impl DB {
         out.clear();
         out.extend_from_slice(&0u32.to_le_bytes()); // 行数占位
         let (count, has_more) = if reverse {
-            self.r().scan_rows_rev(
-                snapshot,
-                lo,
-                after,
-                hi,
-                limit,
-                &mut RowSink::Buf(out),
-                last_key,
-            )
+            self.r()
+                .scan_rows_rev(snapshot, lo, after, hi, limit, out, last_key)
         } else {
-            self.r().scan_rows(
-                snapshot,
-                lo,
-                after,
-                hi,
-                limit,
-                &mut RowSink::Buf(out),
-                last_key,
-            )
+            self.r()
+                .scan_rows(snapshot, lo, after, hi, limit, out, last_key)
         }?;
         out[0..4].copy_from_slice(&(count as u32).to_le_bytes());
         Ok((count, has_more))
@@ -3806,8 +3830,12 @@ impl DB {
     /// 持有读锁再检查：否则一次并发 flush 可能在"检查 manifest 引用的文件"和
     /// "打开该文件"之间换掉版本，产生假失败。
     pub fn verify(&self) -> crate::verify::VerifyReport {
-        let _guard = self.core.read().unwrap_or_else(|e| e.into_inner());
-        crate::verify::verify_dir(&crate::io::SyncIo::new(), &self.dir)
+        let core = self.core.read().unwrap_or_else(|e| e.into_inner());
+        // 用**本库自己的** IO 后端，而不是写死 `SyncIo`：内存库（`MemIo`）和
+        // 故障注入后端（`FaultyFs`）才能真正检查到自己的"磁盘视图"。写死
+        // `SyncIo` 时，内存库会去读一个不存在的目录，报出一串与真实状态无关
+        // 的失败。
+        crate::verify::verify_dir(&*core.io, &self.dir)
     }
 
     pub fn block_cache_stats(&self) -> BlockCacheStats {

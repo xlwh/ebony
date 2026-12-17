@@ -11,33 +11,10 @@
 //! 深度结构上恒为 0 ≤ 4；`live_versions` 无增长由 `recovery.rs::live_versions_*` 覆盖。
 
 use ebony::{Options, WriteBatch, DB};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::path::Path;
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("ebony-mdb-{}-{}-{}", std::process::id(), tag, n));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir { path }
-    }
-    fn dir(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+mod common;
+use common::TempDir;
 
 fn opts(dir: &Path) -> Options {
     let mut o = Options::new(dir);
@@ -67,7 +44,7 @@ fn opts(dir: &Path) -> Options {
 #[test]
 fn fifo_flush_keeps_l0_seqno_ranges_monotonic() {
     let d = TempDir::new("fifo");
-    let db = DB::open(opts(d.dir())).unwrap();
+    let db = DB::open(opts(d.path())).unwrap();
 
     for round in 0..4u32 {
         let mut b = WriteBatch::new();
@@ -83,7 +60,7 @@ fn fifo_flush_keeps_l0_seqno_ranges_monotonic() {
 
     // 从 manifest 恢复 Version，检查 L0 的 seqno 区间
     let io = ebony::io::SyncIo::new();
-    let rec = ebony::lsm::manifest::recover(&io, d.dir())
+    let rec = ebony::lsm::manifest::recover(&io, d.path())
         .unwrap()
         .expect("应能恢复 manifest");
     let mut l0: Vec<_> = rec.version.files.iter().filter(|f| f.level == 0).collect();
@@ -141,7 +118,7 @@ fn rss_bytes() -> Option<u64> {
 fn approximate_size_tracks_real_memory() {
     // 写缓冲开到 256MB，保证填充期间不会触发 flush
     let d = TempDir::new("approx");
-    let mut o = Options::new(d.dir());
+    let mut o = Options::new(d.path());
     o.write_buffer_bytes = 256 * 1024 * 1024;
     o.block_bytes = 16 * 1024;
     o.target_file_bytes = 16 * 1024 * 1024;
@@ -213,7 +190,7 @@ fn approximate_size_tracks_real_memory() {
 #[test]
 fn no_immutable_backlog_exists() {
     let d = TempDir::new("imm");
-    let mut o = opts(d.dir());
+    let mut o = opts(d.path());
     o.write_buffer_bytes = 64 * 1024;
     let db = DB::open(o).unwrap();
 

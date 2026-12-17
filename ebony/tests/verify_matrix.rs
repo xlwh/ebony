@@ -20,45 +20,20 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
 
-struct TempDir {
-    path: PathBuf,
-}
+mod common;
+use common::TempDir;
 
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "ebony-vmatrix-{}-{}-{}",
-            std::process::id(),
-            tag,
-            n
-        ));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir { path }
-    }
-    fn dir(&self) -> &Path {
-        &self.path
-    }
-    fn files_with_suffix(&self, suffix: &str) -> Vec<String> {
-        let mut v: Vec<String> = std::fs::read_dir(&self.path)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.file_name().to_string_lossy().to_string())
-            .filter(|n| n.ends_with(suffix))
-            .collect();
-        v.sort();
-        v
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
+/// 目录里匹配后缀的文件名（排序）。
+fn files_with_suffix(dir: &Path, suffix: &str) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.ends_with(suffix))
+        .collect();
+    v.sort();
+    v
 }
 
 fn run_verify(dir: &Path) -> (i32, String) {
@@ -148,8 +123,8 @@ fn manifest_path(dir: &Path) -> PathBuf {
 #[test]
 fn zero_false_positives_on_healthy_db() {
     let d = TempDir::new("healthy");
-    seed(d.dir());
-    let (code, out) = run_verify(d.dir());
+    seed(d.path());
+    let (code, out) = run_verify(d.path());
     assert_eq!(code, 0, "健康库必须返回 0：\n{out}");
     assert!(out.contains("0 项失败"), "健康库不得有任何 FAIL：\n{out}");
     assert!(!out.contains("[FAIL]"), "健康库不得出现 FAIL 行：\n{out}");
@@ -162,12 +137,12 @@ fn zero_false_positives_on_healthy_db() {
 #[test]
 fn class1_torn_manifest_tail_is_reported() {
     let d = TempDir::new("mtorn");
-    seed(d.dir());
-    let p = manifest_path(d.dir());
+    seed(d.path());
+    let p = manifest_path(d.path());
     let data = std::fs::read(&p).unwrap();
     std::fs::write(&p, &data[..data.len() - 3]).unwrap();
 
-    let (code, out) = run_verify(d.dir());
+    let (code, out) = run_verify(d.path());
     assert_eq!(code, 1, "尾部撕裂应报 FAIL：\n{out}");
     assert!(out.contains("[FAIL] manifest 尾部"), "{out}");
 }
@@ -179,15 +154,15 @@ fn class1_torn_manifest_tail_is_reported() {
 #[test]
 fn class2_middle_hole_in_manifest_is_reported() {
     let d = TempDir::new("mhole");
-    seed(d.dir());
-    let p = manifest_path(d.dir());
+    seed(d.path());
+    let p = manifest_path(d.path());
     let mut data = std::fs::read(&p).unwrap();
     // 翻掉**中间**某个字节：后面仍有有效记录 ⇒ 属于中间空洞而非尾部撕裂
     let mid = 8 + (data.len() - 8) / 2;
     data[mid] ^= 0xFF;
     std::fs::write(&p, &data).unwrap();
 
-    let (code, out) = run_verify(d.dir());
+    let (code, out) = run_verify(d.path());
     assert_eq!(code, 1, "中间空洞应报 FAIL：\n{out}");
     assert!(out.contains("[FAIL] manifest 可解析"), "{out}");
 }
@@ -199,10 +174,10 @@ fn class2_middle_hole_in_manifest_is_reported() {
 #[test]
 fn class3_missing_current_is_recovered_not_reported() {
     let d = TempDir::new("nocurt");
-    seed(d.dir());
-    std::fs::remove_file(d.dir().join("CURRENT")).unwrap();
+    seed(d.path());
+    std::fs::remove_file(d.path().join("CURRENT")).unwrap();
 
-    let (code, out) = run_verify(d.dir());
+    let (code, out) = run_verify(d.path());
     assert_eq!(code, 0, "CURRENT 缺失可由目录扫描恢复，不应报失败：\n{out}");
     assert!(out.contains("[PASS] manifest 可解析"), "{out}");
 }
@@ -214,10 +189,10 @@ fn class3_missing_current_is_recovered_not_reported() {
 #[test]
 fn class4_dangling_current_is_reported() {
     let d = TempDir::new("dangcur");
-    seed(d.dir());
-    std::fs::write(d.dir().join("CURRENT"), b"0000009999\n").unwrap();
+    seed(d.path());
+    std::fs::write(d.path().join("CURRENT"), b"0000009999\n").unwrap();
 
-    let (code, out) = run_verify(d.dir());
+    let (code, out) = run_verify(d.path());
     assert_eq!(code, 1, "CURRENT 指向缺失文件应报 FAIL：\n{out}");
     assert!(out.contains("[FAIL] manifest 可解析"), "{out}");
 }
@@ -229,10 +204,10 @@ fn class4_dangling_current_is_reported() {
 #[test]
 fn class5_missing_sst_is_reported() {
     let d = TempDir::new("nosst");
-    seed(d.dir());
-    std::fs::remove_file(one_sst(d.dir())).unwrap();
+    seed(d.path());
+    std::fs::remove_file(one_sst(d.path())).unwrap();
 
-    let (code, out) = run_verify(d.dir());
+    let (code, out) = run_verify(d.path());
     assert_eq!(code, 1, "SST 缺失应报 FAIL：\n{out}");
     assert!(out.contains("[FAIL] SST 文件齐全"), "{out}");
 }
@@ -244,14 +219,14 @@ fn class5_missing_sst_is_reported() {
 #[test]
 fn class6_corrupted_data_block_is_reported() {
     let d = TempDir::new("blkbad");
-    seed(d.dir());
-    let p = one_sst(d.dir());
+    seed(d.path());
+    let p = one_sst(d.path());
     let mut raw = std::fs::read(&p).unwrap();
     assert!(raw.len() > 4096 + 20, "SST 应至少有 1 个 block");
     raw[4096 + 20] ^= 0xFF; // 4KB header 之后的第一个 data block 内
     std::fs::write(&p, &raw).unwrap();
 
-    let (code, out) = run_verify(d.dir());
+    let (code, out) = run_verify(d.path());
     assert_eq!(code, 1, "block CRC 损坏应报 FAIL：\n{out}");
     assert!(
         out.contains("[FAIL] SST block 可读") || out.contains("[FAIL] SST 可打开"),
@@ -266,8 +241,8 @@ fn class6_corrupted_data_block_is_reported() {
 #[test]
 fn class7_corrupted_bloom_is_reported() {
     let d = TempDir::new("blombad");
-    seed(d.dir());
-    let p = one_sst(d.dir());
+    seed(d.path());
+    let p = one_sst(d.path());
     let mut raw = std::fs::read(&p).unwrap();
     let footer = &raw[raw.len() - 64..];
     // footer 里 bloom handle：offset u48@20，len u32@26
@@ -282,7 +257,7 @@ fn class7_corrupted_bloom_is_reported() {
     }
     std::fs::write(&p, &raw).unwrap();
 
-    let (code, out) = run_verify(d.dir());
+    let (code, out) = run_verify(d.path());
     assert_eq!(code, 1, "bloom 损坏应报 FAIL：\n{out}");
     assert!(out.contains("[FAIL] SST bloom 完整"), "{out}");
 }
@@ -294,12 +269,12 @@ fn class7_corrupted_bloom_is_reported() {
 #[test]
 fn class8_missing_vlog_segment_is_reported() {
     let d = TempDir::new("noseg");
-    seed_vlog(d.dir());
-    let segs = d.files_with_suffix(".vlog");
+    seed_vlog(d.path());
+    let segs = files_with_suffix(d.path(), ".vlog");
     assert!(!segs.is_empty(), "应产生 vLog 段");
-    std::fs::remove_file(d.dir().join(&segs[0])).unwrap();
+    std::fs::remove_file(d.path().join(&segs[0])).unwrap();
 
-    let (code, out) = run_verify(d.dir());
+    let (code, out) = run_verify(d.path());
     assert_eq!(code, 1, "vLog 段缺失应报 FAIL：\n{out}");
     assert!(out.contains("[FAIL] vLog 段齐全"), "{out}");
 }
@@ -311,17 +286,17 @@ fn class8_missing_vlog_segment_is_reported() {
 #[test]
 fn class9_vlog_len_inconsistent_is_reported() {
     let d = TempDir::new("seglen");
-    seed_vlog(d.dir());
-    let segs = d.files_with_suffix(".vlog");
+    seed_vlog(d.path());
+    let segs = files_with_suffix(d.path(), ".vlog");
     assert!(!segs.is_empty(), "应产生 vLog 段");
-    let p = d.dir().join(&segs[0]);
+    let p = d.path().join(&segs[0]);
     // 把段文件截短到 manifest 记录的 committed_len 之下
     let len = std::fs::metadata(&p).unwrap().len();
     let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
     f.set_len(len / 2).unwrap();
     drop(f);
 
-    let (code, out) = run_verify(d.dir());
+    let (code, out) = run_verify(d.path());
     assert_eq!(code, 1, "committed_len 超过文件大小应报 FAIL：\n{out}");
     assert!(out.contains("[FAIL] vLog 长度自洽"), "{out}");
 }

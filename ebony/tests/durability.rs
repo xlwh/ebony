@@ -14,34 +14,11 @@
 
 use ebony::io::{CrashPoint, FaultConfig, FaultyFs, IoBackend, SyncIo};
 use ebony::{Options, WriteBatch, DB};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::path::Path;
 use std::sync::Arc;
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("ebony-dur-{}-{}-{}", std::process::id(), tag, n));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir { path }
-    }
-    fn dir(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+mod common;
+use common::TempDir;
 
 /// 带 vLog 的配置：`sync_writes=true`（= `SyncMode::Always`）。
 fn opts(dir: &Path) -> Options {
@@ -90,7 +67,7 @@ fn acked_writes_never_lost_when_crash_before_fsync() {
     let mut acked: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     let failed_key;
     {
-        let db = DB::open_with_io(opts(d.dir()), as_backend(&fs)).unwrap();
+        let db = DB::open_with_io(opts(d.path()), as_backend(&fs)).unwrap();
         // 先正常写一批（大小混合：内联 + vLog 两条路径）
         for i in 0..60u32 {
             let k = format!("k{i:03}").into_bytes();
@@ -130,7 +107,7 @@ fn acked_writes_never_lost_when_crash_before_fsync() {
     fs.simulate_crash().unwrap();
 
     // 重启：所有 ack 过的 key 必须**值正确**地存在
-    let db = DB::open_with_io(opts(d.dir()), clean()).unwrap();
+    let db = DB::open_with_io(opts(d.path()), clean()).unwrap();
     for (k, v) in &acked {
         let got = db.get(k).unwrap().unwrap_or_else(|| {
             panic!(
@@ -159,7 +136,7 @@ fn relaxed_mode_loses_only_unsynced_tail() {
     let fs = faulty(FaultConfig::none());
     let mut flushed: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     {
-        let mut o = opts(d.dir());
+        let mut o = opts(d.path());
         o.sync_writes = false;
         let db = DB::open_with_io(o.clone(), as_backend(&fs)).unwrap();
         for i in 0..40u32 {
@@ -178,7 +155,7 @@ fn relaxed_mode_loses_only_unsynced_tail() {
     }
     fs.simulate_crash().unwrap();
 
-    let db = DB::open_with_io(opts(d.dir()), clean()).unwrap();
+    let db = DB::open_with_io(opts(d.path()), clean()).unwrap();
     for (k, v) in &flushed {
         assert_eq!(
             db.get(k).unwrap().as_deref(),
@@ -202,7 +179,7 @@ fn relaxed_mode_loses_only_unsynced_tail() {
 fn vlog_fsync_failure_is_fail_stop() {
     let d = TempDir::new("vlogfsync");
     let fs = faulty(FaultConfig::none());
-    let db = DB::open_with_io(opts(d.dir()), as_backend(&fs)).unwrap();
+    let db = DB::open_with_io(opts(d.path()), as_backend(&fs)).unwrap();
 
     // 先写几条正常数据（走 vLog）
     let mut good = Vec::new();
@@ -249,7 +226,7 @@ fn vlog_fsync_failure_is_fail_stop() {
     drop(db);
 
     // ④ 重启：干净后端下必须能正常打开，已写入的数据正确
-    let db = DB::open_with_io(opts(d.dir()), clean()).expect("重启必须能正常打开");
+    let db = DB::open_with_io(opts(d.path()), clean()).expect("重启必须能正常打开");
     for (k, v) in &good {
         assert_eq!(
             db.get(k).unwrap().as_deref(),
@@ -277,7 +254,7 @@ fn batch_is_one_ack_unit() {
     let d = TempDir::new("batch");
     let fs = faulty(FaultConfig::none());
     {
-        let db = DB::open_with_io(opts(d.dir()), as_backend(&fs)).unwrap();
+        let db = DB::open_with_io(opts(d.path()), as_backend(&fs)).unwrap();
         // 正常提交一批
         let mut b = WriteBatch::new();
         for i in 0..10u32 {
@@ -298,7 +275,7 @@ fn batch_is_one_ack_unit() {
     }
     fs.simulate_crash().unwrap();
 
-    let db = DB::open_with_io(opts(d.dir()), clean()).unwrap();
+    let db = DB::open_with_io(opts(d.path()), clean()).unwrap();
     // 第一批全在
     for i in 0..10u32 {
         assert!(
@@ -337,7 +314,7 @@ fn relaxed_mode_does_not_fsync_vlog_per_put() {
 
     fn run(sync: bool) -> (u64, u64) {
         let d = TempDir::new(if sync { "fsync-on" } else { "fsync-off" });
-        let mut o = opts(d.dir());
+        let mut o = opts(d.path());
         o.sync_writes = sync;
         o.vlog_enabled = true;
         o.inline_max_bytes = 64; // 4KB 的 value 走 vLog

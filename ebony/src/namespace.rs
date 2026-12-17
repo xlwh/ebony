@@ -62,19 +62,9 @@ pub(crate) fn data_prefix(name: &[u8]) -> Result<Vec<u8>, Error> {
     Ok(p)
 }
 
-/// `prefix` 的排他上界：把最后一个非 `0xFF` 字节 +1 后截断。
-///
-/// 用于把"前缀扫描"表达成普通区间扫描（[`DB::scan_range`] 的 `hi` 不含）。
-pub(crate) fn prefix_upper(prefix: &[u8]) -> Option<Vec<u8>> {
-    let mut p = prefix.to_vec();
-    while let Some(last) = p.pop() {
-        if last != 0xFF {
-            p.push(last + 1);
-            return Some(p);
-        }
-    }
-    None
-}
+/// `prefix` 的排他上界。实现只有一份（[`crate::db::prefix_upper_bound`]）：
+/// 前缀上界算错会让"前缀扫描"越界读到别的 key，属于必须单一来源的语义。
+pub(crate) use crate::db::prefix_upper_bound as prefix_upper;
 
 /// 一个命名空间的薄视图（生命周期绑定在 [`DB`] 上）。
 ///

@@ -11,33 +11,9 @@
 use ebony::io::{IoBackend, SyncIo};
 use ebony::lsm::sst::{SstReader, SstWriteOptions, SstWriter};
 use ebony::types::value_ref::ValueRef;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("ebony-sst-{}-{}-{}", std::process::id(), tag, n));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir { path }
-    }
-    fn dir(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+mod common;
+use common::TempDir;
 
 fn key(i: usize) -> Vec<u8> {
     format!("key{i:08}").into_bytes()
@@ -55,7 +31,7 @@ fn write_then_read_all_entries() {
     };
     let n = 1000usize;
     let info = {
-        let mut w = SstWriter::create(&io, d.dir(), 1, opts).unwrap();
+        let mut w = SstWriter::create(&io, d.path(), 1, opts).unwrap();
         for i in 0..n {
             let (r, inline) = if i % 3 == 0 {
                 (ValueRef::vlog(1, (i as u64) * 4096, 4096), None)
@@ -75,9 +51,9 @@ fn write_then_read_all_entries() {
     assert_eq!(info.seqno_min, 0);
     assert_eq!(info.seqno_max, (n - 1) as u64);
 
-    let path = d.dir().join("00000001.sst");
+    let path = d.path().join("00000001.sst");
     assert!(path.exists(), "finish 后应存在最终文件");
-    assert!(!d.dir().join("00000001.sst.tmp").exists(), "不应残留 .tmp");
+    assert!(!d.path().join("00000001.sst.tmp").exists(), "不应残留 .tmp");
 
     let r = SstReader::open(&io, &path).unwrap();
     assert_eq!(r.entry_count(), n as u64);
@@ -116,14 +92,14 @@ fn blocks_are_4k_aligned() {
         ..SstWriteOptions::default()
     };
     let info = {
-        let mut w = SstWriter::create(&io, d.dir(), 2, opts).unwrap();
+        let mut w = SstWriter::create(&io, d.path(), 2, opts).unwrap();
         for i in 0..500usize {
             w.add(&key(i), ValueRef::inline(64), Some(&[7u8; 64]), i as u64)
                 .unwrap();
         }
         w.finish().unwrap()
     };
-    let r = SstReader::open(&io, &d.dir().join("00000002.sst")).unwrap();
+    let r = SstReader::open(&io, &d.path().join("00000002.sst")).unwrap();
     assert!(r.block_count() > 1, "应切出多个 block");
     for idx in 0..r.block_count() {
         let entries = r.read_block_entries(idx).unwrap();
@@ -141,11 +117,11 @@ fn blocks_are_4k_aligned() {
 fn abort_leaves_no_files() {
     let d = TempDir::new("abort");
     let io = SyncIo::new();
-    let mut w = SstWriter::create(&io, d.dir(), 3, SstWriteOptions::default()).unwrap();
+    let mut w = SstWriter::create(&io, d.path(), 3, SstWriteOptions::default()).unwrap();
     w.add(&key(0), ValueRef::inline(3), Some(b"abc"), 1)
         .unwrap();
     w.abort();
-    let files = io.list_dir(d.dir()).unwrap();
+    let files = io.list_dir(d.path()).unwrap();
     assert!(files.is_empty(), "abort 后应无残留，实际 {files:?}");
 }
 
@@ -160,14 +136,14 @@ fn large_values_span_multiple_blocks() {
     // 每条 1KB inline，20 条 → 远超单块
     let payload = vec![0xABu8; 1024];
     {
-        let mut w = SstWriter::create(&io, d.dir(), 4, opts).unwrap();
+        let mut w = SstWriter::create(&io, d.path(), 4, opts).unwrap();
         for i in 0..20usize {
             w.add(&key(i), ValueRef::inline(1024), Some(&payload), i as u64)
                 .unwrap();
         }
         w.finish().unwrap();
     }
-    let r = SstReader::open(&io, &d.dir().join("00000004.sst")).unwrap();
+    let r = SstReader::open(&io, &d.path().join("00000004.sst")).unwrap();
     assert!(r.block_count() >= 4, "20KB 数据应切出 ≥4 块");
     for i in 0..20usize {
         let v = r.get(&key(i)).unwrap().unwrap();
@@ -179,12 +155,12 @@ fn large_values_span_multiple_blocks() {
 fn empty_sst_is_valid() {
     let d = TempDir::new("empty");
     let io = SyncIo::new();
-    let info = SstWriter::create(&io, d.dir(), 5, SstWriteOptions::default())
+    let info = SstWriter::create(&io, d.path(), 5, SstWriteOptions::default())
         .unwrap()
         .finish()
         .unwrap();
     assert_eq!(info.entry_count, 0);
-    let r = SstReader::open(&io, &d.dir().join("00000005.sst")).unwrap();
+    let r = SstReader::open(&io, &d.path().join("00000005.sst")).unwrap();
     assert_eq!(r.block_count(), 0);
     assert!(r.get(b"anything").unwrap().is_none());
 }
@@ -194,14 +170,14 @@ fn corrupt_data_block_is_detected_by_crc() {
     let d = TempDir::new("corrupt");
     let io = SyncIo::new();
     {
-        let mut w = SstWriter::create(&io, d.dir(), 6, SstWriteOptions::default()).unwrap();
+        let mut w = SstWriter::create(&io, d.path(), 6, SstWriteOptions::default()).unwrap();
         for i in 0..50usize {
             w.add(&key(i), ValueRef::inline(4), Some(b"data"), i as u64)
                 .unwrap();
         }
         w.finish().unwrap();
     }
-    let path = d.dir().join("00000006.sst");
+    let path = d.path().join("00000006.sst");
     // 第一个 data block 从 offset 4096 开始（header 占 1 个 4KB 块）。
     // 注意：**不能**随便翻转文件中段字节 —— block 之间的 4KB 补齐区不在任何 CRC
     // 覆盖域内，翻那里不会、也不应该报错。这里精确翻转 block 0 的 payload。
@@ -222,12 +198,12 @@ fn truncated_file_is_rejected() {
     let d = TempDir::new("trunc");
     let io = SyncIo::new();
     {
-        let mut w = SstWriter::create(&io, d.dir(), 7, SstWriteOptions::default()).unwrap();
+        let mut w = SstWriter::create(&io, d.path(), 7, SstWriteOptions::default()).unwrap();
         w.add(&key(0), ValueRef::inline(4), Some(b"data"), 1)
             .unwrap();
         w.finish().unwrap();
     }
-    let path = d.dir().join("00000007.sst");
+    let path = d.path().join("00000007.sst");
     let raw = std::fs::read(&path).unwrap();
     std::fs::write(&path, &raw[..raw.len() - 10]).unwrap();
     assert!(SstReader::open(&io, &path).is_err(), "截断文件必须打开失败");

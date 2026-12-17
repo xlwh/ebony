@@ -10,33 +10,10 @@
 //! 4. **不丢数据**：失败前已 ack 的写在重启后必须能恢复（WAL 先于 memtable 落盘）。
 
 use ebony::{Options, DB};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::path::Path;
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("ebony-ro-{}-{}-{}", std::process::id(), tag, n));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir { path }
-    }
-    fn dir(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+mod common;
+use common::TempDir;
 
 /// `arena_limit` 为 `None` 时不限制（用于重启后恢复）。
 fn opts(dir: &Path, arena_limit: Option<usize>) -> Options {
@@ -56,7 +33,7 @@ fn opts(dir: &Path, arena_limit: Option<usize>) -> Options {
 fn alloc_failure_turns_db_read_only_without_crash() {
     let d = TempDir::new("basic");
     // 上限很小：写不了多少就会分配失败
-    let db = DB::open(opts(d.dir(), Some(16 * 1024))).unwrap();
+    let db = DB::open(opts(d.path(), Some(16 * 1024))).unwrap();
 
     let mut ok_keys: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     let mut first_err = None;
@@ -100,7 +77,7 @@ fn alloc_failure_turns_db_read_only_without_crash() {
     // 4) 重启后（不设上限）数据完整：WAL 先于 memtable 落盘 ⇒ 不丢
     let expect = ok_keys.clone();
     drop(db);
-    let db = DB::open(opts(d.dir(), None)).unwrap();
+    let db = DB::open(opts(d.path(), None)).unwrap();
     for (k, v) in &expect {
         assert_eq!(
             db.get(k).unwrap().as_deref(),
@@ -119,14 +96,14 @@ fn alloc_failure_during_replay_fails_open_rather_than_partial_state() {
     let d = TempDir::new("replay");
     // 先正常写入一批
     {
-        let db = DB::open(opts(d.dir(), None)).unwrap();
+        let db = DB::open(opts(d.path(), None)).unwrap();
         for i in 0..200u32 {
             db.put(format!("k{i:04}").as_bytes(), &[7u8; 200]).unwrap();
         }
         db.close().unwrap();
     }
     // 重开时把上限设成极小：重放中途必然分配失败
-    let r = DB::open(opts(d.dir(), Some(4096)));
+    let r = DB::open(opts(d.path(), Some(4096)));
     match r {
         Ok(db) => {
             // 若上限恰好够用，也不能出错——数据必须完整
@@ -152,7 +129,7 @@ fn alloc_failure_during_replay_fails_open_rather_than_partial_state() {
 fn normal_config_is_not_affected() {
     // 回归：不设上限时行为完全不变
     let d = TempDir::new("normal");
-    let db = DB::open(opts(d.dir(), None)).unwrap();
+    let db = DB::open(opts(d.path(), None)).unwrap();
     for i in 0..1000u32 {
         db.put(format!("k{i:04}").as_bytes(), b"v").unwrap();
     }

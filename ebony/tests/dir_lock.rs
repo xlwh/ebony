@@ -4,19 +4,11 @@
 //! 因此这里不需要真的起两个进程就能覆盖生产上最危险的那条路径。
 
 use ebony::{Error, Options, DB};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
-fn tmp(name: &str) -> PathBuf {
-    let p = std::env::temp_dir().join(format!(
-        "ebony-lock-test-{name}-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    let _ = std::fs::remove_dir_all(&p);
-    std::fs::create_dir_all(&p).unwrap();
-    p
-}
+mod common;
+use common::TempDir;
 
 fn open(dir: &Path) -> Result<DB, Error> {
     DB::open(Options::new(dir))
@@ -30,7 +22,8 @@ fn open_ro(dir: &Path) -> Result<DB, Error> {
 
 #[test]
 fn writer_blocks_writer_and_reader() {
-    let d = tmp("exclusive");
+    let d_td = TempDir::new("exclusive");
+    let d = d_td.path().to_path_buf();
     let a = open(&d).expect("首个写者应成功");
 
     assert!(
@@ -53,7 +46,8 @@ fn writer_blocks_writer_and_reader() {
 
 #[test]
 fn readers_share_but_block_writer() {
-    let d = tmp("shared");
+    let d_td = TempDir::new("shared");
+    let d = d_td.path().to_path_buf();
     // 先由写者把库建出来，否则只读打开会遇到"库不存在"。
     drop(open(&d).unwrap());
 
@@ -71,7 +65,8 @@ fn readers_share_but_block_writer() {
 
 #[test]
 fn timeout_polls_then_reports_locked() {
-    let d = tmp("timeout");
+    let d_td = TempDir::new("timeout");
+    let d = d_td.path().to_path_buf();
     let _a = open(&d).unwrap();
 
     let mut o = Options::new(&d);
@@ -98,7 +93,8 @@ fn timeout_polls_then_reports_locked() {
 
 #[test]
 fn missing_dir_without_create_is_io_not_corrupt() {
-    let d = tmp("missing").join("nope");
+    let d_td = TempDir::new("missing");
+    let d = d_td.path().join("nope");
     let mut o = Options::new(&d);
     o.create_if_missing = false;
     let err = DB::open(o).expect_err("不存在的库不应被创建");

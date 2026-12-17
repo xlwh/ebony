@@ -6,33 +6,10 @@
 
 use ebony::lsm::picker::LevelKind;
 use ebony::{Options, DB};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::path::Path;
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("ebony-kinds-{}-{}-{}", std::process::id(), tag, n));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir { path }
-    }
-    fn dir(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+mod common;
+use common::TempDir;
 
 fn base_opts(dir: &Path) -> Options {
     let mut o = Options::new(dir);
@@ -48,7 +25,7 @@ fn base_opts(dir: &Path) -> Options {
 #[test]
 fn tiered_level_merges_in_place_and_keeps_data() {
     let d = TempDir::new("tiered");
-    let mut o = base_opts(d.dir());
+    let mut o = base_opts(d.path());
     // L1 用 tiered，run 上限 2
     o.levels.level_kinds = vec![LevelKind::Leveled, LevelKind::Tiered];
     o.levels.tiered_runs = 2;
@@ -83,7 +60,7 @@ fn tiered_level_merges_in_place_and_keeps_data() {
 #[test]
 fn fifo_evicts_oldest_and_keeps_newest() {
     let d = TempDir::new("fifo");
-    let mut o = base_opts(d.dir());
+    let mut o = base_opts(d.path());
     o.levels.max_level = 1;
     // L0 用 fifo（只有 L0 的文件按时间有序），容量很小 → 会持续淘汰
     o.levels.level_kinds = vec![LevelKind::Fifo];
@@ -121,7 +98,7 @@ fn fifo_evicts_oldest_and_keeps_newest() {
 #[test]
 fn fifo_rejects_non_l0_level() {
     let d = TempDir::new("fifo-bad");
-    let mut o = base_opts(d.dir());
+    let mut o = base_opts(d.path());
     o.levels.max_level = 3;
     // 把 fifo 配在 L1（深层文件按 key 区间切分）→ 必须被拒绝
     o.levels.level_kinds = vec![LevelKind::Leveled, LevelKind::Fifo];

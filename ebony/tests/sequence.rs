@@ -4,18 +4,9 @@
 //! 号段推进正确、跨重启持久、命名空间内互不干扰、保留前缀拒写。
 
 use ebony::{Options, WriteBatch, DB};
-use std::path::PathBuf;
 
-fn tmp(name: &str) -> PathBuf {
-    let p = std::env::temp_dir().join(format!(
-        "ebony-seq-{name}-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    let _ = std::fs::remove_dir_all(&p);
-    std::fs::create_dir_all(&p).unwrap();
-    p
-}
+mod common;
+use common::TempDir;
 
 fn open(dir: &std::path::Path) -> DB {
     let mut o = Options::new(dir);
@@ -25,7 +16,8 @@ fn open(dir: &std::path::Path) -> DB {
 
 #[test]
 fn next_starts_at_one_and_honors_step() {
-    let dir = tmp("step");
+    let dir_td = TempDir::new("step");
+    let dir = dir_td.path().to_path_buf();
     let db = open(&dir);
 
     assert_eq!(db.get_sequence(b"order").unwrap(), 0, "未使用时应为 0");
@@ -48,7 +40,8 @@ fn next_starts_at_one_and_honors_step() {
 
 #[test]
 fn sequence_survives_reopen_and_flush() {
-    let dir = tmp("persist");
+    let dir_td = TempDir::new("persist");
+    let dir = dir_td.path().to_path_buf();
     {
         let db = open(&dir);
         for _ in 0..3 {
@@ -73,7 +66,8 @@ fn sequence_survives_reopen_and_flush() {
 
 #[test]
 fn empty_name_is_rejected() {
-    let dir = tmp("empty");
+    let dir_td = TempDir::new("empty");
+    let dir = dir_td.path().to_path_buf();
     let db = open(&dir);
     assert!(db.next_sequence(b"", 1).is_err());
     assert!(db.get_sequence(b"").is_err());
@@ -82,7 +76,8 @@ fn empty_name_is_rejected() {
 
 #[test]
 fn reserved_first_byte_is_rejected_on_write() {
-    let dir = tmp("reserved");
+    let dir_td = TempDir::new("reserved");
+    let dir = dir_td.path().to_path_buf();
     let db = open(&dir);
 
     for key in [&b"\x00abc"[..], &b"\x01abc"[..]] {
@@ -107,7 +102,8 @@ fn reserved_first_byte_is_rejected_on_write() {
 
 #[test]
 fn namespace_scoped_sequences_are_independent() {
-    let dir = tmp("nseq");
+    let dir_td = TempDir::new("nseq");
+    let dir = dir_td.path().to_path_buf();
     let db = open(&dir);
 
     let a = db.namespace(b"a").unwrap();

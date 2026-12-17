@@ -4,35 +4,12 @@
 //! 同一个 key 读两次，第二次必须是缓存命中（不重新 pread）。
 
 use ebony::{Options, DB};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::path::Path;
 
 const MB: usize = 1024 * 1024;
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("ebony-bcache-{}-{}-{}", std::process::id(), tag, n));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir { path }
-    }
-    fn dir(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+mod common;
+use common::TempDir;
 
 fn opts(dir: &Path, cache_bytes: usize) -> Options {
     let mut o = Options::new(dir);
@@ -57,7 +34,7 @@ fn seed(db: &mut DB, n: u32) {
 #[test]
 fn repeated_get_hits_block_cache() {
     let d = TempDir::new("hit");
-    let mut db = DB::open(opts(d.dir(), 8 * MB)).unwrap();
+    let mut db = DB::open(opts(d.path(), 8 * MB)).unwrap();
     seed(&mut db, 200);
 
     // 第一次读：未命中（要从 SST 读块并插入缓存）
@@ -83,7 +60,7 @@ fn repeated_get_hits_block_cache() {
 #[test]
 fn disabled_cache_never_hits() {
     let d = TempDir::new("off");
-    let mut db = DB::open(opts(d.dir(), 0)).unwrap();
+    let mut db = DB::open(opts(d.path(), 0)).unwrap();
     seed(&mut db, 100);
 
     for _ in 0..3 {
@@ -102,7 +79,7 @@ fn disabled_cache_never_hits() {
 #[test]
 fn scan_bypasses_block_cache() {
     let d = TempDir::new("scan");
-    let mut db = DB::open(opts(d.dir(), 8 * MB)).unwrap();
+    let mut db = DB::open(opts(d.path(), 8 * MB)).unwrap();
     seed(&mut db, 300);
 
     let first: Vec<_> = db.scan_range(b"k0100", b"k0200").unwrap();
@@ -120,7 +97,7 @@ fn scan_bypasses_block_cache() {
 fn invalid_cache_budget_is_rejected() {
     let d = TempDir::new("bad");
     // 512KB < 1MB 且非 0：属于"看起来开了其实没用"的配置
-    let err = DB::open(opts(d.dir(), 512 * 1024)).expect_err("非法缓存预算应被拒绝");
+    let err = DB::open(opts(d.path(), 512 * 1024)).expect_err("非法缓存预算应被拒绝");
     assert!(
         format!("{err}").contains("block_cache_bytes"),
         "错误应点明字段：{err}"

@@ -9,33 +9,10 @@
 //! - L0 文件数不会无限增长（compaction 真的在推进）。
 
 use ebony::{Options, DB};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::path::Path;
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("ebony-lvl-{}-{}-{}", std::process::id(), tag, n));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir { path }
-    }
-    fn dir(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+mod common;
+use common::TempDir;
 
 /// 小参数：写几次就 flush、两个 L0 文件就压，便于在测试里快速进入多层状态。
 fn small_opts(dir: &Path) -> Options {
@@ -56,7 +33,7 @@ fn small_opts(dir: &Path) -> Options {
 #[test]
 fn compaction_moves_data_down_and_reads_still_work() {
     let d = TempDir::new("down");
-    let db = DB::open(small_opts(d.dir())).unwrap();
+    let db = DB::open(small_opts(d.path())).unwrap();
 
     let n = 2000u32;
     for i in 0..n {
@@ -84,7 +61,7 @@ fn compaction_moves_data_down_and_reads_still_work() {
 #[test]
 fn overwrite_and_delete_across_levels() {
     let d = TempDir::new("overwrite");
-    let db = DB::open(small_opts(d.dir())).unwrap();
+    let db = DB::open(small_opts(d.path())).unwrap();
 
     // 第一批写入并压实
     for i in 0..500u32 {
@@ -119,7 +96,7 @@ fn reopen_after_compaction_keeps_everything() {
     let d = TempDir::new("reopen");
     let n = 800u32;
     {
-        let db = DB::open(small_opts(d.dir())).unwrap();
+        let db = DB::open(small_opts(d.path())).unwrap();
         for i in 0..n {
             db.put(format!("k{i:05}").as_bytes(), format!("v{i}").as_bytes())
                 .unwrap();
@@ -132,7 +109,7 @@ fn reopen_after_compaction_keeps_everything() {
         }
     }
 
-    let db = DB::open(small_opts(d.dir())).unwrap();
+    let db = DB::open(small_opts(d.path())).unwrap();
     for i in 0..(n + 100) {
         assert_eq!(
             db.get(format!("k{i:05}").as_bytes()).unwrap().as_deref(),
@@ -145,7 +122,7 @@ fn reopen_after_compaction_keeps_everything() {
 #[test]
 fn scan_is_correct_across_levels() {
     let d = TempDir::new("scan");
-    let db = DB::open(small_opts(d.dir())).unwrap();
+    let db = DB::open(small_opts(d.path())).unwrap();
     for i in 0..300u32 {
         db.put(format!("k{i:05}").as_bytes(), format!("v{i}").as_bytes())
             .unwrap();
@@ -178,7 +155,7 @@ fn scan_is_correct_across_levels() {
 fn compaction_disabled_still_correct() {
     // 关掉 compaction 时行为应退化为纯 L0（数据仍然正确）
     let d = TempDir::new("nocompact");
-    let mut o = small_opts(d.dir());
+    let mut o = small_opts(d.path());
     o.compaction_enabled = false;
     o.write_buffer_bytes = 16 * 1024; // 最小合法值（>= 4 个 block）
     let db = DB::open(o).unwrap();

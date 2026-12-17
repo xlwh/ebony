@@ -10,33 +10,10 @@
 //! 本 API 形态下不适用（**DD-066**）。
 
 use ebony::{Options, WriteBatch, DB};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::path::Path;
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("ebony-rinv-{}-{}-{}", std::process::id(), tag, n));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir { path }
-    }
-    fn dir(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+mod common;
+use common::TempDir;
 
 fn opts(dir: &Path) -> Options {
     let mut o = Options::new(dir);
@@ -60,7 +37,7 @@ fn opts(dir: &Path) -> Options {
 #[test]
 fn r1_upper_level_wins_for_the_same_key() {
     let d = TempDir::new("r1");
-    let db = DB::open(opts(d.dir())).unwrap();
+    let db = DB::open(opts(d.path())).unwrap();
 
     // 造 4 个版本，逐层下沉：每轮写一次 + flush，再 compact 把它压下去
     for round in 0..3u32 {
@@ -101,7 +78,7 @@ fn r1_upper_level_wins_for_the_same_key() {
 #[test]
 fn r2_l0_files_are_fifo_and_sorted_newest_first() {
     let d = TempDir::new("r2");
-    let db = DB::open(opts(d.dir())).unwrap();
+    let db = DB::open(opts(d.path())).unwrap();
 
     for round in 0..5u32 {
         let mut b = WriteBatch::new();
@@ -117,7 +94,7 @@ fn r2_l0_files_are_fifo_and_sorted_newest_first() {
 
     // 从 manifest 恢复出 Version，检查 L0 文件的 (sst_id, seqno_max) 单调性
     let io = ebony::io::SyncIo::new();
-    let rec = ebony::lsm::manifest::recover(&io, d.dir())
+    let rec = ebony::lsm::manifest::recover(&io, d.path())
         .unwrap()
         .expect("应能恢复 manifest");
     let l0: Vec<_> = rec.version.files.iter().filter(|f| f.level == 0).collect();
@@ -164,7 +141,7 @@ fn r2_l0_files_are_fifo_and_sorted_newest_first() {
 #[test]
 fn r2_single_flusher_is_enforced_by_mut_self() {
     let d = TempDir::new("r2b");
-    let db = DB::open(opts(d.dir())).unwrap();
+    let db = DB::open(opts(d.path())).unwrap();
     db.put(b"a", b"1").unwrap();
 
     // 下面这行如果取消注释就无法编译 —— 这正是"并发 flush 被禁止"的编译期体现。
@@ -191,7 +168,7 @@ fn r2_single_flusher_is_enforced_by_mut_self() {
 fn block_cache_bytes_converges_to_capacity_without_leaking() {
     let d = TempDir::new("cache");
     let cap = 4 * 1024 * 1024; // 4MB
-    let mut o = opts(d.dir());
+    let mut o = opts(d.path());
     o.block_cache_bytes = cap;
     o.compaction_enabled = false;
     let db = DB::open(o).unwrap();

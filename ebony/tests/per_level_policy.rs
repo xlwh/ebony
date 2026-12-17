@@ -8,32 +8,9 @@ use ebony::io::SyncIo;
 use ebony::lsm::sst::SstReader;
 use ebony::{Options, DB};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("ebony-policy-{}-{}-{}", std::process::id(), tag, n));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir { path }
-    }
-    fn dir(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+mod common;
+use common::TempDir;
 
 fn sst_files(dir: &Path) -> Vec<(u64, PathBuf)> {
     let mut v: Vec<(u64, PathBuf)> = std::fs::read_dir(dir)
@@ -52,7 +29,7 @@ fn sst_files(dir: &Path) -> Vec<(u64, PathBuf)> {
 #[test]
 fn l0_uncompressed_deep_levels_compressed() {
     let d = TempDir::new("compress");
-    let mut o = Options::new(d.dir());
+    let mut o = Options::new(d.path());
     o.write_buffer_bytes = 16 * 1024;
     o.block_bytes = 4096;
     o.target_file_bytes = 8192;
@@ -75,7 +52,7 @@ fn l0_uncompressed_deep_levels_compressed() {
 
     let io = SyncIo::new();
     let mut seen_levels = std::collections::BTreeMap::new();
-    for (id, path) in sst_files(d.dir()) {
+    for (id, path) in sst_files(d.path()) {
         let r = SstReader::open(&io, &path).unwrap();
         let level = r.footer().level;
         let comp = r.block_compression(0).unwrap();
@@ -119,7 +96,7 @@ fn compression_flag_is_written_per_level() {
     // 直接检查块头里的 compression 字节，比"比大小"更精确：
     // 大小还受 block 补齐、条目分布影响，容易假绿。
     let d = TempDir::new("compflag");
-    let mut o = Options::new(d.dir());
+    let mut o = Options::new(d.path());
     o.write_buffer_bytes = 16 * 1024;
     o.block_bytes = 4096;
     o.target_file_bytes = 8192;
@@ -136,7 +113,7 @@ fn compression_flag_is_written_per_level() {
     drop(db);
 
     let io = SyncIo::new();
-    let files = sst_files(d.dir());
+    let files = sst_files(d.path());
     assert!(!files.is_empty(), "应写出 SST");
     for (id, path) in files {
         let r = SstReader::open(&io, &path).unwrap();
@@ -154,7 +131,7 @@ fn compression_flag_is_written_per_level() {
 #[test]
 fn per_level_bloom_bits_are_accepted() {
     let d = TempDir::new("bloom");
-    let mut o = Options::new(d.dir());
+    let mut o = Options::new(d.path());
     o.write_buffer_bytes = 16 * 1024;
     o.block_bytes = 4096;
     o.target_file_bytes = 8192;
@@ -170,7 +147,7 @@ fn per_level_bloom_bits_are_accepted() {
 #[test]
 fn invalid_per_level_policy_rejected() {
     let d = TempDir::new("invalid");
-    let mut o = Options::new(d.dir());
+    let mut o = Options::new(d.path());
     o.level_compression = vec![0, 99];
     let err = DB::open(o).expect_err("非法压缩级别应被拒绝");
     assert!(
@@ -178,7 +155,7 @@ fn invalid_per_level_policy_rejected() {
         "错误应指明字段：{err}"
     );
 
-    let mut o = Options::new(d.dir());
+    let mut o = Options::new(d.path());
     o.level_bloom_bits = vec![0];
     let err = DB::open(o).expect_err("非法 bloom 位数应被拒绝");
     assert!(format!("{err}").contains("level_bloom_bits"), "{err}");

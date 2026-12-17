@@ -15,33 +15,9 @@
 
 use ebony::cost::{estimate, Workload};
 use ebony::{Options, WriteBatch, DB};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("ebony-cm-{}-{}-{}", std::process::id(), tag, n));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir { path }
-    }
-    fn dir(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+mod common;
+use common::TempDir;
 
 /// 相对偏差（以实测为基准）。
 fn deviation(model: f64, measured: f64) -> f64 {
@@ -52,7 +28,7 @@ fn deviation(model: f64, measured: f64) -> f64 {
 #[test]
 fn write_amp_matches_model_within_15_percent() {
     let d = TempDir::new("wa");
-    let mut o = Options::new(d.dir());
+    let mut o = Options::new(d.path());
     o.write_buffer_bytes = 4 * 1024 * 1024;
     o.block_bytes = 16 * 1024;
     o.target_file_bytes = 4 * 1024 * 1024;
@@ -111,7 +87,7 @@ fn write_amp_matches_model_within_15_percent() {
 #[test]
 fn space_amp_matches_model_within_20_percent() {
     let d = TempDir::new("sa");
-    let mut o = Options::new(d.dir());
+    let mut o = Options::new(d.path());
     o.write_buffer_bytes = 4 * 1024 * 1024;
     o.block_bytes = 16 * 1024;
     // 段大小相对"每轮 churn 量"要足够小：否则一段垃圾能累积到接近 100% 才被回收，
@@ -220,9 +196,9 @@ fn model_directions_are_correct() {
     };
 
     // 加大层倍数 ⇒ 层数更少 ⇒ WA 不增
-    let mut a = Options::new(d.dir());
+    let mut a = Options::new(d.path());
     a.levels.level_multiplier = 4;
-    let mut b = Options::new(d.dir());
+    let mut b = Options::new(d.path());
     b.levels.level_multiplier = 16;
     let ea = estimate(&a, &w);
     let eb = estimate(&b, &w);
@@ -234,9 +210,9 @@ fn model_directions_are_correct() {
     );
 
     // 降低 GC 阈值 ⇒ vLog 垃圾更早回收 ⇒ SA 不增
-    let mut c = Options::new(d.dir());
+    let mut c = Options::new(d.path());
     c.vlog_gc_threshold = 0.4;
-    let mut e = Options::new(d.dir());
+    let mut e = Options::new(d.path());
     e.vlog_gc_threshold = 0.1;
     let ec = estimate(&c, &w);
     let ee = estimate(&e, &w);

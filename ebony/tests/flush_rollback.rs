@@ -14,34 +14,11 @@
 
 use ebony::io::{FaultConfig, FaultyFs, IoBackend, SyncIo};
 use ebony::{Options, DB};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::path::Path;
 use std::sync::Arc;
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("ebony-fr-{}-{}-{}", std::process::id(), tag, n));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir { path }
-    }
-    fn dir(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+mod common;
+use common::TempDir;
 
 fn opts(dir: &Path) -> Options {
     let mut o = Options::new(dir);
@@ -60,7 +37,7 @@ fn opts(dir: &Path) -> Options {
 #[test]
 fn wal_rotation_failure_marks_read_only_and_keeps_data() {
     let d = TempDir::new("walrot");
-    let db = DB::open(opts(d.dir())).unwrap();
+    let db = DB::open(opts(d.path())).unwrap();
     for i in 0..20u32 {
         db.put(format!("k{i:03}").as_bytes(), b"v").unwrap();
     }
@@ -68,7 +45,7 @@ fn wal_rotation_failure_marks_read_only_and_keeps_data() {
     // 在目标路径放同名**目录**：`open(create)` 会失败（EISDIR），
     // 从而精确命中「轮转 WAL」这一步（而不是更早的 SST 写）。
     for log in 2..=16u64 {
-        std::fs::create_dir_all(d.dir().join(format!("{log:08}.wal"))).unwrap();
+        std::fs::create_dir_all(d.path().join(format!("{log:08}.wal"))).unwrap();
     }
 
     let err = db.flush().expect_err("轮转 WAL 失败时 flush 必须报错");
@@ -98,10 +75,10 @@ fn wal_rotation_failure_marks_read_only_and_keeps_data() {
 
     // 清掉阻塞目录后重启：数据完整、可继续写
     for log in 2..=16u64 {
-        let _ = std::fs::remove_dir_all(d.dir().join(format!("{log:08}.wal")));
+        let _ = std::fs::remove_dir_all(d.path().join(format!("{log:08}.wal")));
     }
     drop(db);
-    let db = DB::open(opts(d.dir())).unwrap();
+    let db = DB::open(opts(d.path())).unwrap();
     for i in 0..20u32 {
         assert_eq!(
             db.get(format!("k{i:03}").as_bytes()).unwrap().as_deref(),
@@ -125,7 +102,7 @@ fn flush_io_failure_keeps_memtable_and_wal_intact() {
     let d = TempDir::new("iofail");
     let fs = Arc::new(FaultyFs::new(Arc::new(SyncIo::new()), FaultConfig::none()));
     let io: Arc<dyn IoBackend> = Arc::clone(&fs) as Arc<dyn IoBackend>;
-    let db = DB::open_with_io(opts(d.dir()), io).unwrap();
+    let db = DB::open_with_io(opts(d.path()), io).unwrap();
 
     for i in 0..20u32 {
         db.put(format!("k{i:03}").as_bytes(), b"v").unwrap();
@@ -161,7 +138,7 @@ fn flush_io_failure_keeps_memtable_and_wal_intact() {
 
     // 再重启校验一遍（manifest 与 SST 一致）
     db.close().unwrap();
-    let db = DB::open(opts(d.dir())).unwrap();
+    let db = DB::open(opts(d.path())).unwrap();
     for i in 0..20u32 {
         assert_eq!(
             db.get(format!("k{i:03}").as_bytes()).unwrap().as_deref(),
@@ -177,7 +154,7 @@ fn flush_io_failure_does_not_leave_orphan_sst_in_version() {
     let d = TempDir::new("orphan");
     let fs = Arc::new(FaultyFs::new(Arc::new(SyncIo::new()), FaultConfig::none()));
     let io: Arc<dyn IoBackend> = Arc::clone(&fs) as Arc<dyn IoBackend>;
-    let db = DB::open_with_io(opts(d.dir()), io).unwrap();
+    let db = DB::open_with_io(opts(d.path()), io).unwrap();
     for i in 0..10u32 {
         db.put(format!("k{i:03}").as_bytes(), b"v").unwrap();
     }
@@ -197,7 +174,7 @@ fn flush_io_failure_does_not_leave_orphan_sst_in_version() {
     );
 
     // 库里也不能残留 .tmp
-    let tmps = std::fs::read_dir(d.dir())
+    let tmps = std::fs::read_dir(d.path())
         .unwrap()
         .filter_map(|e| e.ok())
         .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))

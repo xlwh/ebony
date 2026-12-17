@@ -21,33 +21,9 @@ use ebony::types::sst_block::{
 use ebony::types::sst_index::parse_index;
 use ebony::types::sst_meta::{BlockHandle, Footer, FOOTER_SIZE, SST_BLOCK_ALIGN, SST_MAGIC};
 use ebony::types::value_ref::ValueRef;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("ebony-cov-{}-{}-{}", std::process::id(), tag, n));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir { path }
-    }
-    fn dir(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+mod common;
+use common::TempDir;
 
 fn round_up(n: usize, align: usize) -> usize {
     n.div_ceil(align) * align
@@ -82,7 +58,7 @@ fn sst_blocks_have_disjoint_crc_coverage_and_no_gaps() {
     // 写一个足够大的 SST：至少 3 个 data block + index + bloom + meta
     let mut w = SstWriter::create(
         &io,
-        d.dir(),
+        d.path(),
         sst_id,
         SstWriteOptions {
             block_bytes: 4096,
@@ -102,7 +78,7 @@ fn sst_blocks_have_disjoint_crc_coverage_and_no_gaps() {
     }
     let info = w.finish().unwrap();
 
-    let path = d.dir().join(format!("{sst_id:08}.sst"));
+    let path = d.path().join(format!("{sst_id:08}.sst"));
     let file = std::fs::read(&path).unwrap();
     assert_eq!(file.len() as u64, info.file_size);
 
@@ -210,7 +186,7 @@ fn single_block_sst_still_has_full_coverage() {
     let io = SyncIo::new();
     let mut w = SstWriter::create(
         &io,
-        d.dir(),
+        d.path(),
         7,
         SstWriteOptions {
             block_bytes: 4096,
@@ -224,7 +200,7 @@ fn single_block_sst_still_has_full_coverage() {
     w.add(b"only", ValueRef::inline(1), Some(b"v"), 1).unwrap();
     let info = w.finish().unwrap();
 
-    let file = std::fs::read(d.dir().join("00000007.sst")).unwrap();
+    let file = std::fs::read(d.path().join("00000007.sst")).unwrap();
     assert_eq!(file.len() as u64, info.file_size);
 
     let footer = Footer::decode(&file[file.len() - FOOTER_SIZE..]).unwrap();
@@ -257,11 +233,11 @@ fn single_block_sst_still_has_full_coverage() {
 fn corrupted_bloom_degrades_instead_of_false_negative() {
     let d = TempDir::new("bloom-corrupt");
     let io = SyncIo::new();
-    let path = d.dir().join("00000009.sst");
+    let path = d.path().join("00000009.sst");
 
     let mut w = SstWriter::create(
         &io,
-        d.dir(),
+        d.path(),
         9,
         SstWriteOptions {
             block_bytes: 4096,
@@ -314,11 +290,11 @@ fn corrupted_bloom_degrades_instead_of_false_negative() {
 fn corrupted_meta_block_is_detected() {
     let d = TempDir::new("meta-corrupt");
     let io = SyncIo::new();
-    let path = d.dir().join("00000010.sst");
+    let path = d.path().join("00000010.sst");
 
     let mut w = SstWriter::create(
         &io,
-        d.dir(),
+        d.path(),
         10,
         SstWriteOptions {
             block_bytes: 4096,

@@ -5,44 +5,16 @@
 
 use ebony::options::validate;
 use ebony::{Options, DB};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
 
 const MB: u64 = 1024 * 1024;
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "ebony-defaults-{}-{}-{}",
-            std::process::id(),
-            tag,
-            n
-        ));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir { path }
-    }
-    fn dir(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+mod common;
+use common::TempDir;
 
 #[test]
 fn defaults_match_design_table() {
     let d = TempDir::new("table");
-    let o = Options::new(d.dir());
+    let o = Options::new(d.path());
 
     // 2.1 基础
     assert!(o.create_if_missing, "create_if_missing 默认 true（DD-038）");
@@ -88,13 +60,13 @@ fn defaults_match_design_table() {
 #[test]
 fn default_options_pass_validation() {
     let d = TempDir::new("valid");
-    validate(&Options::new(d.dir())).expect("默认配置必须合法");
+    validate(&Options::new(d.path())).expect("默认配置必须合法");
 }
 
 #[test]
 fn create_if_missing_false_rejects_missing_db() {
     let d = TempDir::new("nodb");
-    let mut o = Options::new(d.dir());
+    let mut o = Options::new(d.path());
     o.create_if_missing = false;
     let err = DB::open(o).expect_err("库不存在且 create_if_missing=false 应失败");
     assert!(
@@ -107,11 +79,11 @@ fn create_if_missing_false_rejects_missing_db() {
 fn error_if_exists_true_rejects_existing_db() {
     let d = TempDir::new("exists");
     {
-        let db = DB::open(Options::new(d.dir())).unwrap();
+        let db = DB::open(Options::new(d.path())).unwrap();
         db.put(b"k", b"v").unwrap();
         db.close().unwrap();
     }
-    let mut o = Options::new(d.dir());
+    let mut o = Options::new(d.path());
     o.error_if_exists = true;
     let err = DB::open(o).expect_err("库已存在且 error_if_exists=true 应失败");
     assert!(
@@ -123,7 +95,7 @@ fn error_if_exists_true_rejects_existing_db() {
 #[test]
 fn max_batch_bytes_rejects_oversized_write() {
     let d = TempDir::new("batch");
-    let mut o = Options::new(d.dir());
+    let mut o = Options::new(d.path());
     o.block_bytes = 4096;
     o.write_buffer_bytes = 64 * 1024;
     o.target_file_bytes = 16 * 1024;
@@ -157,7 +129,7 @@ fn max_batch_bytes_rejects_oversized_write() {
 #[test]
 fn time_series_profile_uses_legal_minimum_bloom_bits() {
     let d = TempDir::new("ts-profile");
-    let mut o = Options::new(d.dir());
+    let mut o = Options::new(d.path());
     o.write_buffer_bytes = 1024 * 1024;
     o.levels.base_level_bytes = 32 * MB;
     o.target_file_bytes = 512 * 1024;
@@ -172,7 +144,7 @@ fn time_series_profile_uses_legal_minimum_bloom_bits() {
     );
 
     // 0 必须被拒绝
-    let mut bad = Options::new(d.dir().join("bad"));
+    let mut bad = Options::new(d.path().join("bad"));
     bad.write_buffer_bytes = 1024 * 1024;
     bad.levels.base_level_bytes = 32 * MB;
     bad.target_file_bytes = 512 * 1024;

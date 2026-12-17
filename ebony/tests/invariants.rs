@@ -12,34 +12,11 @@ use ebony::io::SyncIo;
 use ebony::vlog::reader::VlogReader;
 use ebony::vlog::stats::VlogStats;
 use ebony::vlog::writer::VlogWriter;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::path::Path;
 use std::sync::Arc;
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("ebony-vinv-{}-{}-{}", std::process::id(), tag, n));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir { path }
-    }
-    fn dir(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+mod common;
+use common::TempDir;
 
 fn writer(dir: &Path, seg_size: u64) -> VlogWriter {
     VlogWriter::create(Arc::new(SyncIo::new()), dir, seg_size, 1)
@@ -52,7 +29,7 @@ fn writer(dir: &Path, seg_size: u64) -> VlogWriter {
 #[test]
 fn i1_sealed_segment_is_frozen_and_new_writes_go_to_new_segment() {
     let d = TempDir::new("i1");
-    let mut w = writer(d.dir(), 64 * 1024);
+    let mut w = writer(d.path(), 64 * 1024);
 
     // 写到触发滚动为止
     let mut refs = Vec::new();
@@ -119,7 +96,7 @@ fn i1_sealed_segment_is_frozen_and_new_writes_go_to_new_segment() {
 fn i2_committed_le_reserved_le_segment_size() {
     let d = TempDir::new("i2");
     let seg_size = 64 * 1024u64;
-    let mut w = writer(d.dir(), seg_size);
+    let mut w = writer(d.path(), seg_size);
 
     for i in 0..500u32 {
         let v = vec![(i % 251) as u8; 300];
@@ -204,7 +181,7 @@ fn i4_live_plus_discardable_never_exceeds_total() {
 #[test]
 fn i6_roundtrip_is_byte_identical() {
     let d = TempDir::new("i6");
-    let mut w = writer(d.dir(), 256 * 1024);
+    let mut w = writer(d.path(), 256 * 1024);
 
     let cases: Vec<(Vec<u8>, Vec<u8>)> = vec![
         (b"empty".to_vec(), Vec::new()),
@@ -222,7 +199,7 @@ fn i6_roundtrip_is_byte_identical() {
     let seg_id = w.active_seg_id().unwrap();
     let committed = w.active_meta().unwrap().committed_len;
 
-    let r = VlogReader::new(Arc::new(SyncIo::new()), d.dir());
+    let r = VlogReader::new(Arc::new(SyncIo::new()), d.path());
     for (i, (k, v)) in cases.iter().enumerate() {
         let rf = refs[i];
         // total 是**整条 entry** 的编码长度（含头与对齐填充）

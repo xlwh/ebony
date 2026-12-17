@@ -10,35 +10,11 @@
 use ebony::io::{IoBackend, SyncIo};
 use ebony::lsm::sst::{SstReader, SstWriteOptions, SstWriter};
 use ebony::types::ValueRef;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
 
 const N: u32 = 1_000_000;
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("ebony-bloom-{}-{}-{}", std::process::id(), tag, n));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir { path }
-    }
-    fn dir(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+mod common;
+use common::TempDir;
 
 /// 真实存在的 key（确定性，便于重放比对）。
 fn key_of(i: u32) -> Vec<u8> {
@@ -61,7 +37,7 @@ fn p9_no_false_negative_at_1e6_keys() {
     // ---- 1) 写 1e6 条 ----
     let mut w = SstWriter::create(
         &*io,
-        d.dir(),
+        d.path(),
         sst_id,
         SstWriteOptions {
             block_bytes: 4096,
@@ -83,7 +59,7 @@ fn p9_no_false_negative_at_1e6_keys() {
         .unwrap();
     }
     let info = w.finish().unwrap();
-    let path = d.dir().join(format!("{sst_id:08}.sst"));
+    let path = d.path().join(format!("{sst_id:08}.sst"));
     assert_eq!(std::fs::metadata(&path).unwrap().len(), info.file_size);
 
     let r = SstReader::open(&*io, &path).expect("打开 SST");

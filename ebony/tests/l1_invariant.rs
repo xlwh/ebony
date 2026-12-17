@@ -15,33 +15,10 @@ use ebony::lsm::manifest::recover;
 use ebony::types::version_edit::FileMeta;
 use ebony::{Options, DB};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::path::Path;
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("ebony-l1-{}-{}-{}", std::process::id(), tag, n));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir { path }
-    }
-    fn dir(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+mod common;
+use common::TempDir;
 
 /// 确定性伪随机（xorshift64*），失败可复现。
 struct Rng(u64);
@@ -127,7 +104,7 @@ fn assert_levels_disjoint(dir: &Path, round: usize) {
 #[test]
 fn level_ranges_stay_disjoint_under_random_workload() {
     let d = TempDir::new("random");
-    let db = DB::open(opts(d.dir())).unwrap();
+    let db = DB::open(opts(d.path())).unwrap();
     let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
     let mut rng = Rng::new(0xC0FF_EE12_3456_789A);
 
@@ -157,7 +134,7 @@ fn level_ranges_stay_disjoint_under_random_workload() {
         }
 
         // 每轮都校验不变量：文件元数据必须始终满足 L1+
-        assert_levels_disjoint(d.dir(), round);
+        assert_levels_disjoint(d.path(), round);
 
         // 抽样核对数据
         for _ in 0..5 {
@@ -180,12 +157,12 @@ fn level_ranges_stay_disjoint_under_random_workload() {
             String::from_utf8_lossy(k)
         );
     }
-    assert_levels_disjoint(d.dir(), 999);
+    assert_levels_disjoint(d.path(), 999);
 
     // 重开后不变量仍成立（manifest 里的元数据是权威）
     db.close().unwrap();
-    assert_levels_disjoint(d.dir(), 1000);
-    let db = DB::open(opts(d.dir())).unwrap();
+    assert_levels_disjoint(d.path(), 1000);
+    let db = DB::open(opts(d.path())).unwrap();
     for (k, v) in &model {
         assert_eq!(
             db.get(k).unwrap().as_deref(),
@@ -200,7 +177,7 @@ fn level_ranges_stay_disjoint_under_random_workload() {
 fn heavy_compaction_keeps_levels_disjoint() {
     // 更极端：小 base_level 逼出多层，频繁 compact_range
     let d = TempDir::new("heavy");
-    let mut o = opts(d.dir());
+    let mut o = opts(d.path());
     // 规则 5：base_level >= 2 × write_buffer(16KB)
     o.levels.base_level_bytes = 32 * 1024; // 很小 ⇒ 很快就有 L1/L2
     o.target_file_bytes = 4096;
@@ -217,14 +194,14 @@ fn heavy_compaction_keeps_levels_disjoint() {
         }
         db.flush().unwrap();
         db.compact_range(b"k000", b"k999").unwrap();
-        assert_levels_disjoint(d.dir(), round as usize);
+        assert_levels_disjoint(d.path(), round as usize);
     }
 
     for (k, v) in &model {
         assert_eq!(db.get(k).unwrap().as_deref(), Some(v.as_slice()));
     }
     // 应该已经产生了非空的深层（否则这个测试没测到多层）
-    let levels = files_by_level(d.dir());
+    let levels = files_by_level(d.path());
     let deep_files: usize = levels.iter().skip(1).map(|f| f.len()).sum();
     assert!(deep_files > 0, "应至少有文件落到 L1+：{levels:?}");
 }

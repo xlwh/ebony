@@ -28,7 +28,7 @@
 //! `EBONY_ERR_CORRUPT`，而不是让用户拿到一份看起来能用、内容错位的库。
 
 use crate::db::Error;
-use crate::io::{IoBackend, IoError, OpenOpts, SyncIo};
+use crate::io::{IoBackend, IoError, OpenOpts, SyncIo, UnifiedFile};
 use crate::lsm::version::Version;
 use crate::types::version_edit::SegmentState;
 use std::fs;
@@ -155,54 +155,88 @@ fn collect(
     Ok(out)
 }
 
-/// 流式计算文件 crc32c（硬链接场景无法边拷边算，只能回读）。
-fn crc_of(io: &dyn IoBackend, path: &Path) -> Result<u32, Error> {
-    let f = io.open(path, OpenOpts::read_only()).map_err(Error::Io)?;
-    let size = f.size().map_err(Error::Io)?;
+/// 分块搬运骨架：`next` 每次给出一块（`None` = 源已结束），`sink` 决定落地方式，
+/// 返回 `(字节数, crc32c)`。
+///
+/// 备份/恢复路径上原有四处几乎相同的循环（只算 crc、边拷边算、只写不校验、
+/// 恢复流），彼此只差"块从哪来 / 往哪去 / 算不算 crc"。统一到这里后，
+/// **"源在读取过程中变短 ⇒ Corrupt"** 这条判据只写一次——不会再出现某条
+/// 路径漏检查而静默写出半个文件。
+fn pump<N, S>(mut next: N, mut sink: S) -> Result<(u64, u32), Error>
+where
+    N: FnMut() -> Result<Option<Vec<u8>>, Error>,
+    S: FnMut(&[u8]) -> Result<(), Error>,
+{
+    let mut total = 0u64;
     let mut crc = 0u32;
-    let mut off = 0u64;
-    while off < size {
-        let want = (size - off).min(CHUNK as u64) as usize;
-        let buf = f.pread(off, want).map_err(Error::Io)?;
+    while let Some(buf) = next()? {
+        sink(&buf)?;
+        crc = crate::types::coding::crc32c_extend(crc, &buf);
+        total += buf.len() as u64;
+    }
+    Ok((total, crc))
+}
+
+/// 顺序读一个 `IoBackend` 文件的块源（`pump` 的输入端）。
+struct FileChunks<'a> {
+    f: Box<dyn UnifiedFile>,
+    path: &'a Path,
+    size: u64,
+    off: u64,
+}
+
+impl<'a> FileChunks<'a> {
+    fn open(io: &dyn IoBackend, path: &'a Path) -> Result<Self, Error> {
+        let f = io.open(path, OpenOpts::read_only()).map_err(Error::Io)?;
+        let size = f.size().map_err(Error::Io)?;
+        Ok(Self {
+            f,
+            path,
+            size,
+            off: 0,
+        })
+    }
+
+    /// 只读到 `len`（流式备份按清单记录的 `size` 收尾，避免被尾部追加带偏）。
+    fn with_len(mut self, len: u64) -> Self {
+        self.size = len;
+        self
+    }
+
+    fn next(&mut self) -> Result<Option<Vec<u8>>, Error> {
+        if self.off >= self.size {
+            return Ok(None);
+        }
+        let want = (self.size - self.off).min(CHUNK as u64) as usize;
+        let buf = self.f.pread(self.off, want).map_err(Error::Io)?;
         if buf.is_empty() {
             return Err(corrupt(format!(
                 "备份源文件在读取过程中变短：{}",
-                path.display()
+                self.path.display()
             )));
         }
-        crc = crate::types::coding::crc32c_extend(crc, &buf);
-        off += buf.len() as u64;
+        self.off += buf.len() as u64;
+        Ok(Some(buf))
     }
-    Ok(crc)
+}
+
+/// 流式计算文件 crc32c（硬链接场景无法边拷边算，只能回读）。
+fn crc_of(io: &dyn IoBackend, path: &Path) -> Result<u32, Error> {
+    let mut chunks = FileChunks::open(io, path)?;
+    Ok(pump(|| chunks.next(), |_| Ok(()))?.1)
 }
 
 /// 拷贝文件并同时计算 crc32c，返回 `(字节数, crc)`。落盘前 `fsync`。
 ///
 /// 源走 `io`（内存模式也能备份），目标走 `std::fs`（备份就是要落盘）。
 fn copy_with_crc(io: &dyn IoBackend, src: &Path, dst: &Path) -> Result<(u64, u32), Error> {
-    let r = io.open(src, OpenOpts::read_only()).map_err(Error::Io)?;
-    let size = r.size().map_err(Error::Io)?;
+    let mut chunks = FileChunks::open(io, src)?;
     let mut w = fs::File::create(dst).map_err(|e| io_err("backup_create", dst, e))?;
-    let mut total = 0u64;
-    let mut crc = 0u32;
-    let mut off = 0u64;
-    while off < size {
-        let want = (size - off).min(CHUNK as u64) as usize;
-        let buf = r.pread(off, want).map_err(Error::Io)?;
-        if buf.is_empty() {
-            return Err(corrupt(format!(
-                "备份源文件在读取过程中变短：{}",
-                src.display()
-            )));
-        }
-        w.write_all(&buf)
-            .map_err(|e| io_err("backup_write", dst, e))?;
-        total += buf.len() as u64;
-        crc = crate::types::coding::crc32c_extend(crc, &buf);
-        off += buf.len() as u64;
-    }
+    let stat = pump(|| chunks.next(), |b| {
+        w.write_all(b).map_err(|e| io_err("backup_write", dst, e))
+    })?;
     w.sync_all().map_err(|e| io_err("backup_fsync", dst, e))?;
-    Ok((total, crc))
+    Ok(stat)
 }
 
 /// 一次写满并 fsync 一个小文件（清单 / `CURRENT` 这类）。
@@ -405,20 +439,8 @@ fn write_file_to<W: Write + ?Sized>(
     path: &Path,
     len: u64,
 ) -> Result<(), Error> {
-    let f = io.open(path, OpenOpts::read_only()).map_err(Error::Io)?;
-    let mut off = 0u64;
-    while off < len {
-        let want = (len - off).min(CHUNK as u64) as usize;
-        let buf = f.pread(off, want).map_err(Error::Io)?;
-        if buf.is_empty() {
-            return Err(corrupt(format!(
-                "备份源文件在读取过程中变短：{}",
-                path.display()
-            )));
-        }
-        write_all(w, &buf)?;
-        off += buf.len() as u64;
-    }
+    let mut chunks = FileChunks::open(io, path)?.with_len(len);
+    pump(|| chunks.next(), |b| write_all(w, b))?;
     Ok(())
 }
 
@@ -447,6 +469,10 @@ pub fn write_stream_backup<W: Write + ?Sized>(
     let mut manifest_entries: Vec<ManifestEntry> = Vec::with_capacity(entries.len());
     for e in &entries {
         let src = dir.join(&e.name);
+        // 容器布局是「文件头（含 crc）在前、payload 在后」，而 `W` 只承诺
+        // `Write`（管道 / socket 不可 seek）⇒ 无法边拷边回填 crc，只能先读一遍
+        // 算 crc、再读一遍写 payload。这是流式容器的固有代价，不是漏优化；
+        // 目录式备份没有这个问题（硬链接后单独回读一次算 crc）。
         let crc = crc_of(io, &src)?;
         write_all(w, &(e.name.len() as u16).to_le_bytes())?;
         write_all(w, e.name.as_bytes())?;
@@ -653,20 +679,26 @@ pub fn restore_from_reader<R: Read + ?Sized>(
             fs::File::create(&out_path).map_err(|e| io_err("restore_create", &out_path, e))?;
         let mut buf = vec![0u8; CHUNK];
         let mut left = size;
-        let mut got_crc = 0u32;
-        while left > 0 {
-            let want = left.min(CHUNK as u64) as usize;
-            let n = r
-                .read(&mut buf[..want])
-                .map_err(|e| io_err("restore_read", Path::new("<stream>"), e))?;
-            if n == 0 {
-                return Err(corrupt(format!("备份流在文件 {name} 中途结束")));
-            }
-            f.write_all(&buf[..n])
-                .map_err(|e| io_err("restore_write", &out_path, e))?;
-            got_crc = crate::types::coding::crc32c_extend(got_crc, &buf[..n]);
-            left -= n as u64;
-        }
+        let (_, got_crc) = pump(
+            || {
+                if left == 0 {
+                    return Ok(None);
+                }
+                let want = left.min(CHUNK as u64) as usize;
+                let n = r
+                    .read(&mut buf[..want])
+                    .map_err(|e| io_err("restore_read", Path::new("<stream>"), e))?;
+                if n == 0 {
+                    return Err(corrupt(format!("备份流在文件 {name} 中途结束")));
+                }
+                left -= n as u64;
+                Ok(Some(buf[..n].to_vec()))
+            },
+            |b| {
+                f.write_all(b)
+                    .map_err(|e| io_err("restore_write", &out_path, e))
+            },
+        )?;
         f.sync_all()
             .map_err(|e| io_err("restore_fsync", &out_path, e))?;
         if got_crc != crc {

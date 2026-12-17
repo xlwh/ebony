@@ -11,34 +11,11 @@
 
 use ebony::io::{CrashPoint, FaultConfig, FaultyFs, IoBackend, SyncIo};
 use ebony::{Options, DB};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::path::Path;
 use std::sync::Arc;
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("ebony-crash-{}-{}-{}", std::process::id(), tag, n));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir { path }
-    }
-    fn dir(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+mod common;
+use common::TempDir;
 
 /// 带 vLog 的配置（C1/C2/C9/C10 需要走 vLog 路径）。
 fn opts(dir: &Path) -> Options {
@@ -94,13 +71,13 @@ fn c1_before_vlog_sync_batch_invisible() {
     let d = TempDir::new("c1");
     let fs = faulty(CrashPoint::BeforeVlogSync);
     {
-        let db = DB::open_with_io(opts(d.dir()), as_backend(&fs)).unwrap();
+        let db = DB::open_with_io(opts(d.path()), as_backend(&fs)).unwrap();
         let err = db.put(b"big", &vec![7u8; 4096]).unwrap_err();
         assert_injected(&err);
     }
     fs.simulate_crash().unwrap();
 
-    let db = DB::open_with_io(opts(d.dir()), clean()).unwrap();
+    let db = DB::open_with_io(opts(d.path()), clean()).unwrap();
     assert_eq!(db.get(b"big").unwrap(), None, "未 ack 的批不可见");
 }
 
@@ -109,13 +86,13 @@ fn c2_after_vlog_sync_before_wal_sync_batch_invisible() {
     let d = TempDir::new("c2");
     let fs = faulty(CrashPoint::AfterVlogSyncBeforeWalSync);
     {
-        let db = DB::open_with_io(opts(d.dir()), as_backend(&fs)).unwrap();
+        let db = DB::open_with_io(opts(d.path()), as_backend(&fs)).unwrap();
         let err = db.put(b"big", &vec![9u8; 4096]).unwrap_err();
         assert_injected(&err);
     }
     fs.simulate_crash().unwrap();
 
-    let db = DB::open_with_io(opts(d.dir()), clean()).unwrap();
+    let db = DB::open_with_io(opts(d.path()), clean()).unwrap();
     // 未 ack ⇒ 不可见；段里的数据成为无引用的垃圾（GC 最终回收）
     assert_eq!(db.get(b"big").unwrap(), None, "未 ack 的批不可见");
     // 库必须能正常读写（不能因为段里有孤儿数据就崩）
@@ -132,13 +109,13 @@ fn c3_after_wal_sync_acked_batch_visible() {
     let d = TempDir::new("c3");
     let fs = faulty(CrashPoint::AfterWalSync);
     {
-        let db = DB::open_with_io(opts(d.dir()), as_backend(&fs)).unwrap();
+        let db = DB::open_with_io(opts(d.path()), as_backend(&fs)).unwrap();
         let err = db.put(b"small", b"v").unwrap_err();
         assert_injected(&err);
     }
     fs.simulate_crash().unwrap();
 
-    let db = DB::open_with_io(opts(d.dir()), clean()).unwrap();
+    let db = DB::open_with_io(opts(d.path()), clean()).unwrap();
     assert_eq!(
         db.get(b"small").unwrap().as_deref(),
         Some(b"v".as_slice()),
@@ -155,7 +132,7 @@ fn c4_during_flush_half_written_sst_cleaned() {
     let d = TempDir::new("c4");
     let fs = faulty(CrashPoint::DuringFlush);
     {
-        let db = DB::open_with_io(opts(d.dir()), as_backend(&fs)).unwrap();
+        let db = DB::open_with_io(opts(d.path()), as_backend(&fs)).unwrap();
         for i in 0..20u32 {
             db.put(format!("k{i:03}").as_bytes(), b"v").unwrap();
         }
@@ -165,8 +142,8 @@ fn c4_during_flush_half_written_sst_cleaned() {
     fs.simulate_crash().unwrap();
 
     // 先启动（清理发生在 open 里），再断言 `.tmp` 已被删除
-    let db = DB::open_with_io(opts(d.dir()), clean()).unwrap();
-    let tmps = std::fs::read_dir(d.dir())
+    let db = DB::open_with_io(opts(d.path()), clean()).unwrap();
+    let tmps = std::fs::read_dir(d.path())
         .unwrap()
         .filter_map(|e| e.ok())
         .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
@@ -186,7 +163,7 @@ fn c5_after_sst_rename_orphan_removed() {
     let d = TempDir::new("c5");
     let fs = faulty(CrashPoint::AfterSstRename);
     {
-        let db = DB::open_with_io(opts(d.dir()), as_backend(&fs)).unwrap();
+        let db = DB::open_with_io(opts(d.path()), as_backend(&fs)).unwrap();
         for i in 0..20u32 {
             db.put(format!("k{i:03}").as_bytes(), b"v").unwrap();
         }
@@ -196,7 +173,7 @@ fn c5_after_sst_rename_orphan_removed() {
     fs.simulate_crash().unwrap();
 
     // 孤儿 SST（已 rename、manifest 未提交）必须被删；数据由 WAL 重放补回
-    let db = DB::open_with_io(opts(d.dir()), clean()).unwrap();
+    let db = DB::open_with_io(opts(d.path()), clean()).unwrap();
     for i in 0..20u32 {
         assert_eq!(
             db.get(format!("k{i:03}").as_bytes()).unwrap().as_deref(),
@@ -217,7 +194,7 @@ fn c6_after_manifest_sync_new_state_effective() {
     let d = TempDir::new("c6");
     let fs = faulty(CrashPoint::AfterManifestSync);
     {
-        let db = DB::open_with_io(opts(d.dir()), as_backend(&fs)).unwrap();
+        let db = DB::open_with_io(opts(d.path()), as_backend(&fs)).unwrap();
         for i in 0..20u32 {
             db.put(format!("k{i:03}").as_bytes(), b"v").unwrap();
         }
@@ -227,7 +204,7 @@ fn c6_after_manifest_sync_new_state_effective() {
     fs.simulate_crash().unwrap();
 
     // manifest 已落盘 ⇒ 新状态（含 SST）生效；数据必须完整
-    let db = DB::open_with_io(opts(d.dir()), clean()).unwrap();
+    let db = DB::open_with_io(opts(d.path()), clean()).unwrap();
     for i in 0..20u32 {
         assert_eq!(
             db.get(format!("k{i:03}").as_bytes()).unwrap().as_deref(),
@@ -246,7 +223,7 @@ fn c7_during_compaction_inputs_survive() {
     let d = TempDir::new("c7");
     let fs = faulty(CrashPoint::DuringCompaction);
     {
-        let db = DB::open_with_io(opts(d.dir()), as_backend(&fs)).unwrap();
+        let db = DB::open_with_io(opts(d.path()), as_backend(&fs)).unwrap();
         // 写多批并 flush，制造多个 L0 文件触发 compaction（l0_soft_files=1）
         let mut hit = None;
         for round in 0..6u32 {
@@ -272,7 +249,7 @@ fn c7_during_compaction_inputs_survive() {
     fs.simulate_crash().unwrap();
 
     // 输入文件完整、孤儿输出被清理、数据正确
-    let db = DB::open_with_io(opts(d.dir()), clean()).unwrap();
+    let db = DB::open_with_io(opts(d.path()), clean()).unwrap();
     for i in 0..30u32 {
         assert!(
             db.get(format!("k{i:03}").as_bytes()).unwrap().is_some(),
@@ -309,7 +286,7 @@ fn c9_during_gc_copy_original_segment_kept() {
     let d = TempDir::new("c9");
     let fs = faulty(CrashPoint::DuringGcCopy);
     {
-        let mut db = DB::open_with_io(opts(d.dir()), as_backend(&fs)).unwrap();
+        let mut db = DB::open_with_io(opts(d.path()), as_backend(&fs)).unwrap();
         // 需要多个段才轮得到 GC（活跃段被排除）
         let _ = seed_gc(&mut db, 40);
         let mut hit = None;
@@ -329,7 +306,7 @@ fn c9_during_gc_copy_original_segment_kept() {
     }
     fs.simulate_crash().unwrap();
 
-    let db = DB::open_with_io(opts(d.dir()), clean()).unwrap();
+    let db = DB::open_with_io(opts(d.path()), clean()).unwrap();
     for i in 0..40u32 {
         let k = format!("k{i:03}").into_bytes();
         let v = vec![((i + 7) % 251) as u8; 4096];
@@ -346,7 +323,7 @@ fn c10_after_gc_ref_rewrite_segment_not_dropped() {
     let d = TempDir::new("c10");
     let fs = faulty(CrashPoint::AfterGcRefRewrite);
     {
-        let mut db = DB::open_with_io(opts(d.dir()), as_backend(&fs)).unwrap();
+        let mut db = DB::open_with_io(opts(d.path()), as_backend(&fs)).unwrap();
         let _ = seed_gc(&mut db, 40);
         for _ in 0..6 {
             if let Err(e) = db.gc_once() {
@@ -357,7 +334,7 @@ fn c10_after_gc_ref_rewrite_segment_not_dropped() {
     }
     fs.simulate_crash().unwrap();
 
-    let db = DB::open_with_io(opts(d.dir()), clean()).unwrap();
+    let db = DB::open_with_io(opts(d.path()), clean()).unwrap();
     for i in 0..40u32 {
         let k = format!("k{i:03}").into_bytes();
         let v = vec![((i + 7) % 251) as u8; 4096];

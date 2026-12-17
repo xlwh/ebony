@@ -11,34 +11,10 @@ use ebony::io::{FaultConfig, FaultyFs, IoBackend, SyncIo};
 use ebony::lsm::manifest::{manifest_file_name, read_current, recover, write_current, Manifest};
 use ebony::lsm::version::Version;
 use ebony::types::version_edit::{FileMeta, VersionEdit};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("ebony-mrec-{}-{}-{}", std::process::id(), tag, n));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir { path }
-    }
-    fn dir(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+mod common;
+use common::TempDir;
 
 fn file_meta(sst_id: u64) -> FileMeta {
     FileMeta {
@@ -77,7 +53,7 @@ fn edit_visible_only_after_fsync() {
     let io: Arc<dyn IoBackend> = Arc::clone(&fs) as Arc<dyn IoBackend>;
 
     let v = Version::new();
-    let mut m = Manifest::create(Arc::clone(&io), d.dir(), 1, &v).unwrap();
+    let mut m = Manifest::create(Arc::clone(&io), d.path(), 1, &v).unwrap();
     m.append(&VersionEdit::AddFile(file_meta(1))).unwrap();
 
     // 从这里开始 fsync 全部被丢弃
@@ -90,7 +66,7 @@ fn edit_visible_only_after_fsync() {
 
     fs.simulate_crash().unwrap();
 
-    let r = recover(&*clean(), d.dir()).unwrap().expect("应能恢复");
+    let r = recover(&*clean(), d.path()).unwrap().expect("应能恢复");
     assert!(
         r.version.file(1).is_some(),
         "fsync 成功的那条 edit 必须可见"
@@ -118,21 +94,21 @@ fn snapshot_roll_equals_continuous_appends() {
     {
         let io = clean();
         let mut v = Version::new();
-        let mut m = Manifest::create(Arc::clone(&io), da.dir(), 1, &v).unwrap();
+        let mut m = Manifest::create(Arc::clone(&io), da.path(), 1, &v).unwrap();
         for i in 0..TOTAL {
             let e = VersionEdit::AddFile(file_meta(i + 1));
             m.append(&e).unwrap();
             v.apply(&e);
         }
     }
-    let a = recover(&*clean(), da.dir()).unwrap().unwrap();
+    let a = recover(&*clean(), da.path()).unwrap().unwrap();
 
     // B：同一串 edit，但在达到阈值时滚动一次
     let db = TempDir::new("roll");
     {
         let io = clean();
         let mut v = Version::new();
-        let mut m = Manifest::create(Arc::clone(&io), db.dir(), 1, &v).unwrap();
+        let mut m = Manifest::create(Arc::clone(&io), db.path(), 1, &v).unwrap();
         for i in 0..TOTAL {
             let e = VersionEdit::AddFile(file_meta(i + 1));
             m.append(&e).unwrap();
@@ -142,7 +118,7 @@ fn snapshot_roll_equals_continuous_appends() {
             }
         }
     }
-    let b = recover(&*clean(), db.dir()).unwrap().unwrap();
+    let b = recover(&*clean(), db.path()).unwrap().unwrap();
 
     assert_ne!(a.number, b.number, "B 应确实滚动过（否则本用例没测到滚动）");
     assert_eq!(
@@ -167,26 +143,26 @@ fn missing_current_recovers_largest_valid_manifest() {
     for i in 1..=5u64 {
         v1.apply(&VersionEdit::AddFile(file_meta(i)));
     }
-    let _m1 = Manifest::create(Arc::clone(&io), d.dir(), 1, &v1).unwrap();
+    let _m1 = Manifest::create(Arc::clone(&io), d.path(), 1, &v1).unwrap();
     let mut v7 = Version::new();
     for i in 1..=3u64 {
         v7.apply(&VersionEdit::AddFile(file_meta(i)));
     }
-    let _m7 = Manifest::create(Arc::clone(&io), d.dir(), 7, &v7).unwrap();
+    let _m7 = Manifest::create(Arc::clone(&io), d.path(), 7, &v7).unwrap();
     drop(_m1);
     drop(_m7);
 
     // 删掉 CURRENT，模拟"目录被部分复制/清理脚本误删"
-    std::fs::remove_file(d.dir().join("CURRENT")).unwrap();
-    assert_eq!(read_current(&*io, d.dir()).unwrap(), None);
+    std::fs::remove_file(d.path().join("CURRENT")).unwrap();
+    assert_eq!(read_current(&*io, d.path()).unwrap(), None);
 
-    let r = recover(&*io, d.dir())
+    let r = recover(&*io, d.path())
         .unwrap()
         .expect("CURRENT 缺失时应能靠扫描恢复");
     assert_eq!(r.number, 7, "必须选**最大**的一代（DD-061）");
     assert_eq!(r.version.level_file_count(0), 3);
     assert_eq!(
-        read_current(&*io, d.dir()).unwrap(),
+        read_current(&*io, d.path()).unwrap(),
         Some(7),
         "恢复后必须把 CURRENT 修好，避免每次打开都扫描"
     );
@@ -204,13 +180,13 @@ fn unparsable_largest_manifest_is_skipped() {
     for i in 1..=4u64 {
         v1.apply(&VersionEdit::AddFile(file_meta(i)));
     }
-    let _m1 = Manifest::create(Arc::clone(&io), d.dir(), 1, &v1).unwrap();
+    let _m1 = Manifest::create(Arc::clone(&io), d.path(), 1, &v1).unwrap();
     drop(_m1);
     // 造一个"编号更大但坏掉"的 MANIFEST-9
-    std::fs::write(d.dir().join(manifest_file_name(9)), b"\x00\x01\x02broken").unwrap();
-    std::fs::remove_file(d.dir().join("CURRENT")).unwrap();
+    std::fs::write(d.path().join(manifest_file_name(9)), b"\x00\x01\x02broken").unwrap();
+    std::fs::remove_file(d.path().join("CURRENT")).unwrap();
 
-    let r = recover(&*io, d.dir())
+    let r = recover(&*io, d.path())
         .unwrap()
         .expect("应跳过坏的那代，退回可解析的 MANIFEST-1");
     assert_eq!(r.number, 1, "必须选**可校验**的最大代，而不是单纯最大编号");
@@ -222,7 +198,7 @@ fn unparsable_largest_manifest_is_skipped() {
 fn no_manifest_at_all_is_empty_db() {
     let d = TempDir::new("empty");
     let io = clean();
-    assert!(recover(&*io, d.dir()).unwrap().is_none());
+    assert!(recover(&*io, d.path()).unwrap().is_none());
 }
 
 // ---------------------------------------------------------------------------
@@ -236,7 +212,7 @@ fn torn_tail_is_truncated_and_openable() {
     let io = clean();
     {
         let mut v = Version::new();
-        let mut m = Manifest::create(Arc::clone(&io), d.dir(), 1, &v).unwrap();
+        let mut m = Manifest::create(Arc::clone(&io), d.path(), 1, &v).unwrap();
         for i in 0..8u64 {
             let e = VersionEdit::AddFile(file_meta(i + 1));
             m.append(&e).unwrap();
@@ -244,11 +220,11 @@ fn torn_tail_is_truncated_and_openable() {
         }
     }
     // 砍掉最后 3 字节，模拟"写到一半掉电"
-    let p = d.dir().join(manifest_file_name(1));
+    let p = d.path().join(manifest_file_name(1));
     let data = std::fs::read(&p).unwrap();
     std::fs::write(&p, &data[..data.len() - 3]).unwrap();
 
-    let r = recover(&*io, d.dir())
+    let r = recover(&*io, d.path())
         .unwrap()
         .expect("尾部撕裂必须仍能启动");
     assert!(r.had_tail_error, "应标记出尾部错误以便上层截断");
@@ -269,7 +245,7 @@ fn middle_hole_fails_recovery() {
     let io = clean();
     {
         let mut v = Version::new();
-        let mut m = Manifest::create(Arc::clone(&io), d.dir(), 1, &v).unwrap();
+        let mut m = Manifest::create(Arc::clone(&io), d.path(), 1, &v).unwrap();
         for i in 0..10u64 {
             let e = VersionEdit::AddFile(file_meta(i + 1));
             m.append(&e).unwrap();
@@ -277,7 +253,7 @@ fn middle_hole_fails_recovery() {
         }
     }
     // 在第 5 条记录的 payload 中间翻一个字节（CRC 必然不符），后面仍有有效记录
-    let p = d.dir().join(manifest_file_name(1));
+    let p = d.path().join(manifest_file_name(1));
     let mut data = std::fs::read(&p).unwrap();
     let header = 8usize; // MANIFEST_HEADER
                          // 前 4 条记录的总长（每条 = 1 + 4 + payload + 4）
@@ -292,7 +268,7 @@ fn middle_hole_fails_recovery() {
     data[payload_at] ^= 0xFF;
     std::fs::write(&p, &data).unwrap();
 
-    let err = recover(&*io, d.dir()).expect_err("中间空洞必须恢复失败");
+    let err = recover(&*io, d.path()).expect_err("中间空洞必须恢复失败");
     let msg = format!("{err}");
     assert!(
         msg.contains("中间") || msg.contains("损坏") || msg.contains("manifest"),
@@ -309,11 +285,11 @@ fn dangling_current_does_not_fall_back() {
     let io = clean();
     let mut v = Version::new();
     v.apply(&VersionEdit::AddFile(file_meta(1)));
-    let _m = Manifest::create(Arc::clone(&io), d.dir(), 1, &v).unwrap();
+    let _m = Manifest::create(Arc::clone(&io), d.path(), 1, &v).unwrap();
     drop(_m);
 
-    write_current(&*io, d.dir(), 42).unwrap(); // 指向不存在的代
-    let err = recover(&*io, d.dir()).expect_err("CURRENT 指向缺失文件必须报错");
+    write_current(&*io, d.path(), 42).unwrap(); // 指向不存在的代
+    let err = recover(&*io, d.path()).expect_err("CURRENT 指向缺失文件必须报错");
     let msg = format!("{err}");
     assert!(
         msg.contains("CURRENT") || msg.contains("不存在"),

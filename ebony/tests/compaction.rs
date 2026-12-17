@@ -15,33 +15,10 @@ use ebony::lsm::sst::{SstReader, SstWriteOptions, SstWriter};
 use ebony::lsm::version::Version;
 use ebony::types::value_ref::ValueRef;
 use ebony::types::version_edit::{FileMeta, VersionEdit};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::path::Path;
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("ebony-comp-{}-{}-{}", std::process::id(), tag, n));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir { path }
-    }
-    fn dir(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+mod common;
+use common::TempDir;
 
 /// 写一个 SST：`entries` 为 `(key, Some(value))` 或 `(key, None)`（墓碑）。
 fn make_sst(
@@ -124,9 +101,9 @@ fn l0_merge_keeps_newest_and_drops_old_versions() {
     let d = TempDir::new("l0merge");
     let io = SyncIo::new();
     // 三个 L0 文件写同一个 key，sst_id 越大（seqno_max 越大）越新
-    let f1 = make_sst(&io, d.dir(), 1, 0, &[("k", Some("v1")), ("x", Some("x1"))]);
-    let f2 = make_sst(&io, d.dir(), 2, 0, &[("k", Some("v2"))]);
-    let f3 = make_sst(&io, d.dir(), 3, 0, &[("k", Some("v3")), ("y", Some("y3"))]);
+    let f1 = make_sst(&io, d.path(), 1, 0, &[("k", Some("v1")), ("x", Some("x1"))]);
+    let f2 = make_sst(&io, d.path(), 2, 0, &[("k", Some("v2"))]);
+    let f3 = make_sst(&io, d.path(), 3, 0, &[("k", Some("v3")), ("y", Some("y3"))]);
     let mut v = version_of(&[f1.clone(), f2.clone(), f3.clone()]);
 
     let plan = pick(&v, &small_opts()).expect("2 个 L0 文件应触发 compaction");
@@ -137,7 +114,7 @@ fn l0_merge_keeps_newest_and_drops_old_versions() {
     let mut next_id = 100;
     let outcome = run_compaction(
         &io,
-        d.dir(),
+        d.path(),
         &plan,
         &mut next_id,
         SstWriteOptions {
@@ -156,7 +133,7 @@ fn l0_merge_keeps_newest_and_drops_old_versions() {
 
     // 读回输出：k 必须是 v3（最新）
     let out = &outcome.outputs[0];
-    let r = SstReader::open(&io, &d.dir().join(format!("{:08}.sst", out.sst_id))).unwrap();
+    let r = SstReader::open(&io, &d.path().join(format!("{:08}.sst", out.sst_id))).unwrap();
     assert_eq!(
         r.get(b"k").unwrap().unwrap().inline.as_deref(),
         Some(&b"v3"[..])
@@ -184,15 +161,15 @@ fn compaction_merges_with_overlapping_lower_level() {
     let io = SyncIo::new();
     let l0a = make_sst(
         &io,
-        d.dir(),
+        d.path(),
         1,
         0,
         &[("a", Some("new-a")), ("c", Some("new-c"))],
     );
-    let l0b = make_sst(&io, d.dir(), 2, 0, &[("b", Some("new-b"))]);
+    let l0b = make_sst(&io, d.path(), 2, 0, &[("b", Some("new-b"))]);
     let l1 = make_sst(
         &io,
-        d.dir(),
+        d.path(),
         3,
         1,
         &[("a", Some("old-a")), ("d", Some("old-d"))],
@@ -206,7 +183,7 @@ fn compaction_merges_with_overlapping_lower_level() {
     let mut next_id = 200;
     let outcome = run_compaction(
         &io,
-        d.dir(),
+        d.path(),
         &plan,
         &mut next_id,
         SstWriteOptions {
@@ -221,7 +198,7 @@ fn compaction_merges_with_overlapping_lower_level() {
 
     let r = SstReader::open(
         &io,
-        &d.dir()
+        &d.path()
             .join(format!("{:08}.sst", outcome.outputs[0].sst_id)),
     )
     .unwrap();
@@ -253,8 +230,8 @@ fn trivial_move_does_not_rewrite_bytes() {
     ));
     let io = std::sync::Arc::clone(&fs) as std::sync::Arc<dyn IoBackend>;
     // L1 有 a~c，L2 有 x~z：不重叠
-    let f1 = make_sst(&*io, d.dir(), 1, 1, &[("a", Some("1")), ("c", Some("3"))]);
-    let f2 = make_sst(&*io, d.dir(), 2, 2, &[("x", Some("9"))]);
+    let f1 = make_sst(&*io, d.path(), 1, 1, &[("a", Some("1")), ("c", Some("3"))]);
+    let f2 = make_sst(&*io, d.path(), 2, 2, &[("x", Some("9"))]);
     let mut v = version_of(&[f1.clone(), f2]);
 
     let opts = LevelOptions {
@@ -269,7 +246,7 @@ fn trivial_move_does_not_rewrite_bytes() {
     let mut next_id = 100;
     let outcome = run_compaction(
         &*io,
-        d.dir(),
+        d.path(),
         &plan,
         &mut next_id,
         SstWriteOptions::default(),
@@ -298,12 +275,12 @@ fn tombstone_dropped_only_at_bottommost() {
     let d = TempDir::new("tomb");
     let io = SyncIo::new();
     // L0 有 k 的墓碑；L1 有 k 的旧值
-    let l0 = make_sst(&io, d.dir(), 1, 0, &[("k", None)]);
-    let l1 = make_sst(&io, d.dir(), 2, 1, &[("k", Some("old"))]);
+    let l0 = make_sst(&io, d.path(), 1, 0, &[("k", None)]);
+    let l1 = make_sst(&io, d.path(), 2, 1, &[("k", Some("old"))]);
     let mut v = version_of(&[l0, l1]);
 
     // 情形 A：不是最底层（更深层还有重叠数据）→ 墓碑保留
-    let l2 = make_sst(&io, d.dir(), 3, 2, &[("k", Some("deeper"))]);
+    let l2 = make_sst(&io, d.path(), 3, 2, &[("k", Some("deeper"))]);
     v.apply(&VersionEdit::AddFile(l2));
     let plan = pick(&v, &l0_first_opts()).unwrap();
     assert_eq!(plan.level, 0);
@@ -312,7 +289,7 @@ fn tombstone_dropped_only_at_bottommost() {
     let mut next_id = 100;
     let outcome = run_compaction(
         &io,
-        d.dir(),
+        d.path(),
         &plan,
         &mut next_id,
         SstWriteOptions {
@@ -326,7 +303,7 @@ fn tombstone_dropped_only_at_bottommost() {
     .unwrap();
     let r = SstReader::open(
         &io,
-        &d.dir()
+        &d.path()
             .join(format!("{:08}.sst", outcome.outputs[0].sst_id)),
     )
     .unwrap();
@@ -337,15 +314,15 @@ fn tombstone_dropped_only_at_bottommost() {
 
     // 情形 B：清空更深层 → 变成最底层 → 墓碑被丢弃
     let d2 = TempDir::new("tomb2");
-    let l0 = make_sst(&io, d2.dir(), 1, 0, &[("k", None)]);
-    let l1 = make_sst(&io, d2.dir(), 2, 1, &[("k", Some("old"))]);
+    let l0 = make_sst(&io, d2.path(), 1, 0, &[("k", None)]);
+    let l1 = make_sst(&io, d2.path(), 2, 1, &[("k", Some("old"))]);
     let mut v2 = version_of(&[l0, l1]);
     let plan2 = pick(&v2, &l0_first_opts()).unwrap();
     assert!(plan2.is_bottommost, "只剩 L0/L1 时应是最底层");
     let mut next_id = 200;
     let outcome2 = run_compaction(
         &io,
-        d2.dir(),
+        d2.path(),
         &plan2,
         &mut next_id,
         SstWriteOptions {
@@ -375,17 +352,17 @@ fn output_split_at_key_boundaries() {
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_deref()))
         .collect();
-    let f1 = make_sst(&io, d.dir(), 1, 0, &refs);
+    let f1 = make_sst(&io, d.path(), 1, 0, &refs);
     // f2 用更大的 sst_id（= 更大的 seqno）保证 f1 是"最老文件"，
     // 否则 pick 的 L0 闭包会只挑走 f2 这一个单条文件。
-    let f2 = make_sst(&io, d.dir(), 3, 0, &[("k99999", Some("z"))]);
+    let f2 = make_sst(&io, d.path(), 3, 0, &[("k99999", Some("z"))]);
     let mut v = version_of(&[f1, f2]);
 
     let plan = pick(&v, &rewrite_opts()).unwrap();
     let mut next_id = 100;
     let outcome = run_compaction(
         &io,
-        d.dir(),
+        d.path(),
         &plan,
         &mut next_id,
         SstWriteOptions {
@@ -411,7 +388,7 @@ fn output_split_at_key_boundaries() {
     }
     let mut total = 0u64;
     for o in &outcome.outputs {
-        let r = SstReader::open(&io, &d.dir().join(format!("{:08}.sst", o.sst_id))).unwrap();
+        let r = SstReader::open(&io, &d.path().join(format!("{:08}.sst", o.sst_id))).unwrap();
         total += r.entry_count();
     }
     // L0 闭包只吞下 f1（f2 区间不重叠、seqno 更新，留给下一轮），所以是 200 条。
@@ -442,17 +419,17 @@ fn huge_entry_gets_its_own_output_and_never_splits_a_key() {
         .map(|(k, v)| (k.as_str(), v.as_deref()))
         .collect();
 
-    let f1 = make_sst(&io, d.dir(), 1, 0, &refs);
+    let f1 = make_sst(&io, d.path(), 1, 0, &refs);
     // 同 output_split_at_key_boundaries：f2 的 seqno 必须比 f1 大，
     // 才能保证 L0 闭包选中"最老"的 f1（200 条 + 大记录）。
-    let f2 = make_sst(&io, d.dir(), 3, 0, &[("zzzzz", Some("z"))]);
+    let f2 = make_sst(&io, d.path(), 3, 0, &[("zzzzz", Some("z"))]);
     let mut v = version_of(&[f1, f2]);
 
     let plan = pick(&v, &rewrite_opts()).unwrap();
     let mut next_id = 100;
     let outcome = run_compaction(
         &io,
-        d.dir(),
+        d.path(),
         &plan,
         &mut next_id,
         SstWriteOptions {
@@ -511,12 +488,12 @@ fn huge_entry_gets_its_own_output_and_never_splits_a_key() {
     // ③ 一条都不能少，且大 value 内容完整
     let mut total = 0u64;
     for o in &outcome.outputs {
-        let r = SstReader::open(&io, &d.dir().join(format!("{:08}.sst", o.sst_id))).unwrap();
+        let r = SstReader::open(&io, &d.path().join(format!("{:08}.sst", o.sst_id))).unwrap();
         total += r.entry_count();
     }
     // L0 闭包只吞下 f1（zzzzz 那 1 条留给下一轮），所以是 102 条。
     assert_eq!(total, 102, "100 小 + 1 大 + 1 尾 = 102 条");
-    let big = SstReader::open(&io, &d.dir().join(format!("{:08}.sst", big_file.sst_id))).unwrap();
+    let big = SstReader::open(&io, &d.path().join(format!("{:08}.sst", big_file.sst_id))).unwrap();
     let got = big.get(b"m_big").unwrap().expect("大记录必须可读");
     assert_eq!(
         got.inline.as_ref().map(|v| v.len()),
@@ -549,8 +526,8 @@ fn streaming_merge_handles_multi_block_inputs() {
         b.iter().map(|(k, v)| (k.as_str(), v.as_deref())).collect();
 
     // sst_id 决定 seqno 基数 ⇒ sst 2 更新，重叠区间 k00100..k00199 应取 b 的值
-    let fa = make_sst(&io, d.dir(), 1, 0, &a_ref);
-    let fb = make_sst(&io, d.dir(), 2, 0, &b_ref);
+    let fa = make_sst(&io, d.path(), 1, 0, &a_ref);
+    let fb = make_sst(&io, d.path(), 2, 0, &b_ref);
     let mut v = version_of(&[fa.clone(), fb.clone()]);
 
     let plan = pick(&v, &l0_first_opts()).expect("2 个 L0 文件应触发 compaction");
@@ -559,7 +536,7 @@ fn streaming_merge_handles_multi_block_inputs() {
     let mut next_id = 100;
     let outcome = run_compaction(
         &io,
-        d.dir(),
+        d.path(),
         &plan,
         &mut next_id,
         SstWriteOptions {
@@ -579,7 +556,7 @@ fn streaming_merge_handles_multi_block_inputs() {
     // 逐个读回：输出可能被切成多个文件，按 key 逐个 get 会漏，这里遍历全部输出
     let mut seen = std::collections::BTreeMap::new();
     for out in &outcome.outputs {
-        let r = SstReader::open(&io, &d.dir().join(format!("{:08}.sst", out.sst_id))).unwrap();
+        let r = SstReader::open(&io, &d.path().join(format!("{:08}.sst", out.sst_id))).unwrap();
         for idx in 0..r.block_count() {
             for (k, val) in r.read_block_entries(idx).unwrap() {
                 seen.insert(String::from_utf8(k).unwrap(), val.inline.unwrap());
@@ -617,7 +594,7 @@ fn output_splits_when_grandparent_overlap_exceeds_limit() {
         .collect();
     let l1_ref: Vec<(&str, Option<&str>)> =
         l1.iter().map(|(k, v)| (k.as_str(), v.as_deref())).collect();
-    let f1 = make_sst(&io, d.dir(), 1, 1, &l1_ref);
+    let f1 = make_sst(&io, d.path(), 1, 1, &l1_ref);
 
     // L2：一个重叠文件（保证不走 trivial move）
     let l2: Vec<(String, Option<String>)> = (50..55)
@@ -625,7 +602,7 @@ fn output_splits_when_grandparent_overlap_exceeds_limit() {
         .collect();
     let l2_ref: Vec<(&str, Option<&str>)> =
         l2.iter().map(|(k, v)| (k.as_str(), v.as_deref())).collect();
-    let f2 = make_sst(&io, d.dir(), 2, 2, &l2_ref);
+    let f2 = make_sst(&io, d.path(), 2, 2, &l2_ref);
 
     // L3：4 个 grandparent 文件，各覆盖 25 个 key
     let mut metas = vec![f1.clone(), f2.clone()];
@@ -637,7 +614,7 @@ fn output_splits_when_grandparent_overlap_exceeds_limit() {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_deref()))
             .collect();
-        metas.push(make_sst(&io, d.dir(), 10 + g as u64, 3, &r));
+        metas.push(make_sst(&io, d.path(), 10 + g as u64, 3, &r));
     }
     let mut v = version_of(&metas);
 
@@ -656,7 +633,7 @@ fn output_splits_when_grandparent_overlap_exceeds_limit() {
     let mut next_id = 100;
     let outcome = run_compaction(
         &io,
-        d.dir(),
+        d.path(),
         &plan,
         &mut next_id,
         SstWriteOptions {
@@ -678,7 +655,7 @@ fn output_splits_when_grandparent_overlap_exceeds_limit() {
     // 数据必须完整：100 个 key 都在输出里
     let mut seen = std::collections::BTreeSet::new();
     for out in &outcome.outputs {
-        let r = SstReader::open(&io, &d.dir().join(format!("{:08}.sst", out.sst_id))).unwrap();
+        let r = SstReader::open(&io, &d.path().join(format!("{:08}.sst", out.sst_id))).unwrap();
         for idx in 0..r.block_count() {
             for (k, _) in r.read_block_entries(idx).unwrap() {
                 seen.insert(String::from_utf8(k).unwrap());
@@ -716,7 +693,7 @@ fn repeated_compaction_reaches_stable_state() {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_deref()))
             .collect();
-        let fm = make_sst(&io, d.dir(), next_id, 0, &refs);
+        let fm = make_sst(&io, d.path(), next_id, 0, &refs);
         next_id += 1;
         v.apply(&VersionEdit::AddFile(fm));
     }
@@ -729,7 +706,7 @@ fn repeated_compaction_reaches_stable_state() {
         assert!(rounds < 50, "compaction 不收敛");
         let outcome = run_compaction(
             &io,
-            d.dir(),
+            d.path(),
             &plan,
             &mut next_id,
             SstWriteOptions {
@@ -750,7 +727,7 @@ fn repeated_compaction_reaches_stable_state() {
     let mut found = 0;
     for level in 1..=v.max_level() {
         for f in v.files_at_level(level) {
-            let r = SstReader::open(&io, &d.dir().join(format!("{:08}.sst", f.sst_id))).unwrap();
+            let r = SstReader::open(&io, &d.path().join(format!("{:08}.sst", f.sst_id))).unwrap();
             if r.get(b"k0000").unwrap().is_some() {
                 found += 1;
             }

@@ -103,15 +103,19 @@ pub struct PhysRecord<'a> {
 
 /// 追加一条物理 record 到 `out`，返回写入字节数。
 ///
-/// # Panics
-/// `payload.len() > WAL_MAX_PAYLOAD`（调用方必须先用 [`plan_fragments`] 切分）。
+/// # 不变式
+/// `payload.len() <= WAL_MAX_PAYLOAD`。由 [`plan_fragments`] 保证，属**内部不变式**：
+/// 违反它说明切分逻辑有 bug，`debug_assert` 在测试轮次直接暴露，release 下
+/// 长度字段按编译期已证的上界收窄（见下方 `const` 断言），不 panic。
 pub fn append_phys_record(out: &mut Vec<u8>, rec_type: RecordType, payload: &[u8]) -> usize {
-    assert!(
+    debug_assert!(
         payload.len() <= WAL_MAX_PAYLOAD,
         "物理 record payload 超限: {} > {WAL_MAX_PAYLOAD}",
         payload.len()
     );
-    let len = u16::try_from(payload.len()).expect("payload 长度超 u16");
+    // 编译期钉死：payload_len 字段是 u16，而块内上限必须放得进去。
+    const _: () = assert!(WAL_MAX_PAYLOAD <= u16::MAX as usize);
+    let len = payload.len() as u16;
     let start = out.len();
     out.resize(start + WAL_PHYS_HEADER_SIZE, 0);
     out.extend_from_slice(payload);
@@ -191,7 +195,7 @@ impl PlanPiece {
 /// - 各片 `physical_len()` 之和 + `block_off` 恰好推进到逻辑记录结束位置；
 /// - `Full` 只在整条记录放得进当前 block 时出现。
 pub fn plan_fragments(logical_len: usize, block_off: usize) -> Vec<PlanPiece> {
-    assert!(block_off < WAL_BLOCK_SIZE, "block_off 越界: {block_off}");
+    debug_assert!(block_off < WAL_BLOCK_SIZE, "block_off 越界: {block_off}");
     let mut plan = Vec::new();
     if logical_len == 0 {
         return plan;

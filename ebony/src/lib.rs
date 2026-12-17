@@ -18,6 +18,12 @@
 
 pub mod io;
 pub mod lock;
+/// 内部结构（memtable / SST / Version / compaction）。
+///
+/// **不是稳定 API 的一部分**：这里只有格式契约与错误类型需要对外可见
+/// （集成测试要构造 `WalError` / `ManifestError` 等来钉死错误码表），
+/// 具体读写逻辑随实现变化，外部代码不要直接依赖。
+#[doc(hidden)]
 pub mod lsm;
 pub mod simd;
 pub mod types;

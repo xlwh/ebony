@@ -10,6 +10,9 @@ use ebony::lsm::version::Version;
 use ebony::types::version_edit::{FileMeta, VersionEdit};
 use ebony::{Options, DB};
 
+mod common;
+use common::TempDir;
+
 fn meta(sst_id: u64, level: u8, seqno_max: u64, smallest: &str) -> FileMeta {
     FileMeta {
         sst_id,
@@ -80,11 +83,9 @@ fn level_idx_stays_consistent_through_add_del_churn() {
 /// ——覆盖 AddFile/DelFile 驱动的索引重建在真实序列下的正确性。
 #[test]
 fn reads_survive_index_rebuild_across_flush_and_compaction() {
-    let dir = std::env::temp_dir().join(format!("ebony-dd091-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("dd091");
 
-    let mut o = Options::new(&dir);
+    let mut o = Options::new(dir.path());
     o.sync_writes = false;
     o.write_buffer_bytes = 64 * 1024; // 极小 memtable：几批就 flush、快速造出 L0 文件
     o.levels.l0_soft_files = 2; // 触发 compaction，制造 Add/Del 交错
@@ -119,5 +120,4 @@ fn reads_survive_index_rebuild_across_flush_and_compaction() {
     assert!(db.get(b"zzz-missing").unwrap().is_none());
 
     db.close().unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -12,16 +12,18 @@
 //! 是确定性的。
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct Tracking;
 
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
 
+// SAFETY: `Tracking` 只做统计并在前后各转发一次给 `System`，不改变分配器的
+// 契约（返回的指针仍由系统分配器分配、由同一分配器释放），因此满足 `GlobalAlloc`。
 unsafe impl GlobalAlloc for Tracking {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: 入参 `layout` 由调用方按 `GlobalAlloc::alloc` 契约提供，原样转发给 `System`。
         let p = unsafe { System.alloc(layout) };
         if !p.is_null() {
             let cur = LIVE.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
@@ -32,10 +34,13 @@ unsafe impl GlobalAlloc for Tracking {
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
+        // SAFETY: `ptr` 必须来自 `System` 的同 layout 分配，这是 `GlobalAlloc::dealloc`
+        // 的入参契约，本类型只做转发。
         unsafe { System.dealloc(ptr, layout) };
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: `ptr`/`layout` 由调用方按 `GlobalAlloc::realloc` 契约提供，原样转发给 `System`。
         let np = unsafe { System.realloc(ptr, layout, new_size) };
         if !np.is_null() {
             if new_size >= layout.size() {
@@ -66,30 +71,8 @@ fn peak_since(base: usize) -> usize {
 
 use ebony::{Options, DB};
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("ebony-curmem-{}-{}-{}", std::process::id(), tag, n));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir { path }
-    }
-    fn dir(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+mod common;
+use common::TempDir;
 
 #[test]
 fn cursor_peak_memory_is_bounded_by_batch_size() {
@@ -97,7 +80,7 @@ fn cursor_peak_memory_is_bounded_by_batch_size() {
     const VAL: usize = 200;
 
     let tmp = TempDir::new("peak");
-    let mut o = Options::new(tmp.dir());
+    let mut o = Options::new(tmp.path());
     o.sync_writes = false;
     o.write_buffer_bytes = 1024 * 1024;
     o.block_bytes = 4096;

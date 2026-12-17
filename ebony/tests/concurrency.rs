@@ -14,35 +14,13 @@
 
 use ebony::{Options, DB};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("ebony-conc-{}-{}-{}", std::process::id(), tag, n));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir { path }
-    }
-    fn dir(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+mod common;
+use common::TempDir;
 
 /// 小 write buffer ⇒ 测试期间会真的发生 flush（读与 flush 并发是本用例的重点）。
 fn opts(dir: &Path) -> Options {
@@ -90,7 +68,7 @@ const ROUNDS: u32 = 5;
 #[test]
 fn concurrent_writers_and_readers_match_model() {
     let tmp = TempDir::new("model");
-    let db = Arc::new(DB::open(opts(tmp.dir())).unwrap());
+    let db = Arc::new(DB::open(opts(tmp.path())).unwrap());
 
     let stop = Arc::new(AtomicBool::new(false));
     let barrier = Arc::new(Barrier::new((WRITERS + READERS) as usize));
@@ -172,7 +150,7 @@ fn concurrent_writers_and_readers_match_model() {
 #[test]
 fn readers_never_observe_torn_values() {
     let tmp = TempDir::new("torn");
-    let db = Arc::new(DB::open(opts(tmp.dir())).unwrap());
+    let db = Arc::new(DB::open(opts(tmp.path())).unwrap());
 
     // 先铺满，保证读侧有数据可读（并且已经 flush 到 SST，走完整读路径）。
     for i in 0..2000u32 {
@@ -234,7 +212,7 @@ fn readers_never_observe_torn_values() {
 #[test]
 fn scans_are_sorted_and_deduped_under_concurrent_writes() {
     let tmp = TempDir::new("scan");
-    let db = Arc::new(DB::open(opts(tmp.dir())).unwrap());
+    let db = Arc::new(DB::open(opts(tmp.path())).unwrap());
 
     for i in 0..3000u32 {
         db.put(format!("w0:{i}").as_bytes(), &make_value(0, i, 0))
@@ -308,7 +286,7 @@ fn long_scan_does_not_block_point_reads() {
     let tmp = TempDir::new("nonblock");
     // 本用例只关心"读读并发"，不关心 flush 频率 ⇒ 用大 write buffer，
     // 避免小 buffer 反复 flush 把测试拖到分钟级。
-    let mut o = opts(tmp.dir());
+    let mut o = opts(tmp.path());
     o.write_buffer_bytes = 4 * 1024 * 1024;
     o.target_file_bytes = 4 * 1024 * 1024;
     let db = Arc::new(DB::open(o).unwrap());

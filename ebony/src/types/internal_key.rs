@@ -29,6 +29,15 @@ use std::cmp::Ordering;
 /// 尾部 tag 长度：8 字节 `BE(!seqno)` + 1 字节 kind。
 pub const INTERNAL_TAG_SIZE: usize = 9;
 
+/// 用户 key 的长度上限。
+///
+/// 格式里所有 key 长度字段都是 `u16`（WAL 物理记录、SST 块共享/独享长度、
+/// vLog entry、manifest 的 smallest/largest key），而内部 key 还要再拼上
+/// [`INTERNAL_TAG_SIZE`] 字节 tag。因此用户 key 最多
+/// `u16::MAX - INTERNAL_TAG_SIZE` 字节 —— 超过就在**写入口**拒绝，
+/// 而不是等编码时 panic 或把长度截断成错误值。
+pub const MAX_USER_KEY_BYTES: usize = u16::MAX as usize - INTERNAL_TAG_SIZE;
+
 /// memtable 内的版本种类（与 SST 的 [`crate::types::RefKind`] 不是同一个概念：
 /// 后者描述 value 实体位置，前者只区分"有值/墓碑"）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

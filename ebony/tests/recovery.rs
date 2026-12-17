@@ -13,43 +13,21 @@
 
 use ebony::{Options, DB};
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::path::Path;
 
-struct TempDir {
-    path: PathBuf,
-}
+mod common;
+use common::TempDir;
 
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("ebony-rec-{}-{}-{}", std::process::id(), tag, n));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).unwrap();
-        TempDir { path }
-    }
-    fn dir(&self) -> &Path {
-        &self.path
-    }
-    /// 目录里匹配后缀的文件名（排序）。
-    fn files_with_suffix(&self, suffix: &str) -> Vec<String> {
-        let mut v: Vec<String> = fs::read_dir(&self.path)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.file_name().to_string_lossy().to_string())
-            .filter(|n| n.ends_with(suffix))
-            .collect();
-        v.sort();
-        v
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+/// 目录里匹配后缀的文件名（排序）。
+fn files_with_suffix(dir: &Path, suffix: &str) -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.ends_with(suffix))
+        .collect();
+    v.sort();
+    v
 }
 
 fn opts(dir: &Path) -> Options {
@@ -80,37 +58,37 @@ fn seed(dir: &Path) {
 #[test]
 fn tmp_files_are_cleaned_on_open() {
     let d = TempDir::new("tmp");
-    seed(d.dir());
+    seed(d.path());
     // 模拟"写完 tmp 但没 rename"的残留
-    fs::write(d.dir().join("99999999.sst.tmp"), b"garbage").unwrap();
-    fs::write(d.dir().join("CURRENT.tmp"), b"junk").unwrap();
-    assert!(!d.files_with_suffix(".tmp").is_empty());
+    fs::write(d.path().join("99999999.sst.tmp"), b"garbage").unwrap();
+    fs::write(d.path().join("CURRENT.tmp"), b"junk").unwrap();
+    assert!(!files_with_suffix(d.path(), ".tmp").is_empty());
 
-    let db = DB::open(opts(d.dir())).unwrap();
+    let db = DB::open(opts(d.path())).unwrap();
     assert!(db.l0_file_count() >= 1);
     assert!(
-        d.files_with_suffix(".tmp").is_empty(),
+        files_with_suffix(d.path(), ".tmp").is_empty(),
         "启动后不应残留 .tmp：{:?}",
-        d.files_with_suffix(".tmp")
+        files_with_suffix(d.path(), ".tmp")
     );
 }
 
 #[test]
 fn orphan_sst_is_removed() {
     let d = TempDir::new("orphan");
-    seed(d.dir());
-    let before = d.files_with_suffix(".sst");
+    seed(d.path());
+    let before = files_with_suffix(d.path(), ".sst");
     // 造一个 manifest 未引用的 SST（模拟 rename 成功但 manifest 没提交）
     let orphan_id = 424242u64;
     fs::write(
-        d.dir().join(format!("{orphan_id:08}.sst")),
+        d.path().join(format!("{orphan_id:08}.sst")),
         b"not a real sst",
     )
     .unwrap();
-    assert_eq!(d.files_with_suffix(".sst").len(), before.len() + 1);
+    assert_eq!(files_with_suffix(d.path(), ".sst").len(), before.len() + 1);
 
-    let db = DB::open(opts(d.dir())).unwrap();
-    let after = d.files_with_suffix(".sst");
+    let db = DB::open(opts(d.path())).unwrap();
+    let after = files_with_suffix(d.path(), ".sst");
     assert_eq!(after, before, "孤儿 SST 应被清理");
     assert!(!after.contains(&format!("{orphan_id:08}.sst")));
     // 原有数据仍然可读
@@ -120,11 +98,11 @@ fn orphan_sst_is_removed() {
 #[test]
 fn dangling_current_fails_to_open() {
     let d = TempDir::new("dangling");
-    seed(d.dir());
+    seed(d.path());
     // 把 CURRENT 指到一个不存在的代
-    fs::write(d.dir().join("CURRENT"), b"0000009999\n").unwrap();
+    fs::write(d.path().join("CURRENT"), b"0000009999\n").unwrap();
 
-    let err = DB::open(opts(d.dir())).expect_err("必须打开失败");
+    let err = DB::open(opts(d.path())).expect_err("必须打开失败");
     let msg = format!("{err}");
     assert!(
         msg.contains("manifest") || msg.contains("CURRENT"),
@@ -135,21 +113,21 @@ fn dangling_current_fails_to_open() {
 #[test]
 fn torn_manifest_tail_is_truncated() {
     let d = TempDir::new("tornman");
-    seed(d.dir());
-    let man = d.files_with_suffix("MANIFEST-0000000001");
+    seed(d.path());
+    let man = files_with_suffix(d.path(), "MANIFEST-0000000001");
     let man = if man.is_empty() {
-        d.files_with_suffix("MANIFEST-")[0].clone()
+        files_with_suffix(d.path(), "MANIFEST-")[0].clone()
     } else {
         man[0].clone()
     };
-    let path = d.dir().join(&man);
+    let path = d.path().join(&man);
     let mut raw = fs::read(&path).unwrap();
     let good_len = raw.len();
     // 追加半条 edit（类型 + 长度 + 残缺 payload）
     raw.extend_from_slice(&[2u8, 0xFF, 0x00, 0x00, 0x00, 0xAA, 0xBB]);
     fs::write(&path, &raw).unwrap();
 
-    let db = DB::open(opts(d.dir())).expect("尾部撕裂应能恢复");
+    let db = DB::open(opts(d.path())).expect("尾部撕裂应能恢复");
     // 已提交的数据必须完好
     assert_eq!(db.get(b"a000").unwrap().as_deref(), Some(&b"v1"[..]));
     assert_eq!(db.get(b"b000").unwrap().as_deref(), Some(&b"v2"[..]));
@@ -166,16 +144,16 @@ fn torn_manifest_tail_is_truncated() {
 #[test]
 fn torn_wal_tail_is_truncated() {
     let d = TempDir::new("tornwal");
-    seed(d.dir());
-    let wals = d.files_with_suffix(".wal");
+    seed(d.path());
+    let wals = files_with_suffix(d.path(), ".wal");
     assert!(!wals.is_empty(), "应有 WAL 文件");
-    let path = d.dir().join(&wals[0]);
+    let path = d.path().join(&wals[0]);
     let mut raw = fs::read(&path).unwrap();
     let good_len = raw.len();
     raw.extend_from_slice(&[0xDE, 0xAD, 0xBE]); // 半个 record 头
     fs::write(&path, &raw).unwrap();
 
-    let db = DB::open(opts(d.dir())).expect("WAL 撕裂应能恢复");
+    let db = DB::open(opts(d.path())).expect("WAL 撕裂应能恢复");
     // 已 flush 的数据 + 已完整写入 WAL 的数据都应在
     assert_eq!(db.get(b"a000").unwrap().as_deref(), Some(&b"v1"[..]));
     assert_eq!(db.get(b"c000").unwrap().as_deref(), Some(&b"v3"[..]));
@@ -186,14 +164,14 @@ fn torn_wal_tail_is_truncated() {
 #[test]
 fn missing_referenced_sst_reports_error_not_panic() {
     let d = TempDir::new("missingsst");
-    seed(d.dir());
-    let ssts = d.files_with_suffix(".sst");
+    seed(d.path());
+    let ssts = files_with_suffix(d.path(), ".sst");
     assert!(!ssts.is_empty());
     // 删掉第一个（manifest 仍引用它）
-    fs::remove_file(d.dir().join(&ssts[0])).unwrap();
+    fs::remove_file(d.path().join(&ssts[0])).unwrap();
 
     // 打开可能成功（manifest 完好），但访问该文件的数据必须报错
-    match DB::open(opts(d.dir())) {
+    match DB::open(opts(d.path())) {
         Ok(db) => {
             let mut saw_err = false;
             for i in 0..50u32 {
@@ -212,8 +190,8 @@ fn missing_referenced_sst_reports_error_not_panic() {
 fn clean_reopen_preserves_everything() {
     // 对照组：没有人为破坏时，重启后数据完整
     let d = TempDir::new("clean");
-    seed(d.dir());
-    let db = DB::open(opts(d.dir())).unwrap();
+    seed(d.path());
+    let db = DB::open(opts(d.path())).unwrap();
     for i in 0..50u32 {
         assert_eq!(
             db.get(format!("a{i:03}").as_bytes()).unwrap().as_deref(),
@@ -244,7 +222,7 @@ fn clean_reopen_preserves_everything() {
 #[test]
 fn missing_vlog_segment_opens_but_errors_on_that_key() {
     let d = TempDir::new("noseg");
-    let mut o = opts(d.dir());
+    let mut o = opts(d.path());
     o.inline_max_bytes = 8; // 小值内联，其余走 vLog
     o.vlog_enabled = true;
     // 校验规则：vlog_segment_bytes >= 16 × target_file_bytes
@@ -260,14 +238,14 @@ fn missing_vlog_segment_opens_but_errors_on_that_key() {
         }
         db.flush().unwrap();
     }
-    let segs = d.files_with_suffix(".vlog");
+    let segs = files_with_suffix(d.path(), ".vlog");
     assert!(
         segs.len() >= 2,
         "必须跨多个段才能验证故障隔离，实际 {}",
         segs.len()
     );
     // 删**最早**的段：它上面的 key 报错，后面段上的 key 必须照常可读
-    fs::remove_file(d.dir().join(&segs[0])).unwrap();
+    fs::remove_file(d.path().join(&segs[0])).unwrap();
 
     // 启动必须成功（不因一个 value 容器缺失而拒绝整个库）
     let db = DB::open(o).expect("vLog 段缺失不得导致启动失败");
@@ -300,7 +278,7 @@ fn missing_vlog_segment_opens_but_errors_on_that_key() {
 #[test]
 fn wal_replay_is_idempotent() {
     let d = TempDir::new("replay");
-    let mut o = opts(d.dir());
+    let mut o = opts(d.path());
     o.sync_writes = false; // 让未 fsync 的尾巴在崩溃时被截断（重放语义才被触发）
 
     // 造"已 flush 的 SST + 只在 WAL 里的尾巴"
@@ -350,7 +328,7 @@ fn wal_replay_is_idempotent() {
 #[test]
 fn restart_appends_to_new_segment_not_old_one() {
     let d = TempDir::new("newseg");
-    let mut o = opts(d.dir());
+    let mut o = opts(d.path());
     o.inline_max_bytes = 8;
     o.vlog_enabled = true;
     o.target_file_bytes = 16 * 1024;
@@ -365,7 +343,7 @@ fn restart_appends_to_new_segment_not_old_one() {
         }
         db.flush().unwrap();
     }
-    let before = d.files_with_suffix(".vlog");
+    let before = files_with_suffix(d.path(), ".vlog");
     let seg_before = before.clone();
 
     let db = DB::open(o).unwrap();
@@ -374,7 +352,7 @@ fn restart_appends_to_new_segment_not_old_one() {
             .unwrap();
     }
     db.flush().unwrap();
-    let after = d.files_with_suffix(".vlog");
+    let after = files_with_suffix(d.path(), ".vlog");
 
     assert!(
         after.len() > before.len(),
@@ -382,7 +360,7 @@ fn restart_appends_to_new_segment_not_old_one() {
     );
     // 旧段文件必须仍然存在且没被续写（内容长度不变）
     for name in &seg_before {
-        let p = d.dir().join(name);
+        let p = d.path().join(name);
         assert!(p.exists(), "旧段 {name} 不应被删除");
     }
     // 新旧数据都要能读
@@ -402,7 +380,7 @@ fn restart_appends_to_new_segment_not_old_one() {
 #[test]
 fn live_versions_gauge_stays_at_baseline() {
     let d = TempDir::new("livever");
-    let db = DB::open(opts(d.dir())).unwrap();
+    let db = DB::open(opts(d.path())).unwrap();
     for round in 0..40u32 {
         for i in 0..20u32 {
             db.put(

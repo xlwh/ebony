@@ -5,18 +5,9 @@
 //! （数据搬到快照外的新 SST + 换 memtable），快照就对外部写入完全隔离。
 
 use ebony::{Options, DB};
-use std::path::PathBuf;
 
-fn tmp(name: &str) -> PathBuf {
-    let p = std::env::temp_dir().join(format!(
-        "ebony-snap-test-{name}-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    let _ = std::fs::remove_dir_all(&p);
-    std::fs::create_dir_all(&p).unwrap();
-    p
-}
+mod common;
+use common::TempDir;
 
 fn key_hi(k: &[u8]) -> Vec<u8> {
     let mut v = k.to_vec();
@@ -26,7 +17,8 @@ fn key_hi(k: &[u8]) -> Vec<u8> {
 
 #[test]
 fn snapshot_isolates_after_flush() {
-    let d = tmp("view");
+    let d_td = TempDir::new("view");
+    let d = d_td.path().to_path_buf();
     let db = DB::open(Options::new(&d)).unwrap();
     for i in 0..16u32 {
         db.put(format!("k{i:02}").as_bytes(), b"old").unwrap();
@@ -74,7 +66,8 @@ fn snapshot_isolates_after_flush() {
 
 #[test]
 fn snapshot_never_loses_existing_keys_without_flush() {
-    let d = tmp("no-loss");
+    let d_td = TempDir::new("no-loss");
+    let d = d_td.path().to_path_buf();
     let db = DB::open(Options::new(&d)).unwrap();
     for i in 0..32u32 {
         db.put(format!("k{i:02}").as_bytes(), b"v").unwrap();

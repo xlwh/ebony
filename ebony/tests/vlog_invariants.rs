@@ -12,33 +12,10 @@
 //! I1/I2/I4/I6 见 `ebony-vlog/tests/invariants.rs`。
 
 use ebony::{Options, WriteBatch, DB};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::path::Path;
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("ebony-vinv2-{}-{}-{}", std::process::id(), tag, n));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir { path }
-    }
-    fn dir(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+mod common;
+use common::TempDir;
 
 fn opts(dir: &Path) -> Options {
     let mut o = Options::new(dir);
@@ -80,7 +57,7 @@ fn gc_to_convergence(db: &mut DB) -> u64 {
 #[test]
 fn i3_dropped_segment_leaves_no_dangling_refs() {
     let d = TempDir::new("i3");
-    let mut db = DB::open(opts(d.dir())).unwrap();
+    let mut db = DB::open(opts(d.path())).unwrap();
 
     // 第一轮：写入足够多的 key，滚出若干 sealed 段
     let mut b = WriteBatch::new();
@@ -128,7 +105,7 @@ fn i3_dropped_segment_leaves_no_dangling_refs() {
 
     // 重启：manifest 与文件系统必须一致（否则读会 SegmentMissing）
     drop(db);
-    let mut db = DB::open(opts(d.dir())).unwrap();
+    let mut db = DB::open(opts(d.path())).unwrap();
     for i in 0..800u32 {
         let want = vec![((i + 31) % 251) as u8; 512];
         let got = db.get(format!("k{i:04}").as_bytes()).unwrap();
@@ -149,7 +126,7 @@ fn i3_dropped_segment_leaves_no_dangling_refs() {
 #[test]
 fn i5_gc_never_leaves_half_done_state() {
     let d = TempDir::new("i5");
-    let db = DB::open(opts(d.dir())).unwrap();
+    let db = DB::open(opts(d.path())).unwrap();
 
     let mut b = WriteBatch::new();
     for i in 0..800u32 {
@@ -174,7 +151,7 @@ fn i5_gc_never_leaves_half_done_state() {
             Ok(Some(o)) => {
                 rounds += 1;
                 // 本次回收的段必须已经彻底消失（不是停在 GcSource/PendingDrop）
-                let p = d.dir().join(format!("{:08}.vlog", o.seg_id));
+                let p = d.path().join(format!("{:08}.vlog", o.seg_id));
                 assert!(
                     !p.exists(),
                     "gc_once 返回后段 {} 的文件必须已删除（I5：不留半 GC 状态）",

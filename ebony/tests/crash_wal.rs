@@ -14,35 +14,10 @@
 use ebony::io::{CrashPoint, FaultConfig, FaultyFs, IoBackend, SyncIo};
 use ebony::lsm::wal::{replay, wal_file_name, WalWriter};
 use ebony::types::wal_record::{WalValue, WriteBatch};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("ebony-crash-{}-{}-{}", std::process::id(), tag, n));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir { path }
-    }
-
-    fn dir(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+mod common;
+use common::TempDir;
 
 fn batch(seq: u64, key: &str, val: &str) -> WriteBatch {
     let mut b = WriteBatch::new(seq);
@@ -61,7 +36,7 @@ fn c3_after_wal_sync_acked_data_survives() {
 
     // 0..10 已 ack（sync 过），10..20 只写未 sync。
     {
-        let mut w = WalWriter::create(fs.as_ref(), d.dir(), 1).unwrap();
+        let mut w = WalWriter::create(fs.as_ref(), d.path(), 1).unwrap();
         for i in 0..10u64 {
             w.add_batch(&batch(i, &format!("k{i}"), "acked")).unwrap();
         }
@@ -77,7 +52,7 @@ fn c3_after_wal_sync_acked_data_survives() {
     assert_eq!(truncated, 1, "应有 1 个文件被截断");
 
     // 重启：重放只能看到已 ack 的 10 条。
-    let r = replay(fs.as_ref(), d.dir(), 1, None).unwrap();
+    let r = replay(fs.as_ref(), d.path(), 1, None).unwrap();
     assert_eq!(r.batches.len(), 10, "只有 ack 过的批可见");
     assert_eq!(r.max_seqno, Some(9));
     assert!(!r.had_tail_error, "截断后应是干净的完整文件");
@@ -110,7 +85,7 @@ fn crash_point_after_wal_sync_keeps_synced_batch() {
     ));
 
     {
-        let mut w = WalWriter::create(fs.as_ref(), d.dir(), 1).unwrap();
+        let mut w = WalWriter::create(fs.as_ref(), d.path(), 1).unwrap();
         w.add_batch(&batch(0, "k0", "v0")).unwrap();
         w.sync().unwrap(); // 数据已落盘
                            // 模拟"sync 之后、返回 ack 之前"掉电：注入点报错。
@@ -119,7 +94,7 @@ fn crash_point_after_wal_sync_keeps_synced_batch() {
     }
 
     fs.simulate_crash().unwrap();
-    let r = replay(fs.as_ref(), d.dir(), 1, None).unwrap();
+    let r = replay(fs.as_ref(), d.path(), 1, None).unwrap();
     assert_eq!(r.batches.len(), 1, "已 fsync 的批必须存活");
     assert_eq!(r.batches[0].seq, 0);
 }
@@ -137,7 +112,7 @@ fn dropped_fsync_loses_only_the_tail() {
     ));
 
     {
-        let mut w = WalWriter::create(fs.as_ref(), d.dir(), 1).unwrap();
+        let mut w = WalWriter::create(fs.as_ref(), d.path(), 1).unwrap();
         w.add_batch(&batch(0, "k0", "v0")).unwrap();
         w.sync().unwrap(); // 第 1 次：真实 fsync
         w.add_batch(&batch(1, "k1", "v1")).unwrap();
@@ -147,7 +122,7 @@ fn dropped_fsync_loses_only_the_tail() {
     }
 
     fs.simulate_crash().unwrap();
-    let r = replay(fs.as_ref(), d.dir(), 1, None).unwrap();
+    let r = replay(fs.as_ref(), d.path(), 1, None).unwrap();
     assert_eq!(r.batches.len(), 1, "只有第一个同步点的数据存活");
     assert_eq!(r.batches[0].seq, 0);
 }
@@ -159,7 +134,7 @@ fn torn_tail_after_crash_keeps_prefix() {
     let fs = Arc::new(FaultyFs::new(Arc::new(SyncIo::new()), FaultConfig::none()));
 
     let synced_len = {
-        let mut w = WalWriter::create(fs.as_ref(), d.dir(), 1).unwrap();
+        let mut w = WalWriter::create(fs.as_ref(), d.path(), 1).unwrap();
         for i in 0..3u64 {
             w.add_batch(&batch(i, &format!("k{i}"), "v")).unwrap();
         }
@@ -171,14 +146,14 @@ fn torn_tail_after_crash_keeps_prefix() {
     };
 
     // 手工制造撕裂：截到"已同步长度 + 半个头"。
-    let path = d.dir().join(wal_file_name(1));
+    let path = d.path().join(wal_file_name(1));
     let f = fs.open(&path, ebony::io::OpenOpts::read_write()).unwrap();
     let size = f.size().unwrap();
     assert!(size > synced_len);
     f.truncate(synced_len + 3).unwrap(); // 只剩 3 字节的半个头
     drop(f);
 
-    let r = replay(fs.as_ref(), d.dir(), 1, None).unwrap();
+    let r = replay(fs.as_ref(), d.path(), 1, None).unwrap();
     assert_eq!(r.batches.len(), 3, "已同步的 3 条必须完整");
     assert!(r.had_tail_error, "半条记录必须被识别为撕裂尾部");
     assert_eq!(r.valid_end, synced_len, "截断点应是最后一条完整记录末尾");
@@ -192,33 +167,33 @@ fn recover_truncate_then_append_is_consistent() {
     let io = SyncIo::new();
 
     {
-        let mut w = WalWriter::create(&io, d.dir(), 1).unwrap();
+        let mut w = WalWriter::create(&io, d.path(), 1).unwrap();
         for i in 0..5u64 {
             w.add_batch(&batch(i, &format!("k{i}"), "v")).unwrap();
         }
         w.sync().unwrap();
     }
     // 破坏尾部：追加垃圾字节
-    let path = d.dir().join(wal_file_name(1));
+    let path = d.path().join(wal_file_name(1));
     {
         let f = io.open(&path, ebony::io::OpenOpts::read_write()).unwrap();
         let size = f.size().unwrap();
         f.pwrite_all(size, &[0xEE; 32]).unwrap();
     }
 
-    let r1 = replay(&io, d.dir(), 1, None).unwrap();
+    let r1 = replay(&io, d.path(), 1, None).unwrap();
     assert_eq!(r1.batches.len(), 5);
     assert!(r1.had_tail_error);
 
     // 恢复流程：截断到 valid_end，然后继续写。
     {
-        let mut w = WalWriter::create(&io, d.dir(), 1).unwrap();
+        let mut w = WalWriter::create(&io, d.path(), 1).unwrap();
         w.truncate(r1.valid_end).unwrap();
         w.add_batch(&batch(5, "k5", "v")).unwrap();
         w.sync().unwrap();
     }
 
-    let r2 = replay(&io, d.dir(), 1, None).unwrap();
+    let r2 = replay(&io, d.path(), 1, None).unwrap();
     assert_eq!(r2.batches.len(), 6, "截断后续写应得到 5+1 条");
     assert!(!r2.had_tail_error, "截断后不应再有坏尾部");
     assert_eq!(r2.max_seqno, Some(5));
@@ -237,7 +212,7 @@ fn mid_file_corruption_refuses_to_open() {
 
     let d = TempDir::new("midcorrupt");
     {
-        let mut o = Options::new(d.dir());
+        let mut o = Options::new(d.path());
         o.sync_writes = true;
         let db = DB::open(o).unwrap();
         for i in 0..5u32 {
@@ -247,15 +222,15 @@ fn mid_file_corruption_refuses_to_open() {
         // 直接 drop 即可（sync_writes=true 时每批都已 fsync）。
     }
 
-    let path = d.dir().join(wal_file_name(1));
+    let path = d.path().join(wal_file_name(1));
     let mut raw = std::fs::read(&path).unwrap();
-    assert!(raw.len() > 0);
+    assert!(!raw.is_empty());
     // 翻坏文件中部（第 3 批附近），其后还有 2 批已 ack 的记录。
     let at = raw.len() / 2;
     raw[at] ^= 0xFF;
     std::fs::write(&path, &raw).unwrap();
 
-    let mut o = Options::new(d.dir());
+    let mut o = Options::new(d.path());
     o.sync_writes = true;
     match DB::open(o) {
         Err(ebony::Error::Wal(ebony::lsm::wal::WalError::Corrupt(msg))) => {

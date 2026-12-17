@@ -8,19 +8,9 @@
 //! 4. TTL 过期与墓碑在反向路径上同样不出现。
 
 use ebony::{Options, DB};
-use std::path::PathBuf;
 
-/// 独立临时目录（仓库不依赖 `tempfile`）。
-fn tmp(name: &str) -> PathBuf {
-    let p = std::env::temp_dir().join(format!(
-        "ebony-rev-{name}-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    let _ = std::fs::remove_dir_all(&p);
-    std::fs::create_dir_all(&p).unwrap();
-    p
-}
+mod common;
+use common::TempDir;
 
 fn key_of(i: usize) -> Vec<u8> {
     format!("key-{:06}", i).into_bytes()
@@ -51,7 +41,8 @@ fn fill(db: &DB, n: usize) {
 
 #[test]
 fn reverse_mirrors_forward_on_random_ranges() {
-    let dir = tmp("mirror");
+    let dir_td = TempDir::new("mirror");
+    let dir = dir_td.path().to_path_buf();
     let db = open(&dir, 1 << 20);
     fill(&db, 3_000);
 
@@ -78,7 +69,8 @@ fn reverse_mirrors_forward_on_random_ranges() {
 
 #[test]
 fn reverse_cursor_paging_matches_full_result() {
-    let dir = tmp("paging");
+    let dir_td = TempDir::new("paging");
+    let dir = dir_td.path().to_path_buf();
     let db = open(&dir, 64 << 10);
     fill(&db, 3_000);
     // 再删掉一批，验证墓碑在反向路径上生效。
@@ -110,7 +102,8 @@ fn reverse_cursor_paging_matches_full_result() {
 
 #[test]
 fn reverse_cursor_survives_flush_between_batches() {
-    let dir = tmp("flush");
+    let dir_td = TempDir::new("flush");
+    let dir = dir_td.path().to_path_buf();
     let db = open(&dir, 64 << 10);
     fill(&db, 1_200);
     db.flush().expect("flush");
@@ -149,7 +142,8 @@ fn reverse_cursor_survives_flush_between_batches() {
 
 #[test]
 fn seek_repositions_both_directions() {
-    let dir = tmp("seek");
+    let dir_td = TempDir::new("seek");
+    let dir = dir_td.path().to_path_buf();
     let db = open(&dir, 1 << 20);
     fill(&db, 1_000);
     db.flush().expect("flush");
@@ -192,7 +186,8 @@ fn expired_entries_are_hidden_in_reverse_too() {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
 
-    let dir = tmp("ttl");
+    let dir_td = TempDir::new("ttl");
+    let dir = dir_td.path().to_path_buf();
     let clock = Arc::new(AtomicU64::new(1_000));
     let c = clock.clone();
     let mut o = Options::new(&dir);
@@ -223,7 +218,8 @@ fn expired_entries_are_hidden_in_reverse_too() {
 
 #[test]
 fn empty_ranges_and_missing_bounds() {
-    let dir = tmp("ttl");
+    let dir_td = TempDir::new("ttl");
+    let dir = dir_td.path().to_path_buf();
     let db = open(&dir, 1 << 20);
     assert!(db.scan_range_rev(&[], &[0xFF; 4]).expect("rev").is_empty());
 
@@ -245,7 +241,8 @@ fn empty_ranges_and_missing_bounds() {
 
 #[test]
 fn delete_then_reinsert_is_visible_in_reverse() {
-    let dir = tmp("empty");
+    let dir_td = TempDir::new("empty");
+    let dir = dir_td.path().to_path_buf();
     let db = open(&dir, 1 << 20);
     db.put(b"k", b"old").expect("put");
     db.flush().expect("flush");

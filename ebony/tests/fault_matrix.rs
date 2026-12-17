@@ -6,40 +6,19 @@
 
 use ebony::io::{FaultConfig, FaultyFs, IoBackend, SyncIo};
 use ebony::{Options, DB};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::path::Path;
 use std::sync::Arc;
 
-struct TempDir {
-    path: PathBuf,
-}
+mod common;
+use common::TempDir;
 
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("ebony-fault-{}-{}-{}", std::process::id(), tag, n));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir { path }
-    }
-    fn dir(&self) -> &Path {
-        &self.path
-    }
-    fn count_suffix(&self, suffix: &str) -> usize {
-        std::fs::read_dir(&self.path)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().ends_with(suffix))
-            .count()
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
+/// 目录下以 `suffix` 结尾的文件数。
+fn count_suffix(dir: &Path, suffix: &str) -> usize {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(suffix))
+        .count()
 }
 
 fn opts(dir: &Path) -> Options {
@@ -77,7 +56,7 @@ fn f1_short_write_is_reported_not_silently_truncated() {
     let d = TempDir::new("f1");
     // 先正常建库（否则建库期的 manifest 写就会被打断，进不到可写状态）
     let fs = faulty(FaultConfig::none());
-    let db = DB::open_with_io(opts(d.dir()), as_backend(&fs)).unwrap();
+    let db = DB::open_with_io(opts(d.path()), as_backend(&fs)).unwrap();
     fs.arm(FaultConfig {
         pwrite_short: Some(1.0),
         ..FaultConfig::none()
@@ -101,7 +80,7 @@ fn f1_short_write_is_reported_not_silently_truncated() {
 fn f2_pwrite_eio_is_reported() {
     let d = TempDir::new("f2");
     let fs = faulty(FaultConfig::none());
-    let db = DB::open_with_io(opts(d.dir()), as_backend(&fs)).unwrap();
+    let db = DB::open_with_io(opts(d.path()), as_backend(&fs)).unwrap();
     fs.arm(FaultConfig {
         pwrite_eio: Some(1.0),
         ..FaultConfig::none()
@@ -126,7 +105,7 @@ fn f3_dropped_fsync_never_yields_partial_or_wrong_values() {
     let mut written: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     {
         // 先正常建库，再武装"fsync 被丢弃"（前 3 次仍正常，保证有数据能存活）
-        let db = DB::open_with_io(opts(d.dir()), as_backend(&fs)).unwrap();
+        let db = DB::open_with_io(opts(d.path()), as_backend(&fs)).unwrap();
         fs.arm(FaultConfig {
             // 只用 `drop_fsync_after_n`：`drop_fsync: Some(1.0)` 是"概率丢弃"，
             // 会连前 N 次一起丢（两者是"或"关系），那就一条都活不下来。
@@ -145,7 +124,7 @@ fn f3_dropped_fsync_never_yields_partial_or_wrong_values() {
     fs.simulate_crash().unwrap();
 
     // 允许丢尾部；但不允许出现"半写/错值"
-    let db = DB::open_with_io(opts(d.dir()), clean()).unwrap();
+    let db = DB::open_with_io(opts(d.path()), clean()).unwrap();
     let mut visible = 0;
     for (k, v) in &written {
         if let Some(got) = db.get(k).unwrap() {
@@ -171,7 +150,7 @@ fn f4_dropped_rename_leaves_tmp_cleaned_on_restart() {
         ..FaultConfig::none()
     });
     {
-        let db = DB::open_with_io(opts(d.dir()), as_backend(&fs)).unwrap();
+        let db = DB::open_with_io(opts(d.path()), as_backend(&fs)).unwrap();
         for i in 0..10u32 {
             db.put(format!("k{i:03}").as_bytes(), b"v").unwrap();
         }
@@ -181,8 +160,8 @@ fn f4_dropped_rename_leaves_tmp_cleaned_on_restart() {
     fs.simulate_crash().unwrap();
 
     // 重启：`.tmp` 必须被清理，旧数据（WAL 里）完整
-    let db = DB::open_with_io(opts(d.dir()), clean()).unwrap();
-    assert_eq!(d.count_suffix(".tmp"), 0, "重启后不应残留 .tmp");
+    let db = DB::open_with_io(opts(d.path()), clean()).unwrap();
+    assert_eq!(count_suffix(d.path(), ".tmp"), 0, "重启后不应残留 .tmp");
     for i in 0..10u32 {
         assert_eq!(
             db.get(format!("k{i:03}").as_bytes()).unwrap().as_deref(),
@@ -204,7 +183,7 @@ fn f5_dropped_dir_sync_never_references_missing_files() {
         ..FaultConfig::none()
     });
     {
-        let db = DB::open_with_io(opts(d.dir()), as_backend(&fs)).unwrap();
+        let db = DB::open_with_io(opts(d.path()), as_backend(&fs)).unwrap();
         for i in 0..10u32 {
             db.put(format!("k{i:03}").as_bytes(), b"v").unwrap();
         }
@@ -213,7 +192,7 @@ fn f5_dropped_dir_sync_never_references_missing_files() {
     fs.simulate_crash().unwrap();
 
     // POSIX 允许"目录项丢失" ⇒ 文件可能不存在；但 manifest **绝不能**引用不存在的文件
-    let db = DB::open_with_io(opts(d.dir()), clean()).unwrap();
+    let db = DB::open_with_io(opts(d.path()), clean()).unwrap();
     for i in 0..10u32 {
         // 读不存在的文件必须报错或返回 None，不能 panic、不能返回错值
         match db.get(format!("k{i:03}").as_bytes()) {
@@ -239,7 +218,7 @@ fn f6_corrupt_on_read_is_detected() {
     let d = TempDir::new("f6");
     // 先正常写入并落盘
     {
-        let db = DB::open_with_io(opts(d.dir()), clean()).unwrap();
+        let db = DB::open_with_io(opts(d.path()), clean()).unwrap();
         for i in 0..20u32 {
             db.put(format!("k{i:03}").as_bytes(), &vec![(i % 251) as u8; 300])
                 .unwrap();
@@ -250,7 +229,7 @@ fn f6_corrupt_on_read_is_detected() {
 
     // 打开后**再**武装"读会位翻转"（否则连 manifest/CURRENT 都读不出来）
     let fs = faulty(FaultConfig::none());
-    let db = DB::open_with_io(opts(d.dir()), as_backend(&fs)).unwrap();
+    let db = DB::open_with_io(opts(d.path()), as_backend(&fs)).unwrap();
     fs.arm(FaultConfig {
         corrupt_on_read: Some((0, 1.0)),
         ..FaultConfig::none()
@@ -280,7 +259,7 @@ fn f7_enospc_fails_write_and_restart_is_consistent() {
         ..FaultConfig::none()
     });
     {
-        let db = DB::open_with_io(opts(d.dir()), as_backend(&fs)).unwrap();
+        let db = DB::open_with_io(opts(d.path()), as_backend(&fs)).unwrap();
         let mut err = None;
         for i in 0..200u32 {
             if let Err(e) = db.put(format!("k{i:04}").as_bytes(), &vec![7u8; 1024]) {
@@ -298,7 +277,7 @@ fn f7_enospc_fails_write_and_restart_is_consistent() {
     fs.simulate_crash().unwrap();
 
     // 重启后必须能打开，且已写入的数据正确
-    let db = DB::open_with_io(opts(d.dir()), clean()).unwrap();
+    let db = DB::open_with_io(opts(d.path()), clean()).unwrap();
     let mut ok = 0;
     for i in 0..200u32 {
         if let Ok(Some(v)) = db.get(format!("k{i:04}").as_bytes()) {
@@ -318,14 +297,14 @@ fn f8_truncate_fail_reports_error_not_panic() {
     let d = TempDir::new("f8");
     // 先造一个尾部撕裂的 WAL
     {
-        let db = DB::open_with_io(opts(d.dir()), clean()).unwrap();
+        let db = DB::open_with_io(opts(d.path()), clean()).unwrap();
         for i in 0..10u32 {
             db.put(format!("k{i:03}").as_bytes(), b"v").unwrap();
         }
         db.close().unwrap();
     }
     // 追加垃圾字节模拟撕裂尾部
-    let wal = std::fs::read_dir(d.dir())
+    let wal = std::fs::read_dir(d.path())
         .unwrap()
         .filter_map(|e| e.ok())
         .find(|e| e.file_name().to_string_lossy().ends_with(".log"))
@@ -341,7 +320,7 @@ fn f8_truncate_fail_reports_error_not_panic() {
         truncate_fail: true,
         ..FaultConfig::none()
     });
-    match DB::open_with_io(opts(d.dir()), as_backend(&fs)) {
+    match DB::open_with_io(opts(d.path()), as_backend(&fs)) {
         Ok(db) => {
             // 若容忍了撕裂尾部，数据仍须正确
             for i in 0..10u32 {
@@ -374,7 +353,7 @@ fn f7b_enospc_turns_db_read_only() {
         enospc_after_bytes: Some(8 * 1024),
         ..FaultConfig::none()
     });
-    let db = DB::open_with_io(opts(d.dir()), as_backend(&fs)).unwrap();
+    let db = DB::open_with_io(opts(d.path()), as_backend(&fs)).unwrap();
 
     // 先写一点成功的数据
     let mut written = Vec::new();
@@ -433,7 +412,7 @@ fn f7b_enospc_turns_db_read_only() {
 #[test]
 fn open_tables_returns_to_baseline_without_leaking() {
     let d = TempDir::new("fdleak");
-    let mut o = opts(d.dir());
+    let mut o = opts(d.path());
     o.compaction_enabled = false;
     o.table_cache_open_files = 8; // 小缓存，强制淘汰
     let db = DB::open(o).unwrap();

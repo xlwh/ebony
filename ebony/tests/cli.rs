@@ -3,38 +3,11 @@
 //! 通过 `CARGO_BIN_EXE_ebony-inspect` 直接跑真实二进制（不 mock），
 //! 断言的是"退出码 + 关键输出"，因为这才是运维实际看到的东西。
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "ebony-inspect-{}-{}-{}",
-            std::process::id(),
-            tag,
-            n
-        ));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir { path }
-    }
-    fn dir(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+mod common;
+use common::TempDir;
 
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_ebony-inspect")
@@ -79,8 +52,8 @@ fn seed(dir: &Path) {
 #[test]
 fn verify_passes_on_healthy_db() {
     let d = TempDir::new("healthy");
-    seed(d.dir());
-    let (code, out) = run(&["verify", d.dir().to_str().unwrap()]);
+    seed(d.path());
+    let (code, out) = run(&["verify", d.path().to_str().unwrap()]);
     assert_eq!(code, 0, "健康库应返回 0，输出：\n{out}");
     assert!(out.contains("[PASS] manifest 可解析"), "{out}");
     assert!(out.contains("[PASS] SST 文件齐全"), "{out}");
@@ -92,17 +65,17 @@ fn verify_passes_on_healthy_db() {
 #[test]
 fn verify_fails_when_sst_missing() {
     let d = TempDir::new("missing");
-    seed(d.dir());
+    seed(d.path());
     // 删掉一个被 manifest 引用的 SST
-    let victim = std::fs::read_dir(d.dir())
+    let victim = std::fs::read_dir(d.path())
         .unwrap()
         .filter_map(|e| e.ok())
         .map(|e| e.file_name().to_string_lossy().to_string())
         .find(|n| n.ends_with(".sst"))
         .expect("应有 SST");
-    std::fs::remove_file(d.dir().join(&victim)).unwrap();
+    std::fs::remove_file(d.path().join(&victim)).unwrap();
 
-    let (code, out) = run(&["verify", d.dir().to_str().unwrap()]);
+    let (code, out) = run(&["verify", d.path().to_str().unwrap()]);
     assert_eq!(code, 1, "缺文件应返回 1，输出：\n{out}");
     assert!(out.contains("[FAIL] SST 文件齐全"), "{out}");
 }
@@ -110,22 +83,22 @@ fn verify_fails_when_sst_missing() {
 #[test]
 fn verify_fails_on_corrupted_block() {
     let d = TempDir::new("corrupt");
-    seed(d.dir());
+    seed(d.path());
     // 找到第一个 SST，翻转数据块内的一个字节（4096 之后是 block 0 的内容）
-    let victim = std::fs::read_dir(d.dir())
+    let victim = std::fs::read_dir(d.path())
         .unwrap()
         .filter_map(|e| e.ok())
         .map(|e| e.file_name().to_string_lossy().to_string())
         .find(|n| n.ends_with(".sst"))
         .expect("应有 SST");
-    let path = d.dir().join(&victim);
+    let path = d.path().join(&victim);
     let mut raw = std::fs::read(&path).unwrap();
     if raw.len() > 4096 + 20 {
         raw[4096 + 20] ^= 0xFF;
         std::fs::write(&path, &raw).unwrap();
     }
 
-    let (code, out) = run(&["verify", d.dir().to_str().unwrap()]);
+    let (code, out) = run(&["verify", d.path().to_str().unwrap()]);
     assert_eq!(code, 1, "block 损坏应返回 1，输出：\n{out}");
     assert!(
         out.contains("[FAIL] SST block 可读") || out.contains("[FAIL] SST 可打开"),
@@ -136,8 +109,8 @@ fn verify_fails_on_corrupted_block() {
 #[test]
 fn stats_and_manifest_and_segments_print() {
     let d = TempDir::new("info");
-    seed(d.dir());
-    let dir = d.dir().to_str().unwrap();
+    seed(d.path());
+    let dir = d.path().to_str().unwrap();
 
     let (code, out) = run(&["stats", dir]);
     assert_eq!(code, 0, "{out}");
@@ -155,8 +128,8 @@ fn stats_and_manifest_and_segments_print() {
 #[test]
 fn sst_subcommand_dumps_footer() {
     let d = TempDir::new("sstdump");
-    seed(d.dir());
-    let name = std::fs::read_dir(d.dir())
+    seed(d.path());
+    let name = std::fs::read_dir(d.path())
         .unwrap()
         .filter_map(|e| e.ok())
         .map(|e| e.file_name().to_string_lossy().to_string())
@@ -164,7 +137,7 @@ fn sst_subcommand_dumps_footer() {
         .expect("应有 SST");
     let id = name.trim_end_matches(".sst").to_string();
 
-    let (code, out) = run(&["sst", d.dir().to_str().unwrap(), &id]);
+    let (code, out) = run(&["sst", d.path().to_str().unwrap(), &id]);
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("footer:"), "{out}");
     assert!(out.contains("meta:"), "{out}");

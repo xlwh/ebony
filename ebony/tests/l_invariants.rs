@@ -9,34 +9,11 @@
 
 use ebony::io::{FaultConfig, FaultyFs, IoBackend, SyncIo};
 use ebony::{Options, DB};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::path::Path;
 use std::sync::Arc;
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("ebony-li-{}-{}-{}", std::process::id(), tag, n));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir { path }
-    }
-    fn dir(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+mod common;
+use common::TempDir;
 
 /// 小文件、小写缓冲、**不自动 compaction**：便于人为制造多个重叠 L0 文件。
 fn opts_no_compact(dir: &Path) -> Options {
@@ -79,7 +56,7 @@ fn opts_compact(dir: &Path) -> Options {
 #[test]
 fn l2_newest_version_wins_across_overlapping_l0_files() {
     let d = TempDir::new("l2");
-    let db = DB::open(opts_no_compact(d.dir())).unwrap();
+    let db = DB::open(opts_no_compact(d.path())).unwrap();
 
     for round in 0..3u32 {
         db.put(b"dup", format!("v{round}").as_bytes()).unwrap();
@@ -110,7 +87,7 @@ fn l2_newest_version_wins_across_overlapping_l0_files() {
 #[test]
 fn l2_overlap_does_not_leak_across_keys() {
     let d = TempDir::new("l2b");
-    let db = DB::open(opts_no_compact(d.dir())).unwrap();
+    let db = DB::open(opts_no_compact(d.path())).unwrap();
 
     db.put(b"a", b"a-old").unwrap();
     db.put(b"b", b"b-old").unwrap();
@@ -140,7 +117,7 @@ fn l4_failed_compaction_does_not_publish_outputs() {
     let fs = Arc::new(FaultyFs::new(Arc::new(SyncIo::new()), FaultConfig::none()));
     let backend = Arc::clone(&fs) as Arc<dyn IoBackend>;
 
-    let db = DB::open_with_io(opts_compact(d.dir()), backend).unwrap();
+    let db = DB::open_with_io(opts_compact(d.path()), backend).unwrap();
     let mut want: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     for round in 0..3u32 {
         for i in 0..40u32 {
@@ -197,7 +174,7 @@ fn l4_restart_after_failed_compaction_keeps_old_version() {
 
     let mut want: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     {
-        let db = DB::open_with_io(opts_compact(d.dir()), backend).unwrap();
+        let db = DB::open_with_io(opts_compact(d.path()), backend).unwrap();
         for round in 0..3u32 {
             for i in 0..30u32 {
                 let k = format!("k{i:03}").into_bytes();
@@ -216,7 +193,7 @@ fn l4_restart_after_failed_compaction_keeps_old_version() {
     }
 
     // 重启（干净后端）：manifest 里没有孤儿输出，数据完整
-    let db = DB::open(opts_compact(d.dir())).unwrap();
+    let db = DB::open(opts_compact(d.path())).unwrap();
     for (k, v) in &want {
         assert_eq!(
             db.get(k).unwrap().as_deref(),
@@ -239,7 +216,7 @@ fn l4_restart_after_failed_compaction_keeps_old_version() {
 fn l6_l0_file_count_never_exceeds_stop_trigger() {
     let d = TempDir::new("l6");
     let stop = 4usize;
-    let mut o = opts_compact(d.dir());
+    let mut o = opts_compact(d.path());
     o.levels.l0_stop_files = stop;
     let db = DB::open(o).unwrap();
 
@@ -262,7 +239,7 @@ fn l6_l0_file_count_never_exceeds_stop_trigger() {
 fn l6_compaction_disabled_refuses_writes_at_stop() {
     let d = TempDir::new("l6c");
     let stop = 3usize;
-    let mut o = opts_no_compact(d.dir());
+    let mut o = opts_no_compact(d.path());
     o.levels.l0_soft_files = 1;
     o.levels.l0_slow_files = 2;
     o.levels.l0_stop_files = stop;

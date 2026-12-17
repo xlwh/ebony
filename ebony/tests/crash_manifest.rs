@@ -11,43 +11,22 @@ use ebony::io::{CrashPoint, FaultConfig, FaultyFs, IoBackend, SyncIo};
 use ebony::lsm::manifest::{recover, Manifest, EDITS_PER_SNAPSHOT};
 use ebony::lsm::version::Version;
 use ebony::types::version_edit::{FileMeta, VersionEdit};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::path::Path;
 use std::sync::Arc;
 
-struct TempDir {
-    path: PathBuf,
-}
+mod common;
+use common::TempDir;
 
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("ebony-c8-{}-{}-{}", std::process::id(), tag, n));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir { path }
-    }
-    fn dir(&self) -> &Path {
-        &self.path
-    }
-    fn manifests(&self) -> Vec<String> {
-        let mut v: Vec<String> = std::fs::read_dir(&self.path)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.file_name().to_string_lossy().to_string())
-            .filter(|n| n.starts_with("MANIFEST-"))
-            .collect();
-        v.sort();
-        v
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
+/// 目录下所有 MANIFEST 文件名（升序）。
+fn manifests(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.starts_with("MANIFEST-"))
+        .collect();
+    v.sort();
+    v
 }
 
 fn file_meta(sst_id: u64) -> FileMeta {
@@ -88,7 +67,7 @@ fn c8_during_snapshot_roll_old_manifest_used() {
 
     // 建库（建库时的初始快照不注入崩溃点）
     let mut v = Version::new();
-    let mut m = Manifest::create(Arc::clone(&io), d.dir(), 1, &v).unwrap();
+    let mut m = Manifest::create(Arc::clone(&io), d.path(), 1, &v).unwrap();
     assert_eq!(m.number(), 1);
 
     // 累积到触发滚动的阈值
@@ -110,7 +89,7 @@ fn c8_during_snapshot_roll_old_manifest_used() {
     fs.simulate_crash().unwrap();
 
     // 恢复：必须用**旧** MANIFEST-1（CURRENT 仍指向它）
-    let r = recover(&*clean(), d.dir())
+    let r = recover(&*clean(), d.path())
         .unwrap()
         .expect("应能恢复到旧世代");
     assert_eq!(r.number, 1, "CURRENT 未切 ⇒ 必须回到旧 MANIFEST");
@@ -121,15 +100,15 @@ fn c8_during_snapshot_roll_old_manifest_used() {
     );
     // 文件名是 10 位零填充（`MANIFEST-0000000001`）
     assert!(
-        d.manifests()
+        manifests(d.path())
             .iter()
             .any(|n| n == &format!("MANIFEST-{:010}", 1)),
         "旧 MANIFEST 必须还在：{:?}",
-        d.manifests()
+        manifests(d.path())
     );
 
     // 恢复后还能继续写（不会因为残留的 MANIFEST-2 就罢工）
-    let mut m2 = Manifest::open_existing(clean(), d.dir(), r.number).unwrap();
+    let mut m2 = Manifest::open_existing(clean(), d.path(), r.number).unwrap();
     m2.append(&VersionEdit::SetSeqno(7)).unwrap();
 }
 
@@ -139,7 +118,7 @@ fn c8_roll_completes_without_crash() {
     let d = TempDir::new("c8-ok");
     let io = clean();
     let mut v = Version::new();
-    let mut m = Manifest::create(Arc::clone(&io), d.dir(), 1, &v).unwrap();
+    let mut m = Manifest::create(Arc::clone(&io), d.path(), 1, &v).unwrap();
     for i in 0..EDITS_PER_SNAPSHOT {
         let fm = file_meta(i);
         let edit = VersionEdit::AddFile(fm);
@@ -150,7 +129,7 @@ fn c8_roll_completes_without_crash() {
     assert_eq!(m.number(), 2);
     drop(m);
 
-    let r = recover(&*io, d.dir()).unwrap().expect("应能恢复");
+    let r = recover(&*io, d.path()).unwrap().expect("应能恢复");
     assert_eq!(r.number, 2, "滚动成功 ⇒ CURRENT 指向新世代");
     assert_eq!(r.version.level_file_count(0), EDITS_PER_SNAPSHOT as usize);
 }

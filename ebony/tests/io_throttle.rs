@@ -8,33 +8,10 @@
 //! 断言只用计数器，不测墙钟时间 —— 时间型断言在 CI 上必然抖。
 
 use ebony::{Options, DB};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::path::Path;
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("ebony-thr-{}-{}-{}", std::process::id(), tag, n));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir { path }
-    }
-    fn dir(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+mod common;
+use common::TempDir;
 
 fn opts(dir: &Path, limit_bps: u64) -> Options {
     let mut o = Options::new(dir);
@@ -77,7 +54,7 @@ fn churn(db: &mut DB) {
 fn compaction_does_not_consume_background_budget() {
     let d = TempDir::new("comp");
     // 08 篇的最小合法限速是 8MB/s
-    let mut db = DB::open(opts(d.dir(), 8 * 1024 * 1024)).unwrap();
+    let mut db = DB::open(opts(d.path(), 8 * 1024 * 1024)).unwrap();
     churn(&mut db);
 
     let (throttled, gc_granted, comp_granted) = db.io_throttle_stats();
@@ -103,7 +80,7 @@ fn compaction_does_not_consume_background_budget() {
 #[test]
 fn gc_bytes_go_through_limiter() {
     let d = TempDir::new("gc");
-    let db = DB::open(opts(d.dir(), 8 * 1024 * 1024)).unwrap();
+    let db = DB::open(opts(d.path(), 8 * 1024 * 1024)).unwrap();
 
     // 先写满一段以上（1KB × 400 ≈ 400KB > 段大小 256KB ⇒ 至少滚出 1 个 sealed 段）
     for i in 0..400u32 {
@@ -160,7 +137,7 @@ fn gc_bytes_go_through_limiter() {
 fn unlimited_never_consults_limiter() {
     let d = TempDir::new("off");
     // 0 = 关闭限速
-    let mut db = DB::open(opts(d.dir(), 0)).unwrap();
+    let mut db = DB::open(opts(d.path(), 0)).unwrap();
     churn(&mut db);
 
     let (throttled, gc_granted, comp_granted) = db.io_throttle_stats();
@@ -181,7 +158,7 @@ fn foreground_writes_are_not_throttled() {
     // 用小限速（8MB/s）写 2MB 前台数据：若前台被限速，至少要 250ms 以上；
     // 这里只断言"写入全部成功且计数不增加"，不测墙钟（避免 CI 抖动）。
     let d = TempDir::new("fg");
-    let db = DB::open(opts(d.dir(), 8 * 1024 * 1024)).unwrap();
+    let db = DB::open(opts(d.path(), 8 * 1024 * 1024)).unwrap();
     for i in 0..500u32 {
         db.put(format!("k{i:04}").as_bytes(), &[3u8; 4096]).unwrap();
     }

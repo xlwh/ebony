@@ -15,9 +15,8 @@ use ebony::capi::{
     ebony_write_batch, EbonyCursor, EbonyDb, EbonyError, EbonyKv, EbonyOp, EbonySlice,
 };
 use serde::Deserialize;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::ptr;
-use std::sync::atomic::{AtomicU32, Ordering};
 
 // ---------------------------------------------------------------------------
 // 场景模型
@@ -120,27 +119,8 @@ fn load_suite() -> Suite {
 // 夹具
 // ---------------------------------------------------------------------------
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("ebony-capi-{}-{}-{}", std::process::id(), tag, n));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir { path }
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+mod common;
+use common::TempDir;
 
 fn zero_err() -> EbonyError {
     EbonyError {
@@ -171,7 +151,7 @@ fn run_scenario(sc: &Scenario) {
     assert_eq!(ebony_abi_version(), 1, "ABI 版本不匹配");
 
     let tmp = TempDir::new(&sc.name);
-    let dir = tmp.path.to_string_lossy().into_owned().into_bytes();
+    let dir = tmp.path().to_string_lossy().into_owned().into_bytes();
 
     let mut err = zero_err();
     // SAFETY: dir 是有效字节串；err 是有效出参。
@@ -384,7 +364,7 @@ fn cursor_is_done_is_consistent_with_empty_batch() {
     let _ = suite;
 
     let tmp = TempDir::new("done");
-    let dir = tmp.path.to_string_lossy().into_owned().into_bytes();
+    let dir = tmp.path().to_string_lossy().into_owned().into_bytes();
     let mut err = zero_err();
     // SAFETY: 有效入参。
     let db = unsafe { ebony_db_open(dir.as_ptr(), dir.len(), 0, 64 * 1024, &mut err) };
@@ -428,6 +408,8 @@ fn cursor_is_done_is_consistent_with_empty_batch() {
         if n == 0 {
             // SAFETY: cur 有效。
             assert_eq!(
+                // SAFETY: 同上一行的理由：`cur` 由 `ebony_cursor_new` 得到且尚未释放，
+                // `ebony_cursor_is_done` 只读游标状态、不取得所有权。
                 unsafe { ebony_cursor_is_done(cur) },
                 1,
                 "空批之后必须是 done"
@@ -455,7 +437,7 @@ fn cursor_is_done_is_consistent_with_empty_batch() {
 #[test]
 fn cursor_next_buf_frames_are_consistent() {
     let tmp = TempDir::new("nextbuf");
-    let dir = tmp.path.to_string_lossy().into_owned().into_bytes();
+    let dir = tmp.path().to_string_lossy().into_owned().into_bytes();
     let mut err = zero_err();
     // SAFETY: 有效入参。
     let db = unsafe { ebony_db_open(dir.as_ptr(), dir.len(), 0, 64 * 1024, &mut err) };
@@ -464,7 +446,7 @@ fn cursor_next_buf_frames_are_consistent() {
     const N_KEYS: usize = 60;
     for i in 0..N_KEYS {
         let k = format!("k{i:03}");
-        let v = vec![b'a' + (i % 26) as u8; 100];
+        let v = [b'a' + (i % 26) as u8; 100];
         // SAFETY: 有效入参。
         let rc = unsafe { ebony_put(db, k.as_ptr(), k.len(), v.as_ptr(), v.len(), &mut err) };
         assert_ok(rc, &err, "put");

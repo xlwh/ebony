@@ -2,18 +2,10 @@
 
 use ebony::{Error, Options, DB};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-fn tmp(name: &str) -> PathBuf {
-    let p = std::env::temp_dir().join(format!(
-        "ebony-ro-test-{name}-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    let _ = std::fs::remove_dir_all(&p);
-    std::fs::create_dir_all(&p).unwrap();
-    p
-}
+mod common;
+use common::TempDir;
 
 fn open_ro(dir: &Path) -> DB {
     let mut o = Options::new(dir);
@@ -37,7 +29,8 @@ fn fingerprint(dir: &Path) -> BTreeMap<String, (u64, std::time::SystemTime)> {
 
 #[test]
 fn reads_acked_data_and_leaves_dir_untouched() {
-    let d = tmp("untouched");
+    let d_td = TempDir::new("untouched");
+    let d = d_td.path().to_path_buf();
 
     // 写 200 条，**不 close**（不 flush）：数据只在 WAL 里，最能抓住
     // "只读库偷偷重放写盘 / 截断 WAL" 这类问题。
@@ -71,7 +64,8 @@ fn reads_acked_data_and_leaves_dir_untouched() {
 
 #[test]
 fn writes_and_maintenance_are_rejected_but_reads_still_work() {
-    let d = tmp("readonly-ops");
+    let d_td = TempDir::new("readonly-ops");
+    let d = d_td.path().to_path_buf();
     {
         let db = DB::open(Options::new(&d)).unwrap();
         db.put(b"a", b"1").unwrap();
@@ -99,7 +93,8 @@ fn writes_and_maintenance_are_rejected_but_reads_still_work() {
 
 #[test]
 fn readonly_open_of_missing_db_fails_with_io() {
-    let d = tmp("readonly-missing");
+    let d_td = TempDir::new("readonly-missing");
+    let d = d_td.path().to_path_buf();
     let mut o = Options::new(&d);
     o.read_only = true;
     let err = DB::open(o).expect_err("只读打开不存在的库应失败");

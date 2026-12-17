@@ -1060,6 +1060,9 @@ thread_local! {
 /// 使用是否安全由调用方保证（这是 C ABI 契约的一部分，与 `glutin`/`wgpu`
 /// 的 user-data 指针同一路数）。
 struct CtxPtr(*mut c_void);
+// SAFETY: `CtxPtr` 从不解引用 `ctx`：投递线程只把它原样回传给 C 回调
+// （见 `ebony_subscribe` 的回调调用点）。“该指针可跨线程使用”是调用方在 C ABI
+// 契约里承诺的（`ebony_subscribe` 的 `# Safety`），这里只是把这个承诺传达给类型系统。
 unsafe impl Send for CtxPtr {}
 
 impl CtxPtr {

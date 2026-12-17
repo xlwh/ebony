@@ -8,18 +8,10 @@
 //!    （只留 `.partial`），`open` 报"库不存在"。
 
 use ebony::{Error, Options, WriteBatch, DB};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-fn tmp(name: &str) -> PathBuf {
-    let p = std::env::temp_dir().join(format!(
-        "ebony-backup-test-{name}-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    let _ = std::fs::remove_dir_all(&p);
-    std::fs::create_dir_all(&p).unwrap();
-    p
-}
+mod common;
+use common::TempDir;
 
 fn opts(dir: &Path) -> Options {
     let mut o = Options::new(dir);
@@ -63,9 +55,12 @@ fn verify_all(db: &DB, n: usize) {
 
 #[test]
 fn dir_backup_and_restore_roundtrip() {
-    let src = tmp("dir-src");
-    let backups = tmp("dir-backups");
-    let restored = tmp("dir-restored");
+    let src_td = TempDir::new("dir-src");
+    let src = src_td.path().to_path_buf();
+    let backups_td = TempDir::new("dir-backups");
+    let backups = backups_td.path().to_path_buf();
+    let restored_td = TempDir::new("dir-restored");
+    let restored = restored_td.path().to_path_buf();
     let n = 20_000;
 
     {
@@ -103,9 +98,12 @@ fn dir_backup_and_restore_roundtrip() {
 
 #[test]
 fn vlog_segment_reuse_does_not_corrupt_old_backup() {
-    let src = tmp("gc-src");
-    let backups = tmp("gc-backups");
-    let restored = tmp("gc-restored");
+    let src_td = TempDir::new("gc-src");
+    let src = src_td.path().to_path_buf();
+    let backups_td = TempDir::new("gc-backups");
+    let backups = backups_td.path().to_path_buf();
+    let restored_td = TempDir::new("gc-restored");
+    let restored = restored_td.path().to_path_buf();
     let n = 2_000;
 
     let db = DB::open(opts(&src)).unwrap();
@@ -137,8 +135,10 @@ fn vlog_segment_reuse_does_not_corrupt_old_backup() {
 
 #[test]
 fn stream_container_is_self_describing_and_roundtrips() {
-    let src = tmp("stream-src");
-    let restored = tmp("stream-restored");
+    let src_td = TempDir::new("stream-src");
+    let src = src_td.path().to_path_buf();
+    let restored_td = TempDir::new("stream-restored");
+    let restored = restored_td.path().to_path_buf();
     let n = 1_000;
 
     let mut container = Vec::new();
@@ -171,8 +171,10 @@ fn restored_stream_backup_opens_read_only() {
     // 就会报 `io open not_found path=...wal`（manifest 引用了该段）。
     // 备份点等于"已 flush"状态，段内记录全部 ≤ seqno，replay 会跳过；
     // 带上它是为了让恢复目录"打开即完整"。
-    let src = tmp("stream-ro-src");
-    let restored = tmp("stream-ro-restored");
+    let src_td = TempDir::new("stream-ro-src");
+    let src = src_td.path().to_path_buf();
+    let restored_td = TempDir::new("stream-ro-restored");
+    let restored = restored_td.path().to_path_buf();
     let n = 500;
 
     let mut container = Vec::new();
@@ -193,8 +195,10 @@ fn restored_stream_backup_opens_read_only() {
 
 #[test]
 fn truncated_stream_leaves_only_partial_and_db_does_not_exist() {
-    let src = tmp("trunc-src");
-    let root = tmp("trunc-root");
+    let src_td = TempDir::new("trunc-src");
+    let src = src_td.path().to_path_buf();
+    let root_td = TempDir::new("trunc-root");
+    let root = root_td.path().to_path_buf();
     let dst = root.join("restored");
 
     let mut container = Vec::new();
@@ -226,9 +230,12 @@ fn truncated_stream_leaves_only_partial_and_db_does_not_exist() {
 
 #[test]
 fn corrupted_dir_backup_is_rejected_before_landing() {
-    let src = tmp("corrupt-src");
-    let backups = tmp("corrupt-backups");
-    let root = tmp("corrupt-root");
+    let src_td = TempDir::new("corrupt-src");
+    let src = src_td.path().to_path_buf();
+    let backups_td = TempDir::new("corrupt-backups");
+    let backups = backups_td.path().to_path_buf();
+    let root_td = TempDir::new("corrupt-root");
+    let root = root_td.path().to_path_buf();
     let dst = root.join("restored");
 
     let backup_dir = {
@@ -259,9 +266,12 @@ fn corrupted_dir_backup_is_rejected_before_landing() {
 
 #[test]
 fn restore_refuses_non_empty_target() {
-    let src = tmp("occupied-src");
-    let backups = tmp("occupied-backups");
-    let dst = tmp("occupied-dst");
+    let src_td = TempDir::new("occupied-src");
+    let src = src_td.path().to_path_buf();
+    let backups_td = TempDir::new("occupied-backups");
+    let backups = backups_td.path().to_path_buf();
+    let dst_td = TempDir::new("occupied-dst");
+    let dst = dst_td.path().to_path_buf();
     std::fs::write(dst.join("keep.txt"), b"x").unwrap();
 
     let backup_dir = {
@@ -278,8 +288,10 @@ fn restore_refuses_non_empty_target() {
 
 #[test]
 fn backup_on_read_only_db_is_rejected() {
-    let src = tmp("ro-src");
-    let backups = tmp("ro-backups");
+    let src_td = TempDir::new("ro-src");
+    let src = src_td.path().to_path_buf();
+    let backups_td = TempDir::new("ro-backups");
+    let backups = backups_td.path().to_path_buf();
     {
         let db = DB::open(opts(&src)).unwrap();
         db.put(b"k", b"v").unwrap();

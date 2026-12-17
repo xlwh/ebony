@@ -49,6 +49,19 @@ pub enum RefKind {
 /// TTL 前缀长度：`expire_ms`（u64 LE）占用的字节数。
 pub const EXPIRY_PREFIX: usize = 8;
 
+/// 从 TTL 实体的字节里读出 `expire_ms`。
+///
+/// 不足 [`EXPIRY_PREFIX`] 字节时返回 `None`。调用方一律按"读不到过期时间 ⇒
+/// 不判过期"处理：compaction 宁可保留也不静默删数据，读路径若真遇到损坏
+/// 会在取 value 时如实报错。
+#[inline]
+pub fn expiry_of(entity: &[u8]) -> Option<u64> {
+    entity
+        .get(..EXPIRY_PREFIX)
+        .and_then(|head| head.try_into().ok())
+        .map(u64::from_le_bytes)
+}
+
 impl RefKind {
     #[inline]
     pub fn from_u8(v: u8) -> Result<Self, DecodeError> {

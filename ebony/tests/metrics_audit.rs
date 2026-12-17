@@ -14,32 +14,9 @@
 use ebony::{Options, DB};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("ebony-maudit-{}-{}-{}", std::process::id(), tag, n));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir { path }
-    }
-    fn dir(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+mod common;
+use common::TempDir;
 
 fn opts(dir: &Path) -> Options {
     let mut o = Options::new(dir);
@@ -131,7 +108,7 @@ fn parse_rendered(text: &str) -> BTreeMap<String, (String, String)> {
 #[test]
 fn every_metric_is_documented_unique_and_rendered() {
     let d = TempDir::new("audit");
-    let db = DB::open(opts(d.dir())).unwrap();
+    let db = DB::open(opts(d.path())).unwrap();
     // 跑一点真实负载，确保所有计数器都被走到（否则"没渲染"可能是被优化掉了）
     for i in 0..50u32 {
         db.put(format!("k{i:03}").as_bytes(), &[7u8; 200]).unwrap();
@@ -180,7 +157,7 @@ fn every_metric_is_documented_unique_and_rendered() {
 #[test]
 fn label_cardinality_is_within_limit() {
     let d = TempDir::new("card");
-    let db = DB::open(opts(d.dir())).unwrap();
+    let db = DB::open(opts(d.path())).unwrap();
     for i in 0..200u32 {
         db.put(format!("k{i:03}").as_bytes(), &[1u8; 64]).unwrap();
     }
@@ -259,7 +236,7 @@ fn dashboard_references_only_real_metrics() {
     // 抽出所有 ebony_ 开头的指标名（只取合法字符）
     let rendered = {
         let d = TempDir::new("dash");
-        let db = DB::open(opts(d.dir())).unwrap();
+        let db = DB::open(opts(d.path())).unwrap();
         parse_rendered(&db.metrics().render_prometheus())
     };
     let mut referenced: BTreeSet<String> = BTreeSet::new();

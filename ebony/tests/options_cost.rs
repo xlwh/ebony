@@ -12,33 +12,10 @@
 use ebony::cost::{estimate, suggest, Workload};
 use ebony::options::{validate, OptionsBuilder, OptionsError};
 use ebony::{Options, WriteBatch, DB};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::path::Path;
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("ebony-oc-{}-{}-{}", std::process::id(), tag, n));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir { path }
-    }
-    fn dir(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+mod common;
+use common::TempDir;
 
 /// 默认选项（应当能通过校验）。
 fn base(dir: &Path) -> Options {
@@ -162,7 +139,7 @@ fn every_option_rule_reports_field_and_illegal_value() {
 
     let d = TempDir::new("rules");
     for (name, mutate, field, value) in cases {
-        let mut o = base(d.dir());
+        let mut o = base(d.path());
         mutate(&mut o);
         let err = match validate(&o) {
             Err(e) => e,
@@ -182,14 +159,14 @@ fn every_option_rule_reports_field_and_illegal_value() {
     }
 
     // 反向：默认选项必须通过
-    validate(&base(d.dir())).expect("默认选项必须合法");
+    validate(&base(d.path())).expect("默认选项必须合法");
 }
 
 /// 验收项 5：参数极值不得 panic，且能正常读写。
 #[test]
 fn extreme_parameters_work() {
     let d = TempDir::new("extreme");
-    let mut o = Options::new(d.dir());
+    let mut o = Options::new(d.path());
     o.write_buffer_bytes = 1024 * 1024; // 设计点名的极值
     o.block_bytes = 4096;
     o.target_file_bytes = 64 * 1024;
@@ -232,7 +209,7 @@ fn extreme_parameters_work() {
 #[test]
 fn invalid_combination_fails_at_open_not_at_runtime() {
     let d = TempDir::new("invalid");
-    let mut o = Options::new(d.dir());
+    let mut o = Options::new(d.path());
     o.levels.l0_soft_files = 40;
     o.levels.l0_stop_files = 20; // soft > stop
 
@@ -250,7 +227,7 @@ fn every_suggestion_rule_can_be_triggered() {
     let d = TempDir::new("suggest");
 
     // 规则 1：写放大 > 2.5（key 少、value 大、层数多）
-    let mut o1 = Options::new(d.dir());
+    let mut o1 = Options::new(d.path());
     o1.levels.level_multiplier = 2; // T 小 ⇒ 层数多 ⇒ WA 高
     o1.levels.max_level = 8;
     o1.vlog_enabled = false;
@@ -273,7 +250,7 @@ fn every_suggestion_rule_can_be_triggered() {
     );
 
     // 规则 2：空间放大 > 1.4（vLog 开着 + 高翻新率 + 高阈值）
-    let mut o2 = Options::new(d.dir());
+    let mut o2 = Options::new(d.path());
     o2.vlog_enabled = true;
     o2.inline_max_bytes = 64;
     o2.vlog_gc_threshold = 0.9;
@@ -293,7 +270,7 @@ fn every_suggestion_rule_can_be_triggered() {
     );
 
     // 规则 3：读放大 > 12（L0 文件多 + 层数多）
-    let mut o3 = Options::new(d.dir());
+    let mut o3 = Options::new(d.path());
     o3.levels.l0_soft_files = 20;
     o3.levels.level_multiplier = 2;
     o3.levels.max_level = 10;
@@ -314,7 +291,7 @@ fn every_suggestion_rule_can_be_triggered() {
     );
 
     // 规则 4：典型 value 全部内联（阈值比 value 还大）
-    let mut o4 = Options::new(d.dir());
+    let mut o4 = Options::new(d.path());
     o4.vlog_enabled = true;
     o4.inline_max_bytes = 1024;
     let w4 = Workload {
@@ -331,7 +308,7 @@ fn every_suggestion_rule_can_be_triggered() {
     );
 
     // 规则 5：写缓冲相对 L1 目标过小
-    let mut o5 = Options::new(d.dir());
+    let mut o5 = Options::new(d.path());
     o5.write_buffer_bytes = 4 * 1024 * 1024;
     o5.levels.base_level_bytes = 512 * 1024 * 1024; // 8 × 4MB = 32MB < 512MB
     let w5 = Workload::default();
@@ -361,7 +338,7 @@ fn every_suggestion_rule_can_be_triggered() {
 #[test]
 fn builder_enforces_same_validation() {
     let d = TempDir::new("builder");
-    let err = OptionsBuilder::new(d.dir())
+    let err = OptionsBuilder::new(d.path())
         .write_buffer_bytes(4096) // 少于 4 个 block
         .build()
         .expect_err("builder 也必须校验");

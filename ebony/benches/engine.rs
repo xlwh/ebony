@@ -112,7 +112,10 @@ fn bench_batch_write(c: &mut Criterion) {
     o.levels.base_level_bytes = 4 * 1024 * 1024 * 1024;
     let db = DB::open(o).unwrap();
     g.bench_function("vlog_4KB_x256", |b| {
-        b.iter(|| black_box(db.write(black_box(&ops)).unwrap()))
+        b.iter(|| {
+            db.write(black_box(&ops)).unwrap();
+            black_box(())
+        })
     });
     drop(db);
 
@@ -123,7 +126,10 @@ fn bench_batch_write(c: &mut Criterion) {
     o2.levels.base_level_bytes = 8 * 1024 * 1024 * 1024;
     let db2 = DB::open(o2).unwrap();
     g.bench_function("inline_4KB_x256", |b| {
-        b.iter(|| black_box(db2.write(black_box(&ops)).unwrap()))
+        b.iter(|| {
+            db2.write(black_box(&ops)).unwrap();
+            black_box(())
+        })
     });
     drop(db2);
     g.finish();

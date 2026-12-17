@@ -101,6 +101,9 @@ fn key_off(h: usize) -> usize {
 /// `p` 必须来自 [`Arena::alloc_node`] 且**仍存活**（arena 不做单节点回收，
 /// 所以"存活"等价于"arena 未 drop"）。
 unsafe fn n_height(p: *mut u8) -> usize {
+    // SAFETY: `p` 是 `alloc_node` 返回的节点首地址，节点第 0 字节就是 height，
+    // 由 `alloc_node` 在发布前写入（值域 1..=MAX_HEIGHT）；arena 只整块释放，
+    // 所以该字节在节点存活期内一直可读。
     unsafe { *p as usize }
 }
 
@@ -112,7 +115,12 @@ unsafe fn n_height(p: *mut u8) -> usize {
 /// 同 [`n_height`]，且 `level < n_height(p)`；该槽位必须是按 [`next_off`]
 /// 布局的 `AtomicPtr<u8>`。
 unsafe fn n_load_next(p: *mut u8, level: usize) -> *mut u8 {
+    // SAFETY: 节点布局把 `next[level]` 放在 `NODE_HEADER + level*8`，调用方已保证
+    // `level < n_height(p)` ⇒ 该槽位落在本次分配内；偏移是 8 的倍数且 arena 返回 8B
+    // 对齐地址，因此槽位本身也 8B 对齐，可以按 `AtomicPtr<u8>` 解释。
     let slot = unsafe { p.add(next_off(level)) } as *const AtomicPtr<u8>;
+    // SAFETY: `slot` 指向节点内已初始化的 `AtomicPtr` 槽（`alloc_node` 逐个写过），
+    // 节点在 arena 存活期内不回收，故引用有效；Acquire 与写者的 Release 配对。
     unsafe { (*slot).load(Ordering::Acquire) }
 }
 
@@ -124,7 +132,10 @@ unsafe fn n_load_next(p: *mut u8, level: usize) -> *mut u8 {
 /// 同 [`n_load_next`]；调用方必须持有**单写者**身份（见 [`SkipList`] 的并发契约），
 /// 否则 `Release` 无法与读者的 `Acquire` 配对。
 unsafe fn n_store_next(p: *mut u8, level: usize, v: *mut u8) {
+    // SAFETY: 槽位有效性同 `n_load_next`：`level < n_height(p)`、在分配内且 8B 对齐。
     let slot = unsafe { p.add(next_off(level)) } as *mut AtomicPtr<u8>;
+    // SAFETY: `slot` 是节点内已初始化且独占写者访问的 `AtomicPtr` 槽（单写者由上层
+    // `write_mutex` 保证）；Release 把已写全字段的新节点发布给读者的 Acquire。
     unsafe { (*slot).store(v, Ordering::Release) }
 }
 
@@ -136,7 +147,10 @@ unsafe fn n_store_next(p: *mut u8, level: usize, v: *mut u8) {
 /// 同 [`n_store_next`]，额外要求：该节点还没被任何读者看见（否则 Relaxed 会让
 /// 读者看到未初始化的后继）。
 unsafe fn n_store_next_relaxed(p: *mut u8, level: usize, v: *mut u8) {
+    // SAFETY: 槽位有效性同 `n_load_next`：`level < n_height(p)`、在分配内且 8B 对齐。
     let slot = unsafe { p.add(next_off(level)) } as *mut AtomicPtr<u8>;
+    // SAFETY: `slot` 是节点内已初始化的 `AtomicPtr` 槽；调用方保证该节点尚未发布
+    // （没有读者能看见），因此 Relaxed 的弱序不会让任何人读到未初始化的后继。
     unsafe { (*slot).store(v, Ordering::Relaxed) }
 }
 
@@ -148,10 +162,18 @@ unsafe fn n_store_next_relaxed(p: *mut u8, level: usize, v: *mut u8) {
 /// 同 [`n_height`]。返回的切片生命周期被标成 `'a`，实际绑定到 arena：
 /// 调用方**不得**在 arena 释放后继续使用。
 unsafe fn n_key<'a>(p: *mut u8) -> &'a [u8] {
+    // SAFETY: `p` 是存活节点首地址（同 `n_height` 的前置条件）。
     let h = unsafe { n_height(p) };
+    // SAFETY: `h` ∈ 1..=MAX_HEIGHT，meta 区（16B：klen/kind/vlen/pad）由 `alloc_node`
+    // 写在 `NODE_HEADER + 8h` 处，仍在本次分配内；读 u8 无对齐要求。
     let meta = unsafe { p.add(meta_off(h)) };
+    // SAFETY: klen 由 `alloc_node` 以小端 u16 写在 meta[0..2]，两字节都在同一 meta 记录内。
     let klen = unsafe { u16::from_le_bytes([*meta, *meta.add(1)]) } as usize;
+    // SAFETY: key 起点 `24 + 8h` 在分配内；分配时 `size = key_off(h) + klen + payload`，
+    // 保证 `[key_off(h), key_off(h)+klen)` 恰好是写满的 key 字节。
     let start = unsafe { p.add(key_off(h)) };
+    // SAFETY: `start` 指向分配内 `klen` 个已初始化的 key 字节（alloc_node 的
+    // copy_nonoverlapping 写入）；节点生命周期等同 arena，故切片在 `'a` 内有效。
     unsafe { std::slice::from_raw_parts(start, klen) }
 }
 
@@ -162,8 +184,12 @@ unsafe fn n_key<'a>(p: *mut u8) -> &'a [u8] {
 ///
 /// 同 [`n_height`]。
 unsafe fn n_kind(p: *mut u8) -> ValueKind {
+    // SAFETY: `p` 是存活节点首地址（同 `n_height` 的前置条件）。
     let h = unsafe { n_height(p) };
+    // SAFETY: meta 区落在本次分配内（同 `n_key` 的推导）。
     let meta = unsafe { p.add(meta_off(h)) };
+    // SAFETY: kind 字节由 `alloc_node` 写在 `meta + META_KIND_OFF`（= +2），
+    // 未越出 16B 的 meta 记录。
     let b = unsafe { *meta.add(META_KIND_OFF) };
     ValueKind::from_u8(b).unwrap_or(ValueKind::Value)
 }
@@ -175,6 +201,7 @@ unsafe fn n_kind(p: *mut u8) -> ValueKind {
 ///
 /// 同 [`n_height`]。
 unsafe fn n_has_ref(p: *mut u8) -> bool {
+    // SAFETY: flags 是节点第 1 字节，属 `alloc_node` 一次写满的 8B 头部；`p` 存活。
     unsafe { (*p.add(1)) & FLAG_HAS_REF != 0 }
 }
 
@@ -185,6 +212,7 @@ unsafe fn n_has_ref(p: *mut u8) -> bool {
 ///
 /// 同 [`n_height`]。
 unsafe fn n_is_ttl(p: *mut u8) -> bool {
+    // SAFETY: 同 `n_has_ref`：读的是节点第 1 字节（flags），该字节已初始化且 `p` 存活。
     unsafe { (*p.add(1)) & FLAG_TTL != 0 }
 }
 
@@ -195,10 +223,14 @@ unsafe fn n_is_ttl(p: *mut u8) -> bool {
 ///
 /// 同 [`n_height`]。
 unsafe fn n_value_len(p: *mut u8) -> usize {
+    // SAFETY: `p` 是存活节点首地址（同 `n_height` 的前置条件）。
     let h = unsafe { n_height(p) };
+    // SAFETY: meta 区落在本次分配内（同 `n_key` 的推导）。
     let meta = unsafe { p.add(meta_off(h)) };
     let mut raw = [0u8; 4];
     for (i, b) in raw.iter_mut().enumerate() {
+        // SAFETY: vlen 的 4 字节写在 `meta + META_VLEN_OFF .. + 4`，全部落在 16B 的
+        // meta 记录内（META_VLEN_OFF = 4），未越出分配。
         *b = unsafe { *meta.add(META_VLEN_OFF + i) };
     }
     u32::from_le_bytes(raw) as usize
@@ -211,10 +243,16 @@ unsafe fn n_value_len(p: *mut u8) -> usize {
 ///
 /// 同 [`n_key`]。
 unsafe fn n_payload<'a>(p: *mut u8) -> &'a [u8] {
+    // SAFETY: `p` 是存活节点首地址（同 `n_height` 的前置条件）。
     let h = unsafe { n_height(p) };
+    // SAFETY: 同 `n_key`：切片的起点与长度都来自该节点的已初始化内存，这里只取其长度。
     let klen = unsafe { n_key(p) }.len();
+    // SAFETY: vlen 由 `alloc_node` 写入，等于当次写入的 payload 字节数。
     let vlen = unsafe { n_value_len(p) };
+    // SAFETY: 分配时 `size = key_off(h) + klen + vlen`，故 key 末尾再走 vlen 仍不越界。
     let start = unsafe { p.add(key_off(h) + klen) };
+    // SAFETY: payload 的 vlen 字节在分配时已初始化（vlen = 0 时长度为 0 的切片也合法）；
+    // 节点随 arena 存活，故切片在 `'a` 内有效。
     unsafe { std::slice::from_raw_parts(start, vlen) }
 }
 
@@ -307,6 +345,9 @@ pub struct SkipList {
 // - 读路径只通过 `AtomicPtr`（Acquire/Release）与不可变字段访问内存；
 // - 写路径由上层 `write_mutex` 保证唯一（见模块文档），因此 `UnsafeCell` 不会被并发写。
 unsafe impl Send for SkipList {}
+// SAFETY: 与 `Send` 同一条契约：并发读只经 `AtomicPtr`（Acquire/Release）访问已发布
+// 节点，节点只增不删；写只由唯一的写者（上层 `write_mutex`）持有 `&mut Inner`，
+// 因此共享 `&SkipList` 不会产生数据竞争。
 unsafe impl Sync for SkipList {}
 
 impl std::fmt::Debug for SkipList {
@@ -649,10 +690,16 @@ impl SkipList {
     /// # Safety
     /// `node` 必须是本表已发布的节点。
     unsafe fn entry_of<'a>(&'a self, node: *mut u8) -> Entry<'a> {
+        // SAFETY: 调用方保证 `node` 是本表已发布节点（`alloc_node` 分配、字段写全后
+        // 经 Release 发布），节点存活期等同 arena。
         let internal_key = unsafe { n_key(node) };
+        // SAFETY: 同上，节点内存有效且 kind 字节已初始化。
         let kind = unsafe { n_kind(node) };
+        // SAFETY: 同上，payload 区在分配内。
         let payload = unsafe { n_payload(node) };
+        // SAFETY: 同上，flags 属节点头 8B。
         let has_ref = unsafe { n_has_ref(node) };
+        // SAFETY: 同上。
         let is_ttl = unsafe { n_is_ttl(node) };
         let (value_ref, inline) = if kind == ValueKind::Deletion {
             (ValueRef::TOMBSTONE, None)
@@ -694,6 +741,8 @@ impl<'a> Iterator for SkipIter<'a> {
         }
         // SAFETY: cur 是已发布节点。
         let e = unsafe { self.list.entry_of(self.cur) };
+        // SAFETY: `self.cur` 是已发布节点（迭代器只沿 `next[0]` 前进，读到非空即已发布），
+        // 第 0 层槽位必然存在。
         self.cur = unsafe { n_load_next(self.cur, 0) };
         Some(e)
     }

@@ -9,18 +9,9 @@
 //! 5. 区间写反 → 空操作。
 
 use ebony::{Error, Options, DB};
-use std::path::PathBuf;
 
-fn tmp(name: &str) -> PathBuf {
-    let p = std::env::temp_dir().join(format!(
-        "ebony-drop-test-{name}-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    let _ = std::fs::remove_dir_all(&p);
-    std::fs::create_dir_all(&p).unwrap();
-    p
-}
+mod common;
+use common::TempDir;
 
 fn sst_bytes(db: &DB) -> u64 {
     db.stats().sst_bytes
@@ -28,7 +19,8 @@ fn sst_bytes(db: &DB) -> u64 {
 
 #[test]
 fn drop_range_removes_only_the_range() {
-    let d = tmp("basic");
+    let d_td = TempDir::new("basic");
+    let d = d_td.path().to_path_buf();
     let db = DB::open(Options::new(&d)).unwrap();
     for i in 0..100u32 {
         db.put(format!("k{i:03}").as_bytes(), &[b'v'; 64]).unwrap();
@@ -79,7 +71,8 @@ fn drop_range_removes_only_the_range() {
 /// 旧实现把这类文件也读出来逐键过滤再写回，删 10 万个 4KB 键等于白读白写数百 MB。
 #[test]
 fn drop_range_deletes_whole_files_without_rewrite() {
-    let d = tmp("whole-file");
+    let d_td = TempDir::new("whole-file");
+    let d = d_td.path().to_path_buf();
     let db = DB::open(Options::new(&d)).unwrap();
     // 三段 key 各占一个 L0 文件，中间那段整个落在删除区间里。
     for i in 0..64u32 {
@@ -118,7 +111,8 @@ fn drop_range_deletes_whole_files_without_rewrite() {
 
 #[test]
 fn drop_range_covers_unflushed_memtable() {
-    let d = tmp("mem");
+    let d_td = TempDir::new("mem");
+    let d = d_td.path().to_path_buf();
     let db = DB::open(Options::new(&d)).unwrap();
     db.put(b"a1", b"1").unwrap();
     db.put(b"a2", b"2").unwrap();
@@ -133,7 +127,8 @@ fn drop_range_covers_unflushed_memtable() {
 
 #[test]
 fn drop_prefix_handles_0xff_and_empty() {
-    let d = tmp("prefix");
+    let d_td = TempDir::new("prefix");
+    let d = d_td.path().to_path_buf();
     let db = DB::open(Options::new(&d)).unwrap();
     db.put(b"a\xff1", b"1").unwrap();
     db.put(b"a\xff2", b"2").unwrap();
@@ -155,7 +150,8 @@ fn drop_prefix_handles_0xff_and_empty() {
 
 #[test]
 fn drop_range_rejects_huge_range_and_empty_range() {
-    let d = tmp("limits");
+    let d_td = TempDir::new("limits");
+    let d = d_td.path().to_path_buf();
     let mut opts = Options::new(&d);
     opts.drop_range_max_bytes = 1024;
     let db = DB::open(opts).unwrap();
@@ -179,7 +175,8 @@ fn drop_range_rejects_huge_range_and_empty_range() {
 
 #[test]
 fn drop_range_on_read_only_library_is_rejected() {
-    let d = tmp("ro");
+    let d_td = TempDir::new("ro");
+    let d = d_td.path().to_path_buf();
     {
         let db = DB::open(Options::new(&d)).unwrap();
         db.put(b"a", b"1").unwrap();

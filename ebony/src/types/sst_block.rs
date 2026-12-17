@@ -197,8 +197,10 @@ impl BlockBuilder {
             common_prefix_len(&self.last_key, key)
         };
         let unshared = key.len() - shared;
-        assert!(shared <= u16::MAX as usize, "shared 超 u16");
-        assert!(unshared <= u16::MAX as usize, "key 太长：unshared 超 u16");
+        // 内部不变式：key 长度上限由写入口统一校验（`MAX_USER_KEY_BYTES`），
+        // 这里长度字段是 u16，越界说明上层漏了校验 —— 测试轮次直接暴露。
+        debug_assert!(shared <= u16::MAX as usize, "shared 超 u16");
+        debug_assert!(unshared <= u16::MAX as usize, "key 太长：unshared 超 u16");
 
         let start = self.buf.len();
         self.buf.resize(start + 4, 0);
