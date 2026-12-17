@@ -85,7 +85,7 @@ impl VerifiedSet {
             return false;
         }
         let shard = self.shard_of(seg_id, offset);
-        // LOCK-ORDER: L5 vlog-read
+        // LOCK-ORDER: L6 vlog-read
         let sh = shard.lock().expect("verified 集合锁中毒");
         let hit = sh.contains(&(seg_id, offset));
         drop(sh);
@@ -101,7 +101,7 @@ impl VerifiedSet {
             return;
         }
         let shard = self.shard_of(seg_id, offset);
-        // LOCK-ORDER: L5 vlog-read
+        // LOCK-ORDER: L6 vlog-read
         let mut sh = shard.lock().expect("verified 锁中毒");
         if sh.len() >= self.cap_per_shard {
             // 满了就整片清空：记录是幂等的，丢掉只是下次重新校验一遍，不影响正确性。
@@ -115,7 +115,7 @@ impl VerifiedSet {
     /// 段被回收时清掉它的全部记录（**段 id 会复用，必须清**）。
     pub fn drop_segment(&self, seg_id: u32) {
         for shard in &self.shards {
-            // LOCK-ORDER: L5 vlog-read
+            // LOCK-ORDER: L6 vlog-read
             let mut sh = shard.lock().expect("verified 集合锁中毒");
             if sh.iter().any(|(s, _)| *s == seg_id) {
                 sh.retain(|(s, _)| *s != seg_id);
@@ -132,7 +132,7 @@ impl VerifiedSet {
     pub fn len(&self) -> usize {
         let mut n = 0;
         for shard in &self.shards {
-            // LOCK-ORDER: L5 vlog-read
+            // LOCK-ORDER: L6 vlog-read
             let g = shard.lock().expect("verified 集合锁中毒");
             n += g.len();
         }
@@ -196,7 +196,7 @@ mod tests {
         }
         let mut used = 0;
         for s in &v.shards {
-            // LOCK-ORDER: L5 vlog-read
+            // LOCK-ORDER: L6 vlog-read
             let g = s.lock().unwrap();
             if !g.is_empty() {
                 used += 1;

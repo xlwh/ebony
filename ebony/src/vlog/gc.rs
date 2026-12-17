@@ -249,31 +249,31 @@ mod tests {
 
     impl MemSink {
         fn set(&self, key: &[u8], r: ValueRef) {
-            // LOCK-ORDER: L9 test-sink
+            // LOCK-ORDER: L10 test-sink
             self.live.lock().unwrap().insert(key.to_vec(), r);
         }
         fn get(&self, key: &[u8]) -> Option<ValueRef> {
-            // LOCK-ORDER: L9 test-sink
+            // LOCK-ORDER: L10 test-sink
             self.live.lock().unwrap().get(key).copied()
         }
         fn write_count(&self) -> u64 {
-            // LOCK-ORDER: L9 test-sink
+            // LOCK-ORDER: L10 test-sink
             *self.writes.lock().unwrap()
         }
     }
 
     impl RefSink for MemSink {
         fn is_live(&self, key: &[u8], old_ref: ValueRef) -> Result<bool, String> {
-            // LOCK-ORDER: L9 test-sink
+            // LOCK-ORDER: L10 test-sink
             Ok(self.live.lock().unwrap().get(key).copied() == Some(old_ref))
         }
         fn write_refs(&self, batch: &[(Vec<u8>, ValueRef)]) -> Result<(), String> {
-            // LOCK-ORDER: L9 test-sink
+            // LOCK-ORDER: L10 test-sink
             let mut live = self.live.lock().unwrap();
             for (k, r) in batch {
                 live.insert(k.clone(), *r);
             }
-            // LOCK-ORDER: L9 test-sink
+            // LOCK-ORDER: L10 test-sink
             *self.writes.lock().unwrap() += 1;
             Ok(())
         }

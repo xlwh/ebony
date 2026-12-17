@@ -80,6 +80,16 @@ type Subscription struct {
 //
 // 回调线程不是 goroutine 的调度点：不要在事件处理里假设自己在某个 goroutine 上。
 func (d *DB) Subscribe(buffer int, includeValues bool) (*Subscription, error) {
+	return d.SubscribePrefix(nil, buffer, includeValues)
+}
+
+// SubscribePrefix 订阅**某个键前缀**下的变更（DD-124）。prefix 为 nil/空
+// 等价于 Subscribe（不过滤）。
+//
+// 过滤在引擎内完成：不匹配的批次**根本不入队**，因此 Dropped 仍然表示
+// "与你相关的写丢了"。若在 Go 侧过滤，未命中的条目已经占过队列槽位，
+// Dropped 会把不相干的写也算进去。
+func (d *DB) SubscribePrefix(prefix []byte, buffer int, includeValues bool) (*Subscription, error) {
 	if err := d.check(); err != nil {
 		return nil, err
 	}
@@ -100,7 +110,10 @@ func (d *DB) Subscribe(buffer int, includeValues bool) (*Subscription, error) {
 	if includeValues {
 		inc = 1
 	}
-	p := C.ebony_subscribe(d.ptr, inc, C.size_t(buffer), C.ebony_change_cb_go(), s.token, eb.c)
+	pp, pfree := cBytesPtr(prefix)
+	defer pfree()
+	p := C.ebony_subscribe_v2(d.ptr, pp, C.size_t(len(prefix)), inc, C.size_t(buffer),
+		C.ebony_change_cb_go(), s.token, eb.c)
 	if p == nil {
 		s.free()
 		return nil, eb.takeStored()

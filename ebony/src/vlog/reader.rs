@@ -64,7 +64,7 @@ impl std::fmt::Debug for VlogReader {
             .field("dir", &self.dir)
             .field(
                 "cached_segments",
-                // LOCK-ORDER: L5 vlog-read
+                // LOCK-ORDER: L6 vlog-read
                 &self.cache.lock().map(|c| c.len()).unwrap_or(0),
             )
             .finish()
@@ -366,14 +366,14 @@ impl VlogReader {
     /// 丢掉某个段的缓存句柄（段被删除后调用）。
     pub fn drop_segment(&self, seg_id: u32) {
         self.cache
-            // LOCK-ORDER: L5 vlog-read
+            // LOCK-ORDER: L6 vlog-read
             .lock()
             .expect("vlog cache 锁中毒")
             .remove(&seg_id);
         // **映射必须一起清**：段 id 会被 GC 归还并复用（`release_seg_id`），
         // 若留着旧段的映射，下一个同 id 的新段会读到**旧文件的内容** ——
         // 实测表现为 `ValueRef.len 与 entry vlen 不一致`（读到垃圾 vlen）。
-        // LOCK-ORDER: L5 vlog-read
+        // LOCK-ORDER: L6 vlog-read
         if let Ok(mut maps) = self.maps.lock() {
             maps.remove(&seg_id);
         }
@@ -383,7 +383,7 @@ impl VlogReader {
 
     /// 已缓存的段数（诊断用）。
     pub fn cached_segments(&self) -> usize {
-        // LOCK-ORDER: L5 vlog-read
+        // LOCK-ORDER: L6 vlog-read
         self.cache.lock().map(|c| c.len()).unwrap_or(0)
     }
 
@@ -398,7 +398,7 @@ impl VlogReader {
     /// 取（必要时建立）该段的只读映射；后端不支持时返回 `None`。
     fn map_of(&self, seg_id: u32) -> Option<Arc<dyn MappedBytes>> {
         {
-            // LOCK-ORDER: L5 vlog-read
+            // LOCK-ORDER: L6 vlog-read
             let maps = self.maps.lock().expect("vlog maps 锁中毒");
             if let Some(m) = maps.get(&seg_id) {
                 return Some(Arc::clone(m));
@@ -406,7 +406,7 @@ impl VlogReader {
         }
         let file = self.open_segment(seg_id).ok()?;
         let m = file.map_readonly().ok().flatten()?;
-        // LOCK-ORDER: L5 vlog-read
+        // LOCK-ORDER: L6 vlog-read
         let mut maps = self.maps.lock().expect("vlog maps 锁中毒");
         // 并发下可能已被别人插入，复用先到的那个。
         let entry = maps.entry(seg_id).or_insert_with(|| Arc::clone(&m));
@@ -415,7 +415,7 @@ impl VlogReader {
 
     fn open_segment(&self, seg_id: u32) -> Result<Arc<dyn UnifiedFile>, VlogError> {
         {
-            // LOCK-ORDER: L5 vlog-read
+            // LOCK-ORDER: L6 vlog-read
             let cache = self.cache.lock().expect("vlog cache 锁中毒");
             if let Some(f) = cache.get(&seg_id) {
                 return Ok(Arc::clone(f));
@@ -431,7 +431,7 @@ impl VlogReader {
         };
         let arc: Arc<dyn UnifiedFile> = Arc::from(file);
         self.cache
-            // LOCK-ORDER: L5 vlog-read
+            // LOCK-ORDER: L6 vlog-read
             .lock()
             .expect("vlog cache 锁中毒")
             .insert(seg_id, Arc::clone(&arc));

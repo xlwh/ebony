@@ -8,10 +8,15 @@
 //! 外加一条架构性证据：**长扫描不阻塞点查**（证明用的是 `RwLock` 而不是全局
 //! `Mutex`；后者会让 `get` 一直等到扫描结束）。
 //!
+//! 以及 DD-125 的回归守卫：**慢 flush 不阻塞点查**（证明 flush 的长 IO 在
+//! `core` 写锁之外执行；旧实现把整段 flush 抱在写锁里，读者会被拖上整个
+//! SST 落盘时长）。
+//!
 //! 这些用例的价值在于它们会**真的失败**：把 `DB::r()` 换成 `w()`（读写都取写锁），
 //! 第 4 个用例就会超时；把 `lookup` 的 memtable 读取改成"先看版本号再读"，第 2 个
 //! 用例会抓到撕裂值。
 
+use ebony::io::{IoBackend, IoResult, OpenOpts, SyncIo, UnifiedFile};
 use ebony::{Options, DB};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -275,6 +280,142 @@ fn scans_are_sorted_and_deduped_under_concurrent_writes() {
     for h in handles {
         h.join().unwrap();
     }
+}
+
+/// 只为 DD-125 的用例服务：给"SST 最终落位"的 `rename` 加可控延迟。
+///
+/// flush / compaction 的耗时大头就是 SST 落盘 + rename + fsync(dir)；在 rename 上
+/// 注入确定性的延迟，就能造出"一次 flush 明显长于一次点查"的场景，从而验证
+/// 读路径没有被 flush 挡住。
+struct SlowSstIo {
+    inner: SyncIo,
+    /// 每次 SST rename 的延迟（纳秒；0 = 关闭）。
+    delay_ns: AtomicU64,
+    /// 实际被延迟的 rename 次数（用于断言延迟真的生效过）。
+    delayed: AtomicU64,
+}
+
+impl SlowSstIo {
+    fn new() -> Self {
+        SlowSstIo {
+            inner: SyncIo::new(),
+            delay_ns: AtomicU64::new(0),
+            delayed: AtomicU64::new(0),
+        }
+    }
+
+    fn set_delay(&self, d: Duration) {
+        self.delay_ns.store(d.as_nanos() as u64, Ordering::SeqCst);
+    }
+
+    fn delayed_count(&self) -> u64 {
+        self.delayed.load(Ordering::SeqCst)
+    }
+}
+
+impl IoBackend for SlowSstIo {
+    fn open(&self, path: &Path, opts: OpenOpts) -> IoResult<Box<dyn UnifiedFile>> {
+        self.inner.open(path, opts)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> IoResult<()> {
+        let ns = self.delay_ns.load(Ordering::SeqCst);
+        if ns > 0 && to.extension().map(|e| e == "sst").unwrap_or(false) {
+            self.delayed.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_nanos(ns));
+        }
+        self.inner.rename(from, to)
+    }
+
+    fn remove(&self, path: &Path) -> IoResult<()> {
+        self.inner.remove(path)
+    }
+
+    fn fsync_dir(&self, path: &Path) -> IoResult<()> {
+        self.inner.fsync_dir(path)
+    }
+
+    fn list_dir(&self, path: &Path) -> IoResult<Vec<String>> {
+        self.inner.list_dir(path)
+    }
+}
+
+/// DD-125 的回归守卫：**慢 flush 不阻塞点查**。
+///
+/// 旧实现把"冻结 memtable + 写 SST + rename + fsync(dir)"整段抱在 `core` 写锁里，
+/// 读者会被拖上整个落盘时长。现在 flush 的 SST 写在两段短锁之间执行，读只等
+/// "冻结 memtable"这一次毫秒级操作。
+///
+/// 失败方式：把 `DB::write_staged` 里的 `flush_staged` 改成"持 `core` 写锁跑 run"，
+/// 本用例的最坏点查延迟会直接跳到延迟量级（≥150ms）而失败。
+#[test]
+fn slow_flush_does_not_block_reads() {
+    let tmp = TempDir::new("dd125-read");
+    let io = Arc::new(SlowSstIo::new());
+
+    let mut o = opts(tmp.path());
+    // 小 write buffer ⇒ 写入过程中必然触发多次 flush。
+    o.write_buffer_bytes = 32 * 1024;
+    o.levels.l0_soft_files = 1000;
+    o.levels.l0_slow_files = 2000;
+    o.levels.l0_stop_files = 3000;
+    let db = Arc::new(
+        DB::open_with_io(o, Arc::clone(&io) as Arc<dyn IoBackend>).expect("打开应成功"),
+    );
+
+    // 先铺一批数据并落盘（此时还没开延迟），让读者有稳定的命中集合。
+    const PRELOAD: u32 = 2000;
+    for i in 0..PRELOAD {
+        db.put(format!("p{i:06}").as_bytes(), &[b'x'; 64]).unwrap();
+    }
+    db.flush().unwrap();
+
+    // 每次 SST rename 延迟 150ms：一次 flush 必然 ≫ 一次点查。
+    io.set_delay(Duration::from_millis(150));
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let db = Arc::clone(&db);
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let mut round = 0u32;
+            while !stop.load(Ordering::Relaxed) {
+                for i in 0..200u32 {
+                    let k = format!("w{round}:{i:04}");
+                    db.put(k.as_bytes(), &[b'y'; 64]).unwrap();
+                }
+                round += 1;
+            }
+        })
+    };
+
+    // 主线程持续点查（只读已落盘的 key，不受并发写影响）。
+    let t_end = Instant::now() + Duration::from_millis(1200);
+    let mut worst = Duration::ZERO;
+    let mut reads = 0u64;
+    while Instant::now() < t_end {
+        for i in 0..PRELOAD {
+            let t = Instant::now();
+            let v = db.get(format!("p{i:06}").as_bytes()).unwrap();
+            worst = worst.max(t.elapsed());
+            assert!(v.is_some(), "预置 key 应始终可读");
+            reads += 1;
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    writer.join().unwrap();
+
+    assert!(reads > 0, "读者应真的执行过");
+    assert!(
+        io.delayed_count() >= 1,
+        "延迟未生效：窗口内一次 flush 都没发生，用例没有测到目标场景"
+    );
+    // 若读被 flush 阻塞，最坏延迟会 ≥ 150ms（= 注入的 rename 延迟）。
+    assert!(
+        worst < Duration::from_millis(50),
+        "点查被 flush 阻塞：worst={worst:?}，而单次 flush 的 SST 落盘延迟被注入为 150ms\
+         （说明 flush 的长 IO 又回到了 core 写锁里）"
+    );
 }
 
 /// 架构性证据：**长扫描不阻塞点查**。

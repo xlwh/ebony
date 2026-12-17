@@ -119,7 +119,7 @@ impl IoRateLimiter {
         }
         let add = self.cfg.bytes_per_sec as f64 * elapsed.as_secs_f64();
         let burst = self.cfg.burst_bytes.max(self.cfg.bytes_per_sec) as f64;
-        // LOCK-ORDER: L6 rate-limit
+        // LOCK-ORDER: L7 rate-limit
         let mut b = self.bucket.lock().expect("rate limiter 锁中毒");
         b.tokens = (b.tokens + add).min(burst);
         // 每个 tick 周期重置 compaction 的配额占用（简化：以"桶满"为周期边界）
@@ -146,7 +146,7 @@ impl IoRateLimiter {
         if class == IoClass::Foreground || !self.is_enabled() {
             return true;
         }
-        // LOCK-ORDER: L6 rate-limit
+        // LOCK-ORDER: L7 rate-limit
         let mut b = self.bucket.lock().expect("rate limiter 锁中毒");
         let need = bytes as f64;
         let burst = self.cfg.burst_bytes.max(self.cfg.bytes_per_sec) as f64;

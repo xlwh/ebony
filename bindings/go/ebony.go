@@ -555,9 +555,10 @@ func (d *DB) writeBatch(ops []Op, ttlMs uint64, withTTL bool) error {
 // getOuts 是 ebony_get 的三个出参，**必须放 C 内存**：
 // `val` 是 C 要写的指针字段，放 Go 堆会绕过 GC 写屏障。
 type getOuts struct {
-	val   *C.uint8_t
-	len   C.size_t
-	found C.int32_t
+	val     *C.uint8_t
+	len     C.size_t
+	found   C.int32_t
+	expires C.uint64_t // ebony_get_with_expiry 的过期时刻（0 = 无 TTL）
 }
 
 var getOutsPool = sync.Pool{New: func() any {
@@ -596,6 +597,37 @@ func (d *DB) Get(key []byte) (value []byte, found bool, err error) {
 	v := C.GoBytes(unsafe.Pointer(outs.val), C.int(outs.len))
 	C.ebony_bytes_free(outs.val, outs.len)
 	return v, true, nil
+}
+
+// GetWithExpiry 读取单个键，并同时返回过期时刻（DD-122）。
+//
+// expiresAt 是绝对 unix 毫秒，与 PutTTL / WriteBatchTTL 的口径一致；
+// **0 表示该 key 没有 TTL**（永不过期）。found=false 时 expiresAt 恒为 0。
+//
+// 已过期的 key 与不存在等价（found=false），不需要调用方自行比较时间。
+func (d *DB) GetWithExpiry(key []byte) (value []byte, expiresAt uint64, found bool, err error) {
+	if err := d.check(); err != nil {
+		return nil, 0, false, err
+	}
+	outs := newGetOuts()
+	defer getOutsPool.Put(outs)
+
+	eb := newErrBuf()
+	defer eb.free()
+	ar := getArena(len(key))
+	defer putArena(ar)
+	kp, kl := ar.put(key)
+	code := C.ebony_get_with_expiry(d.ptr, kp, kl, &outs.val, &outs.len, &outs.found,
+		&outs.expires, eb.c)
+	if err := eb.take(int32(code)); err != nil {
+		return nil, 0, false, err
+	}
+	if outs.found == 0 {
+		return nil, 0, false, nil
+	}
+	v := C.GoBytes(unsafe.Pointer(outs.val), C.int(outs.len))
+	C.ebony_bytes_free(outs.val, outs.len)
+	return v, uint64(outs.expires), true, nil
 }
 
 // MultiGet 一次读取多个键（推荐的读取入口）。
@@ -665,27 +697,46 @@ func (d *DB) MultiGet(keys [][]byte) ([][]byte, error) {
 // Cursor 是流式扫描游标。**非并发安全**，且必须在 DB.Close() 之前 Close()。
 type Cursor struct {
 	ptr *C.ebony_cursor_t
+	// keyOnly 游标不读 value 体，只能用 NextBatchV2 取数。
+	keyOnly bool
 }
 
 // NewCursorRev 创建**反向**游标：结果按键降序，区间仍是 [lo, hi)。
 //
 // 反向游标的 NextBatch 返回的批次内部也是降序（与正向相反），调用方按批消费即可。
 func (d *DB) NewCursorRev(lo, hi []byte) (*Cursor, error) {
-	return d.newCursor(lo, hi, true)
+	return d.newCursor(lo, hi, true, false)
 }
 
 // NewCursor 创建 [lo, hi) 区间的游标。lo/hi 传 nil 表示该端不设界。
 func (d *DB) NewCursor(lo, hi []byte) (*Cursor, error) {
-	return d.newCursor(lo, hi, false)
+	return d.newCursor(lo, hi, false, false)
 }
 
-func (d *DB) newCursor(lo, hi []byte, reverse bool) (*Cursor, error) {
+// NewCursorKeyOnly 创建 **key-only** 游标：只产出键，不读 value 体。
+//
+// 适用于"只扫键"的热路径（索引遍历、计数、取上下界）。TTL 行的过期判定仍然
+// 生效。key-only 游标只能用 NextBatchV2（v2 帧带过期时刻）；调用 NextBatch
+// 会返回错误。
+func (d *DB) NewCursorKeyOnly(lo, hi []byte) (*Cursor, error) {
+	return d.newCursor(lo, hi, false, true)
+}
+
+// NewCursorRevKeyOnly 是 key-only 的反向版本：键降序、不读 value 体。
+func (d *DB) NewCursorRevKeyOnly(lo, hi []byte) (*Cursor, error) {
+	return d.newCursor(lo, hi, true, true)
+}
+
+func (d *DB) newCursor(lo, hi []byte, reverse, keyOnly bool) (*Cursor, error) {
 	if err := d.check(); err != nil {
 		return nil, err
 	}
-	var rev C.int32_t
+	var rev, ko C.int32_t
 	if reverse {
 		rev = 1
+	}
+	if keyOnly {
+		ko = 1
 	}
 	eb := newErrBuf()
 	defer eb.free()
@@ -693,7 +744,7 @@ func (d *DB) newCursor(lo, hi []byte, reverse bool) (*Cursor, error) {
 	defer putArena(ar)
 	lp, ll := ar.put(lo)
 	hp, hl := ar.put(hi)
-	p := C.ebony_cursor_new_v2(d.ptr, lp, ll, hp, hl, rev, eb.c)
+	p := C.ebony_cursor_new_v3(d.ptr, lp, ll, hp, hl, rev, ko, eb.c)
 	if p == nil {
 		// 同 Open：按 C 侧写回的码抛出，不要用兜底码掩盖真实原因。
 		if err := eb.takeStored(); err != nil {
@@ -701,7 +752,7 @@ func (d *DB) newCursor(lo, hi []byte, reverse bool) (*Cursor, error) {
 		}
 		return nil, &Error{Code: CodeInternalPanic, Message: "创建游标失败但没有错误码（C 侧未写 err）"}
 	}
-	return &Cursor{ptr: p}, nil
+	return &Cursor{ptr: p, keyOnly: keyOnly}, nil
 }
 
 // Seek 重新定位游标（M3）。
@@ -759,6 +810,9 @@ func (c *Cursor) NextBatch(n int) ([]KV, error) {
 	if c.ptr == nil {
 		return nil, errors.New("ebony: 游标已关闭")
 	}
+	if c.keyOnly {
+		return nil, errors.New("ebony: key-only 游标必须用 NextBatchV2 取数（v1 帧没有过期时刻）")
+	}
 	if n < 1 {
 		n = 1
 	}
@@ -787,6 +841,59 @@ func (c *Cursor) NextBatch(n int) ([]KV, error) {
 		vlen := int(binary.LittleEndian.Uint32(raw[off+4 : off+8]))
 		off += 8
 		out[i] = KV{Key: raw[off : off+klen], Value: raw[off+klen : off+klen+vlen]}
+		off += klen + vlen
+	}
+	return out, nil
+}
+
+// KVRow 是 v2 批次的一行：键 + 值 + 过期时刻。
+type KVRow struct {
+	Key   []byte
+	Value []byte
+	// ExpiresAt 是绝对 unix 毫秒；**0 表示无 TTL**（DD-122）。
+	// key-only 游标下 Value 恒为空，但 ExpiresAt 仍然有效。
+	ExpiresAt uint64
+}
+
+// NextBatchV2 取下一批（最多 n 条），**带过期时刻**（DD-122）。
+//
+// 这是 key-only 游标唯一的取数接口；普通游标也可以用（v2 帧每行多 8 字节）。
+// 返回值语义与内存策略同 NextBatch：整批缓冲只拷贝一次，返回切片只读。
+func (c *Cursor) NextBatchV2(n int) ([]KVRow, error) {
+	if c.ptr == nil {
+		return nil, errors.New("ebony: 游标已关闭")
+	}
+	if n < 1 {
+		n = 1
+	}
+	outs := newCursorOuts()
+	defer cursorOutsPool.Put(outs)
+
+	eb := newErrBuf()
+	defer eb.free()
+	code := C.ebony_cursor_next_buf_v2(c.ptr, C.size_t(n), &outs.buf, &outs.len, &outs.cnt, eb.c)
+	if err := eb.take(int32(code)); err != nil {
+		return nil, err
+	}
+	if outs.cnt == 0 || outs.buf == nil {
+		return nil, nil
+	}
+	// 布局（小端）：[u32 n_rows] + 每行 [u32 klen][u32 vlen][u64 expires_at][key][value]
+	raw := C.GoBytes(unsafe.Pointer(outs.buf), C.int(outs.len))
+
+	count := int(binary.LittleEndian.Uint32(raw[0:4]))
+	out := make([]KVRow, count)
+	off := 4
+	for i := 0; i < count; i++ {
+		klen := int(binary.LittleEndian.Uint32(raw[off : off+4]))
+		vlen := int(binary.LittleEndian.Uint32(raw[off+4 : off+8]))
+		exp := binary.LittleEndian.Uint64(raw[off+8 : off+16])
+		off += 16
+		out[i] = KVRow{
+			Key:       raw[off : off+klen],
+			Value:     raw[off+klen : off+klen+vlen],
+			ExpiresAt: exp,
+		}
 		off += klen + vlen
 	}
 	return out, nil
@@ -1359,8 +1466,34 @@ func (s *Snapshot) MultiGet(keys [][]byte) ([][]byte, error) {
 
 // NewCursor 在快照上创建 [lo, hi) 游标（lo/hi 传 nil 表示该端不设界）。
 func (s *Snapshot) NewCursor(lo, hi []byte) (*Cursor, error) {
+	return s.newCursor(lo, hi, false, false)
+}
+
+// NewCursorRev 在快照上创建**反向**游标（键降序，区间仍是 [lo, hi)）。
+func (s *Snapshot) NewCursorRev(lo, hi []byte) (*Cursor, error) {
+	return s.newCursor(lo, hi, true, false)
+}
+
+// NewCursorKeyOnly 在快照上创建 key-only 游标（不读 value 体，配 NextBatchV2）。
+func (s *Snapshot) NewCursorKeyOnly(lo, hi []byte) (*Cursor, error) {
+	return s.newCursor(lo, hi, false, true)
+}
+
+// NewCursorRevKeyOnly 在快照上创建反向 key-only 游标。
+func (s *Snapshot) NewCursorRevKeyOnly(lo, hi []byte) (*Cursor, error) {
+	return s.newCursor(lo, hi, true, true)
+}
+
+func (s *Snapshot) newCursor(lo, hi []byte, reverse, keyOnly bool) (*Cursor, error) {
 	if s.ptr == nil {
 		return nil, errors.New("ebony: 快照已释放")
+	}
+	var rev, ko C.int32_t
+	if reverse {
+		rev = 1
+	}
+	if keyOnly {
+		ko = 1
 	}
 	eb := newErrBuf()
 	defer eb.free()
@@ -1368,14 +1501,14 @@ func (s *Snapshot) NewCursor(lo, hi []byte) (*Cursor, error) {
 	defer putArena(ar)
 	lp, ll := ar.put(lo)
 	hp, hl := ar.put(hi)
-	p := C.ebony_snapshot_cursor_new(s.ptr, lp, ll, hp, hl, eb.c)
+	p := C.ebony_snapshot_cursor_new_v2(s.ptr, lp, ll, hp, hl, rev, ko, eb.c)
 	if p == nil {
 		if err := eb.takeStored(); err != nil {
 			return nil, err
 		}
 		return nil, &Error{Code: CodeInternalPanic, Message: "创建快照游标失败但没有错误码（C 侧未写 err）"}
 	}
-	return &Cursor{ptr: p}, nil
+	return &Cursor{ptr: p, keyOnly: keyOnly}, nil
 }
 
 // Close 释放快照。可重复调用；必须先于 DB.Close()。

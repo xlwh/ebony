@@ -10,9 +10,12 @@
 
 use ebony::capi::{
     ebony_abi_version, ebony_cursor_free, ebony_cursor_is_done, ebony_cursor_new,
-    ebony_cursor_next_buf, ebony_cursor_next_n, ebony_db_free, ebony_db_open, ebony_delete,
-    ebony_error_free, ebony_flush, ebony_get, ebony_kv_array_free, ebony_multi_get, ebony_put,
-    ebony_write_batch, EbonyCursor, EbonyDb, EbonyError, EbonyKv, EbonyOp, EbonySlice,
+    ebony_cursor_new_v3, ebony_cursor_next_buf, ebony_cursor_next_buf_v2, ebony_cursor_next_n,
+    ebony_db_free, ebony_db_open, ebony_delete, ebony_error_free, ebony_flush, ebony_get,
+    ebony_get_with_expiry, ebony_kv_array_free, ebony_multi_get, ebony_put, ebony_put_ttl,
+    ebony_snapshot_cursor_new_v2, ebony_snapshot_free, ebony_snapshot_new, ebony_subscribe_v2,
+    ebony_subscription_free, ebony_write_batch, EbonyCursor, EbonyDb, EbonyError, EbonyKv,
+    EbonyOp, EbonySlice,
 };
 use serde::Deserialize;
 use std::path::Path;
@@ -536,4 +539,382 @@ fn open_with_bad_path_reports_error() {
     unsafe { ebony_error_free(&mut err) };
     assert_eq!(err.code, 0);
     assert!(err.message.is_null());
+}
+
+// ---------------------------------------------------------------------------
+// DD-122 / DD-123 / DD-124：过期时刻、key-only 扫描、订阅前缀过滤
+// ---------------------------------------------------------------------------
+
+/// `ebony_get_with_expiry`：无 TTL / 有 TTL / 已过期 / 不存在 四种情况。
+#[test]
+fn get_with_expiry_reports_ttl() {
+    let tmp = TempDir::new("getexp");
+    let dir = tmp.path().to_string_lossy().into_owned().into_bytes();
+    let mut err = zero_err();
+    // SAFETY: 有效入参。
+    let db = unsafe { ebony_db_open(dir.as_ptr(), dir.len(), 0, 64 * 1024, &mut err) };
+    assert!(!db.is_null());
+
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+
+    // SAFETY: 有效入参。
+    unsafe {
+        assert_ok(
+            ebony_put(db, b"plain".as_ptr(), 5, b"v".as_ptr(), 1, &mut err),
+            &err,
+            "put",
+        );
+        assert_ok(
+            ebony_put_ttl(
+                db,
+                b"ttl".as_ptr(),
+                3,
+                b"v".as_ptr(),
+                1,
+                60_000,
+                &mut err,
+            ),
+            &err,
+            "put_ttl",
+        );
+        assert_ok(
+            ebony_put_ttl(db, b"gone".as_ptr(), 4, b"v".as_ptr(), 1, 0, &mut err),
+            &err,
+            "put_ttl(0)",
+        );
+    }
+
+    let mut get = |key: &[u8]| {
+        let mut val: *mut u8 = ptr::null_mut();
+        let mut len: usize = 0;
+        let mut found: i32 = -1;
+        let mut expires: u64 = 1;
+        // SAFETY: 出参都是栈上有效变量，db 有效。
+        let rc = unsafe {
+            ebony_get_with_expiry(
+                db,
+                key.as_ptr(),
+                key.len(),
+                &mut val,
+                &mut len,
+                &mut found,
+                &mut expires,
+                &mut err,
+            )
+        };
+        assert_ok(rc, &err, "get_with_expiry");
+        if found == 1 {
+            // SAFETY: 命中时 val 由 C ABI 分配。
+            let v = unsafe { std::slice::from_raw_parts(val, len) }.to_vec();
+            // SAFETY: 只归还一次。
+            unsafe { ebony::capi::ebony_bytes_free(val, len) };
+            (Some(v), expires)
+        } else {
+            assert!(val.is_null(), "未命中时 value 必须是 null");
+            assert_eq!(expires, 0, "未命中时 expires_at 必须是 0");
+            (None, expires)
+        }
+    };
+
+    let (v, exp) = get(b"plain");
+    assert_eq!(v.as_deref(), Some(&b"v"[..]));
+    assert_eq!(exp, 0, "无 TTL 的行 expires_at 必须是 0");
+
+    let (v, exp) = get(b"ttl");
+    assert_eq!(v.as_deref(), Some(&b"v"[..]));
+    assert!(
+        exp >= before + 60_000,
+        "TTL 行必须给出不小于 now+ttl 的绝对时刻，实得 {exp}"
+    );
+
+    assert_eq!(get(b"gone").0, None, "ttl_ms=0 必须立刻不可见");
+    assert_eq!(get(b"missing").0, None);
+}
+
+/// key-only 游标（DD-123）：只产出键、vlen 恒为 0，但它必须配 v2 帧。
+#[test]
+fn key_only_cursor_skips_values() {
+    let tmp = TempDir::new("keyonly");
+    let dir = tmp.path().to_string_lossy().into_owned().into_bytes();
+    let mut err = zero_err();
+    // SAFETY: 有效入参。
+    let db = unsafe { ebony_db_open(dir.as_ptr(), dir.len(), 0, 64 * 1024, &mut err) };
+    assert!(!db.is_null());
+
+    for i in 0..10 {
+        let k = format!("k{i:02}");
+        let v = [b'v'; 200];
+        // SAFETY: 有效入参。
+        unsafe {
+            assert_ok(
+                ebony_put(db, k.as_ptr(), k.len(), v.as_ptr(), v.len(), &mut err),
+                &err,
+                "put",
+            );
+        }
+    }
+    // SAFETY: 有效入参。
+    unsafe {
+        assert_ok(
+            ebony_put_ttl(db, b"kt".as_ptr(), 2, b"v".as_ptr(), 1, 60_000, &mut err),
+            &err,
+            "put_ttl",
+        );
+    }
+
+    let mut lo: Vec<u8> = Vec::new();
+    let mut hi: Vec<u8> = Vec::new();
+    // SAFETY: 有效入参。
+    let cur = unsafe {
+        ebony_cursor_new_v3(
+            db,
+            lo.as_mut_ptr(),
+            lo.len(),
+            hi.as_mut_ptr(),
+            hi.len(),
+            0,
+            1,
+            &mut err,
+        )
+    };
+    assert!(!cur.is_null());
+
+    // key-only 游标必须拒绝 v1 帧接口（否则调用方会静默丢掉过期时刻）。
+    let mut v1buf: *mut u8 = ptr::null_mut();
+    let mut v1len: usize = 0;
+    let mut v1n: usize = 0;
+    // SAFETY: 有效入参。
+    let rc = unsafe { ebony_cursor_next_buf(cur, 3, &mut v1buf, &mut v1len, &mut v1n, &mut err) };
+    assert_eq!(
+        rc,
+        ebony::ErrorCode::InvalidOptions.as_i32(),
+        "key-only 游标用 v1 帧必须报 InvalidOptions"
+    );
+    // SAFETY: err.message 由本库分配。
+    unsafe { ebony_error_free(&mut err) };
+
+    let mut got: Vec<(Vec<u8>, usize, u64)> = Vec::new();
+    loop {
+        let mut buf: *mut u8 = ptr::null_mut();
+        let mut len: usize = 0;
+        let mut rows: usize = 0;
+        // SAFETY: cur 有效；出参可写。
+        let rc =
+            unsafe { ebony_cursor_next_buf_v2(cur, 4, &mut buf, &mut len, &mut rows, &mut err) };
+        assert_ok(rc, &err, "next_buf_v2");
+        if len == 0 {
+            assert_eq!(rows, 0);
+            break;
+        }
+        // SAFETY: 借用语义：这块内存在下一次调用该游标之前有效。
+        let bytes = unsafe { std::slice::from_raw_parts(buf, len) };
+        let declared = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
+        assert_eq!(declared, rows);
+        let mut off = 4usize;
+        for _ in 0..rows {
+            let klen = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
+            let vlen = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap()) as usize;
+            let exp = u64::from_le_bytes(bytes[off + 8..off + 16].try_into().unwrap());
+            off += 16;
+            got.push((bytes[off..off + klen].to_vec(), vlen, exp));
+            off += klen + vlen;
+        }
+        assert_eq!(off, len, "v2 帧必须刚好用完，不能有尾巴");
+    }
+
+    let keys: Vec<Vec<u8>> = got.iter().map(|(k, _, _)| k.clone()).collect();
+    let mut want: Vec<Vec<u8>> = (0..10).map(|i| format!("k{i:02}").into_bytes()).collect();
+    want.push(b"kt".to_vec());
+    assert_eq!(keys, want, "key-only 扫描必须与普通扫描的键集合一致");
+    for (k, vlen, _) in &got {
+        assert_eq!(*vlen, 0, "key-only 行的 vlen 必须为 0（键 {:?}）", k);
+    }
+    let ttl_row = got.iter().find(|(k, _, _)| k == b"kt").unwrap();
+    assert!(ttl_row.2 > 0, "key-only 行走也要给出 expires_at");
+
+    // SAFETY: 各自只释放一次。
+    unsafe {
+        ebony_cursor_free(cur);
+        ebony_db_free(db, &mut err);
+        ebony_error_free(&mut err);
+    }
+}
+
+/// 快照游标补齐反向（DD-123 的伴随交付）。
+#[test]
+fn snapshot_cursor_supports_reverse() {
+    let tmp = TempDir::new("snaprev");
+    let dir = tmp.path().to_string_lossy().into_owned().into_bytes();
+    let mut err = zero_err();
+    // SAFETY: 有效入参。
+    let db = unsafe { ebony_db_open(dir.as_ptr(), dir.len(), 0, 64 * 1024, &mut err) };
+    assert!(!db.is_null());
+
+    for c in [b'a', b'b', b'c', b'd', b'e'] {
+        let k = [c];
+        // SAFETY: 有效入参。
+        unsafe {
+            assert_ok(
+                ebony_put(db, k.as_ptr(), 1, b"v".as_ptr(), 1, &mut err),
+                &err,
+                "put",
+            );
+        }
+    }
+
+    // SAFETY: 有效入参。
+    let snap = unsafe { ebony_snapshot_new(db, &mut err) };
+    assert!(!snap.is_null());
+
+    let mut lo: Vec<u8> = Vec::new();
+    let mut hi: Vec<u8> = Vec::new();
+    // SAFETY: 有效入参。
+    let cur = unsafe {
+        ebony_snapshot_cursor_new_v2(
+            snap,
+            lo.as_mut_ptr(),
+            lo.len(),
+            hi.as_mut_ptr(),
+            hi.len(),
+            1,
+            0,
+            &mut err,
+        )
+    };
+    assert!(!cur.is_null(), "快照反向游标必须能创建");
+
+    let mut keys: Vec<Vec<u8>> = Vec::new();
+    loop {
+        let mut buf: *mut u8 = ptr::null_mut();
+        let mut len: usize = 0;
+        let mut rows: usize = 0;
+        // SAFETY: cur 有效；出参可写。
+        let rc =
+            unsafe { ebony_cursor_next_buf(cur, 2, &mut buf, &mut len, &mut rows, &mut err) };
+        assert_ok(rc, &err, "next_buf");
+        if len == 0 {
+            break;
+        }
+        // SAFETY: 借用缓冲在下次调用前有效。
+        let bytes = unsafe { std::slice::from_raw_parts(buf, len) };
+        let mut off = 4usize;
+        for _ in 0..rows {
+            let klen = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
+            let vlen = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap()) as usize;
+            off += 8;
+            keys.push(bytes[off..off + klen].to_vec());
+            off += klen + vlen;
+        }
+    }
+    assert_eq!(
+        keys,
+        vec![
+            b"e".to_vec(),
+            b"d".to_vec(),
+            b"c".to_vec(),
+            b"b".to_vec(),
+            b"a".to_vec()
+        ],
+        "快照反向游标必须按键降序"
+    );
+
+    // SAFETY: 各自只释放一次；游标先于快照、快照先于 db。
+    unsafe {
+        ebony_cursor_free(cur);
+        ebony_snapshot_free(snap);
+        ebony_db_free(db, &mut err);
+        ebony_error_free(&mut err);
+    }
+}
+
+/// 订阅前缀过滤在引擎内完成（DD-124）：不相干的写不投递、也不占队列。
+#[test]
+fn subscribe_prefix_filters_in_engine() {
+    use std::sync::mpsc;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    struct Sink {
+        keys: Mutex<Vec<Vec<u8>>>,
+        tx: mpsc::Sender<()>,
+    }
+
+    unsafe extern "C" fn on_change(ctx: *mut std::os::raw::c_void, ops: *const EbonyOp, n: usize,
+                                   _seqno: u64) {
+        // SAFETY: ctx 是 Sink 的地址，生命周期覆盖整个订阅（测试内保证）。
+        let sink = unsafe { &*(ctx as *const Sink) };
+        let mut g = sink.keys.lock().unwrap();
+        for op in unsafe { std::slice::from_raw_parts(ops, n) } {
+            // SAFETY: 回调期间 key 有效。
+            g.push(unsafe { std::slice::from_raw_parts(op.key, op.key_len) }.to_vec());
+        }
+        let _ = sink.tx.send(());
+    }
+
+    let tmp = TempDir::new("subprefix");
+    let dir = tmp.path().to_string_lossy().into_owned().into_bytes();
+    let mut err = zero_err();
+    // SAFETY: 有效入参。
+    let db = unsafe { ebony_db_open(dir.as_ptr(), dir.len(), 0, 64 * 1024, &mut err) };
+    assert!(!db.is_null());
+
+    let (tx, rx) = mpsc::channel();
+    let sink = Sink {
+        keys: Mutex::new(Vec::new()),
+        tx,
+    };
+    let prefix = b"app/";
+    // SAFETY: prefix 有效；sink 活到订阅关闭之后。
+    let sub = unsafe {
+        ebony_subscribe_v2(
+            db,
+            prefix.as_ptr(),
+            prefix.len(),
+            0,
+            16,
+            Some(on_change),
+            &sink as *const Sink as *mut std::os::raw::c_void,
+            &mut err,
+        )
+    };
+    assert!(!sub.is_null(), "带前缀的订阅必须能创建");
+
+    for k in [&b"app/1"[..], &b"other/x"[..], &b"app/2"[..]] {
+        // SAFETY: 有效入参。
+        unsafe {
+            assert_ok(
+                ebony_put(db, k.as_ptr(), k.len(), b"v".as_ptr(), 1, &mut err),
+                &err,
+                "put",
+            );
+        }
+    }
+
+    // 等两条事件：不等的话是竞态（投递线程异步）。
+    let mut seen = 0usize;
+    while seen < 2 {
+        match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(()) => seen += 1,
+            Err(e) => panic!("等待订阅回调超时：{e}"),
+        }
+    }
+    // 再给一拍，确认不相干的写确实不会迟到。
+    let _ = rx.recv_timeout(Duration::from_millis(200));
+
+    let keys = sink.keys.lock().unwrap().clone();
+    assert_eq!(
+        keys,
+        vec![b"app/1".to_vec(), b"app/2".to_vec()],
+        "只有命中前缀的写应该被投递"
+    );
+
+    // SAFETY: 先停订阅（返回后不会再有回调），再释放库。
+    unsafe {
+        ebony_subscription_free(sub);
+        ebony_db_free(db, &mut err);
+        ebony_error_free(&mut err);
+    }
 }

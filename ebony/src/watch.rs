@@ -60,6 +60,8 @@ struct State {
 struct Inner {
     buffer: usize,
     include_values: bool,
+    /// 只投递 key 以该前缀开头的变更（DD-124）；`None` = 不过滤。
+    prefix: Option<Vec<u8>>,
     state: Mutex<State>,
     cv: Condvar,
     dropped: AtomicU64,
@@ -72,7 +74,7 @@ impl Inner {
         if !self.active.load(Ordering::Relaxed) {
             return;
         }
-        // LOCK-ORDER: L8b state
+        // LOCK-ORDER: L9b state
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.closed {
             return;
@@ -97,11 +99,17 @@ pub(crate) struct Registry {
 }
 
 impl Registry {
-    pub(crate) fn subscribe(&self, buffer: usize, include_values: bool) -> Subscription {
+    pub(crate) fn subscribe(
+        &self,
+        buffer: usize,
+        include_values: bool,
+        prefix: Option<&[u8]>,
+    ) -> Subscription {
         let inner = Arc::new(Inner {
             // 0 会让"满则丢最旧"退化成"每条都丢"，至少留一条。
             buffer: buffer.max(1),
             include_values,
+            prefix: prefix.map(|p| p.to_vec()),
             state: Mutex::new(State {
                 queue: VecDeque::new(),
                 closed: false,
@@ -110,7 +118,7 @@ impl Registry {
             dropped: AtomicU64::new(0),
             active: AtomicBool::new(true),
         });
-        // LOCK-ORDER: L8a registry
+        // LOCK-ORDER: L9a registry
         self.lock().push(Arc::clone(&inner));
         Subscription {
             inner,
@@ -120,50 +128,62 @@ impl Registry {
 
     /// 写路径调用：把一批变更推进每个订阅的队列。**不回调、不阻塞**。
     pub(crate) fn publish(&self, seqno: u64, ops: &[WriteOp]) {
-        // LOCK-ORDER: L8a registry
+        // LOCK-ORDER: L9a registry
         let subs = self.lock();
         if subs.is_empty() {
             return;
         }
-        // 两份批次都**按需**构建，且同类订阅共享同一个 `Arc`：
-        // - 没有任何订阅要 value 时，`ops` 里的 value 一次都不 clone（大 value 场景
-        //   这是写锁内最贵的一步）；
-        // - 要去 value 的订阅共用一份"只带 key"的副本，不再每个订阅各克隆一遍。
-        let mut full: Option<Arc<ChangeBatch>> = None;
-        let mut bare: Option<Arc<ChangeBatch>> = None;
+        // 同一 `(include_values, prefix)` 的订阅共享一个批次；带前缀的订阅
+        // 只构造命中该前缀的子集（DD-124）。订阅数很少，线性查重足够。
+        let mut cache: Vec<((bool, Option<Vec<u8>>), Arc<ChangeBatch>)> = Vec::new();
         for s in subs.iter() {
-            let batch = if s.include_values {
-                Arc::clone(full.get_or_insert_with(|| Arc::new(build_batch(seqno, ops, true))))
-            } else {
-                Arc::clone(bare.get_or_insert_with(|| Arc::new(build_batch(seqno, ops, false))))
+            let key = (s.include_values, s.prefix.clone());
+            let batch = match cache.iter().find(|(k, _)| *k == key) {
+                Some((_, b)) => Arc::clone(b),
+                None => {
+                    let Some(built) = build_batch(seqno, ops, key.0, key.1.as_deref()) else {
+                        continue; // 本批没有命中该前缀的变更：不投递、不占队列
+                    };
+                    let b = Arc::new(built);
+                    cache.push((key, Arc::clone(&b)));
+                    b
+                }
             };
             s.push(batch);
         }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Arc<Inner>>> {
-        // LOCK-ORDER: L8a registry
+        // LOCK-ORDER: L9a registry
         self.subs.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
 /// 按订阅需求构建变更批次；`with_values = false` 时不克隆 value。
-fn build_batch(seqno: u64, ops: &[WriteOp], with_values: bool) -> ChangeBatch {
-    ChangeBatch {
-        seqno,
-        changes: ops
-            .iter()
-            .map(|(k, v)| Change {
-                key: k.clone(),
-                kind: if v.is_some() {
-                    ChangeKind::Put
-                } else {
-                    ChangeKind::Delete
-                },
-                value: if with_values { v.clone() } else { None },
-            })
-            .collect(),
+/// `prefix` 非空时只保留命中前缀的 op；一个都没有则返回 `None`（不投递空批次）。
+fn build_batch(
+    seqno: u64,
+    ops: &[WriteOp],
+    with_values: bool,
+    prefix: Option<&[u8]>,
+) -> Option<ChangeBatch> {
+    let changes: Vec<Change> = ops
+        .iter()
+        .filter(|(k, _)| prefix.map_or(true, |p| k.starts_with(p)))
+        .map(|(k, v)| Change {
+            key: k.clone(),
+            kind: if v.is_some() {
+                ChangeKind::Put
+            } else {
+                ChangeKind::Delete
+            },
+            value: if with_values { v.clone() } else { None },
+        })
+        .collect();
+    if changes.is_empty() {
+        return None;
     }
+    Some(ChangeBatch { seqno, changes })
 }
 
 /// 变更订阅句柄。`Drop` 时自动注销（写路径不再为它构造批次）。
@@ -190,7 +210,7 @@ impl std::fmt::Debug for Subscription {
 impl Subscription {
     /// 取一批变更（非阻塞）。
     pub fn try_recv(&self) -> Option<Arc<ChangeBatch>> {
-        // LOCK-ORDER: L8 watch
+        // LOCK-ORDER: L9 watch
         let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         st.queue.pop_front()
     }
@@ -200,7 +220,7 @@ impl Subscription {
     /// 返回 `None` 有两种含义：超时，或订阅已 `close`。用 [`Self::is_active`]
     /// 区分。
     pub fn recv_timeout(&self, timeout: Duration) -> Option<Arc<ChangeBatch>> {
-        // LOCK-ORDER: L8 watch
+        // LOCK-ORDER: L9 watch
         let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(b) = st.queue.pop_front() {
             return Some(b);
@@ -254,7 +274,7 @@ impl Subscription {
     /// 用途：C ABI 的投递线程退出前先 `close`，保证 `recv_timeout` 不再挂住。
     pub fn close(&self) {
         self.inner.active.store(false, Ordering::Relaxed);
-        // LOCK-ORDER: L8b state
+        // LOCK-ORDER: L9b state
         let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         st.closed = true;
         st.queue.clear();
@@ -269,7 +289,7 @@ impl Drop for Subscription {
         // 先把 `Inner` 摘出注册表（此后写路径不会再为它构建批次），再关状态。
         // 反序（先 state 再 registry）会和上面两处形成 ABBA 环。
         {
-            // LOCK-ORDER: L8a registry
+            // LOCK-ORDER: L9a registry
             let mut subs = self.registry.lock().unwrap_or_else(|e| e.into_inner());
             subs.retain(|s| !Arc::ptr_eq(s, &self.inner));
         }

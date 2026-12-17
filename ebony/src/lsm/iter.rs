@@ -25,7 +25,7 @@ use crate::lsm::memtable::{Entry, SkipIter, SkipIterRev};
 use crate::lsm::sst::reader::RawBlock;
 use crate::lsm::sst::{SstError, SstReader, SstValue};
 use crate::types::sst_block::{decode_entry, locate_in_payload, Block, COMPRESSION_NONE};
-use crate::types::value_ref::ValueRef;
+use crate::types::value_ref::{ValueRef, EXPIRY_PREFIX};
 use std::sync::Arc;
 
 /// 归并输出的一条记录。
@@ -50,6 +50,9 @@ pub struct RowBuf {
     pub value_ref: Option<ValueRef>,
     /// `value` 里是否已装好内联值（vLog 值需要调用方另行解析）。
     pub has_value: bool,
+    /// key-only 模式下从内联 TTL 前缀解出的绝对过期时刻（unix 毫秒，DD-095）；
+    /// 普通模式不用这个字段（值体本身就在 `value` 里，调用方自己解析）。
+    pub expires_at: Option<u64>,
 }
 
 impl RowBuf {
@@ -68,8 +71,32 @@ impl RowBuf {
 pub struct Row<'a> {
     pub key: &'a [u8],
     /// 内联值字节；`None` 表示要按 `value_ref` 去 vLog 取。
+    ///
+    /// key-only 模式下恒为 `None`（TTL 前缀除外，见 `expires_at`）。
     pub value: Option<&'a [u8]>,
     pub value_ref: ValueRef,
+    /// key-only 模式下、内联 TTL 行从 8 字节前缀解出的绝对过期时刻
+    /// （unix 毫秒）。`None` 表示本行没有 TTL，或 TTL 值在 vLog 里
+    /// （需要调用方按 `value_ref` 读前缀）。
+    pub expires_at: Option<u64>,
+}
+
+/// 取走一条同 key 记录时对值的处理方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Take {
+    /// 旧版本：只推进游标，不复制任何字节。
+    Skip,
+    /// 赢家：把内联值完整复制进 `RowBuf`。
+    Full,
+    /// 赢家（key-only）：只记录 `value_ref`；内联 TTL 行额外复制 8 字节前缀。
+    KeyOnly,
+}
+
+/// 从 TTL 值前缀解出绝对过期时刻（小端 u64，DD-095）。
+#[inline]
+fn expiry_prefix(v: &[u8]) -> Option<u64> {
+    let head: [u8; EXPIRY_PREFIX] = v.get(..EXPIRY_PREFIX)?.try_into().ok()?;
+    Some(u64::from_le_bytes(head))
 }
 
 /// memtable 游标：缓冲一条 peek 结果（跳表迭代器本身不可 Clone）。
@@ -93,21 +120,35 @@ impl<'a, I: Iterator<Item = Entry<'a>>> MemCursor<'a, I> {
         self.peeked.as_ref().map(|e| e.user_key())
     }
 
-    /// 吐掉当前条目；`want_value = false` 表示它已被更新的版本覆盖，不必复制值。
-    fn take_into(&mut self, out: &mut RowBuf, want_value: bool) {
+    /// 吐掉当前条目；`mode` 决定值复制到什么程度（见 [`Take`]）。
+    fn take_into(&mut self, out: &mut RowBuf, mode: Take) {
         self.ensure();
         let Some(e) = self.peeked.take() else {
             return;
         };
-        if !want_value {
+        if mode == Take::Skip {
             return;
         }
         out.value_ref = Some(e.value_ref);
         out.value.clear();
         out.has_value = false;
-        if let Some(v) = e.inline {
-            out.value.extend_from_slice(v);
-            out.has_value = true;
+        out.expires_at = None;
+        let Some(v) = e.inline else {
+            return;
+        };
+        match mode {
+            Take::Skip => unreachable!("上面已返回"),
+            Take::Full => {
+                out.value.extend_from_slice(v);
+                out.has_value = true;
+            }
+            Take::KeyOnly => {
+                if e.value_ref.is_expire() {
+                    let n = v.len().min(EXPIRY_PREFIX);
+                    out.value.extend_from_slice(&v[..n]);
+                    out.expires_at = expiry_prefix(v);
+                }
+            }
         }
     }
 }
@@ -309,21 +350,35 @@ impl SstCursor {
         })
     }
 
-    /// 吐掉当前条目；`want_value = false` 表示值已被覆盖，只解码不复制。
-    fn take_into(&mut self, out: &mut RowBuf, want_value: bool) -> Result<(), SstError> {
+    /// 吐掉当前条目；`mode` 决定值复制到什么程度（见 [`Take`]）。
+    fn take_into(&mut self, out: &mut RowBuf, mode: Take) -> Result<(), SstError> {
         self.ensure()?;
         if !self.ready {
             return Ok(());
         }
         self.ready = false;
-        if want_value {
-            out.value_ref = Some(self.value_ref);
-            out.value.clear();
-            out.has_value = false;
-            if let Some((off, len)) = self.inline {
-                let data = self.payload();
-                out.value.extend_from_slice(&data[off..off + len]);
-                out.has_value = true;
+        if mode == Take::Skip {
+            return Ok(());
+        }
+        out.value_ref = Some(self.value_ref);
+        out.value.clear();
+        out.has_value = false;
+        out.expires_at = None;
+        if let Some((off, len)) = self.inline {
+            let data = self.payload();
+            match mode {
+                Take::Skip => unreachable!("上面已返回"),
+                Take::Full => {
+                    out.value.extend_from_slice(&data[off..off + len]);
+                    out.has_value = true;
+                }
+                Take::KeyOnly => {
+                    if self.value_ref.is_expire() {
+                        let n = len.min(EXPIRY_PREFIX);
+                        out.value.extend_from_slice(&data[off..off + n]);
+                        out.expires_at = expiry_prefix(&data[off..off + len]);
+                    }
+                }
             }
         }
         Ok(())
@@ -416,17 +471,34 @@ impl SstCursorRev {
         Ok(self.block.last().map(|(k, _)| k.as_slice()))
     }
 
-    fn take_into(&mut self, out: &mut RowBuf, want_value: bool) -> Result<(), SstError> {
+    fn take_into(&mut self, out: &mut RowBuf, mode: Take) -> Result<(), SstError> {
         self.ensure()?;
         let Some((_, v)) = self.block.pop() else {
             return Ok(());
         };
-        if want_value {
-            out.value_ref = Some(v.value_ref);
-            out.value.clear();
-            out.has_value = v.inline.is_some();
-            if let Some(b) = v.inline {
-                out.value.extend_from_slice(&b);
+        if mode == Take::Skip {
+            return Ok(());
+        }
+        out.value_ref = Some(v.value_ref);
+        out.value.clear();
+        out.has_value = false;
+        out.expires_at = None;
+        match mode {
+            Take::Skip => unreachable!("上面已返回"),
+            Take::Full => {
+                out.has_value = v.inline.is_some();
+                if let Some(b) = v.inline {
+                    out.value.extend_from_slice(&b);
+                }
+            }
+            Take::KeyOnly => {
+                if v.value_ref.is_expire() {
+                    if let Some(b) = v.inline {
+                        let n = b.len().min(EXPIRY_PREFIX);
+                        out.value.extend_from_slice(&b[..n]);
+                        out.expires_at = expiry_prefix(&b);
+                    }
+                }
             }
         }
         Ok(())
@@ -451,18 +523,18 @@ impl Cursor<'_> {
         }
     }
 
-    fn take_into(&mut self, out: &mut RowBuf, want_value: bool) -> Result<(), SstError> {
+    fn take_into(&mut self, out: &mut RowBuf, mode: Take) -> Result<(), SstError> {
         match self {
             Cursor::Mem(c) => {
-                c.take_into(out, want_value);
+                c.take_into(out, mode);
                 Ok(())
             }
             Cursor::MemRev(c) => {
-                c.take_into(out, want_value);
+                c.take_into(out, mode);
                 Ok(())
             }
-            Cursor::Sst(c) => c.take_into(out, want_value),
-            Cursor::SstRev(c) => c.take_into(out, want_value),
+            Cursor::Sst(c) => c.take_into(out, mode),
+            Cursor::SstRev(c) => c.take_into(out, mode),
         }
     }
 }
@@ -470,6 +542,8 @@ impl Cursor<'_> {
 /// 合并迭代器。
 pub struct MergingIter<'a> {
     cursors: Vec<Cursor<'a>>,
+    /// key-only 模式（DD-123）：只记录 `value_ref`，不复制值体。
+    key_only: bool,
 }
 
 impl<'a> MergingIter<'a> {
@@ -482,7 +556,26 @@ impl<'a> MergingIter<'a> {
         for r in ssts {
             cursors.push(Cursor::Sst(SstCursor::new(r)));
         }
-        MergingIter { cursors }
+        MergingIter {
+            cursors,
+            key_only: false,
+        }
+    }
+
+    /// 打开 key-only 模式：跳过值体复制（TTL 行仍读 8 字节前缀）。
+    pub fn set_key_only(&mut self, on: bool) {
+        self.key_only = on;
+    }
+
+    /// 在 memtable 之后、L0 之前插入一个**冻结 memtable** 来源（DD-125）。
+    ///
+    /// 顺序即新鲜度：`mem`（最新）→ `imm`（按调用顺序，新→旧）→ L0 → L1…。
+    /// 因此调用方必须按**新→旧**顺序依次调用本方法。
+    pub fn add_mem(&mut self, it: SkipIter<'a>) {
+        // memtable 存在时插在它后面，否则插到最前面（没有 mem 来源的场景）。
+        let at = usize::from(matches!(self.cursors.first(), Some(Cursor::Mem(_))));
+        self.cursors
+            .insert(at, Cursor::Mem(MemCursor { it, peeked: None }));
     }
 
     /// 把所有 **SST** 游标定位到第一条 `key >= target`（DD-076）。
@@ -527,6 +620,7 @@ impl<'a> MergingIter<'a> {
             // 否则旧版本会在下一轮被当成新 key 再输出一次。
             out.value_ref = None;
             out.has_value = false;
+            out.expires_at = None;
             let mut winner = false;
             for c in self.cursors.iter_mut() {
                 loop {
@@ -534,9 +628,16 @@ impl<'a> MergingIter<'a> {
                     if !hit {
                         break;
                     }
-                    c.take_into(&mut *out, !winner)?;
+                    // 赢家按模式取值；其余同 key 条目都是旧版本，直接丢弃。
+                    let mode = if winner {
+                        Take::Skip
+                    } else if self.key_only {
+                        Take::KeyOnly
+                    } else {
+                        Take::Full
+                    };
+                    c.take_into(&mut *out, mode)?;
                     winner = true;
-                    // 其余同 key 条目都是旧版本，直接丢弃
                 }
             }
             if !winner {
@@ -555,6 +656,7 @@ impl<'a> MergingIter<'a> {
                     None
                 },
                 value_ref,
+                expires_at: out.expires_at,
             }));
         }
     }
@@ -589,6 +691,8 @@ impl<'a> MergingIter<'a> {
 ///    **旧**版本 —— 因此赢家是**最后**取到的那条，而不是第一条（见下方注释）。
 pub struct MergingIterRev<'a> {
     cursors: Vec<Cursor<'a>>,
+    /// key-only 模式（DD-123）。
+    key_only: bool,
 }
 
 impl<'a> MergingIterRev<'a> {
@@ -603,7 +707,24 @@ impl<'a> MergingIterRev<'a> {
         for r in ssts {
             cursors.push(Cursor::SstRev(SstCursorRev::new(r)));
         }
-        MergingIterRev { cursors }
+        MergingIterRev {
+            cursors,
+            key_only: false,
+        }
+    }
+
+    /// 打开 key-only 模式：跳过值体复制（TTL 行仍读 8 字节前缀）。
+    pub fn set_key_only(&mut self, on: bool) {
+        self.key_only = on;
+    }
+
+    /// 在 memtable 之后、L0 之前插入一个**冻结 memtable** 来源（DD-125）。
+    ///
+    /// 顺序即新鲜度（同 [`MergingIter::add_mem`]）：按**新→旧**顺序依次调用。
+    pub fn add_mem(&mut self, it: SkipIterRev<'a>) {
+        let at = usize::from(matches!(self.cursors.first(), Some(Cursor::MemRev(_))));
+        self.cursors
+            .insert(at, Cursor::MemRev(MemCursor { it, peeked: None }));
     }
 
     /// 把所有 **SST** 游标定位到最后一处 `key < before`（`None` = 文件末尾）。
@@ -642,6 +763,7 @@ impl<'a> MergingIterRev<'a> {
             // **最后**取到的那条才是最新版本；且只有**最靠前（最新）的游标**有权定胜负。
             out.value_ref = None;
             out.has_value = false;
+            out.expires_at = None;
             let mut locked = false;
             for c in self.cursors.iter_mut() {
                 let mut got_any = false;
@@ -651,7 +773,14 @@ impl<'a> MergingIterRev<'a> {
                         break;
                     }
                     // 未锁定时每次覆盖 ⇒ 循环结束时留下的正是该游标的最后一条（最新版本）
-                    c.take_into(&mut *out, !locked)?;
+                    let mode = if locked {
+                        Take::Skip
+                    } else if self.key_only {
+                        Take::KeyOnly
+                    } else {
+                        Take::Full
+                    };
+                    c.take_into(&mut *out, mode)?;
                     got_any = true;
                 }
                 if got_any {
@@ -673,6 +802,7 @@ impl<'a> MergingIterRev<'a> {
                     None
                 },
                 value_ref,
+                expires_at: out.expires_at,
             }));
         }
     }

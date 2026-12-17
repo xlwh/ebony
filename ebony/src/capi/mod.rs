@@ -101,6 +101,9 @@ pub struct EbonyCursor {
     at: Option<Vec<u8>>,
     /// 反向游标（`ebony_cursor_new_v2` 的 `reverse != 0`）。
     reverse: bool,
+    /// key-only 游标（`ebony_cursor_new_v3` / `ebony_snapshot_cursor_new_v2`）：
+    /// 只返回值列空、跳过值体读取；必须配 [`ebony_cursor_next_buf_v2`] 使用。
+    key_only: bool,
     /// 批量输出的复用缓冲（借用给 C，见 [`ebony_cursor_next_buf`]）。
     buf: Vec<u8>,
     done: bool,
@@ -630,6 +633,58 @@ pub unsafe extern "C" fn ebony_get(
     }
 }
 
+/// 点查并**同时返回过期时刻**（DD-122）。
+///
+/// `*out_expires_at`：找到且带 TTL 时为绝对过期时刻（unix 毫秒），否则 0；
+/// 未找到时（`*out_found == 0`）也为 0。已过期的 key 按"未找到"处理，
+/// 与 [`ebony_get`] 语义一致。
+///
+/// # Safety
+///
+/// 同 [`ebony_get`]；`out_expires_at` 可写。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_get_with_expiry(
+    db: *mut EbonyDb,
+    key: *const u8,
+    key_len: usize,
+    out_val: *mut *mut u8,
+    out_len: *mut usize,
+    out_found: *mut c_int,
+    out_expires_at: *mut u64,
+    err: *mut EbonyError,
+) -> c_int {
+    let r = guard(err, || {
+        // SAFETY: 调用方契约保证指针可读。
+        let k = unsafe { std::slice::from_raw_parts(key, key_len) };
+        // SAFETY: 调用方契约保证 `db` 有效（null 会被拒绝）。
+        let h = unsafe { db_ref(db)? };
+        let got = h.db.get_with_expiry(k)?;
+        // SAFETY: 调用方契约保证出参可写。
+        unsafe {
+            match got {
+                Some((v, at)) => {
+                    let (p, len) = into_raw_bytes(v);
+                    *out_val = p;
+                    *out_len = len;
+                    *out_found = 1;
+                    *out_expires_at = at.unwrap_or(0);
+                }
+                None => {
+                    *out_val = ptr::null_mut();
+                    *out_len = 0;
+                    *out_found = 0;
+                    *out_expires_at = 0;
+                }
+            }
+        }
+        Ok(())
+    });
+    match r {
+        Ok(()) => 0,
+        Err(c) => c,
+    }
+}
+
 /// **批量读取**（推荐的读取入口）：一次 FFI 调用取 N 个键。
 ///
 /// `out` 由**调用方**分配（`n` 个 `EbonyKv`），本函数只填 `value`/`value_len`：
@@ -708,7 +763,7 @@ pub unsafe extern "C" fn ebony_cursor_new(
     err: *mut EbonyError,
 ) -> *mut EbonyCursor {
     // SAFETY: 契约由调用方保证（见函数文档）。
-    unsafe { make_cursor(db, lo, lo_len, hi, hi_len, false, err) }
+    unsafe { make_cursor(db, lo, lo_len, hi, hi_len, false, false, err) }
 }
 
 /// 创建游标 v2：在 [`ebony_cursor_new`] 上增加 `reverse`（M3）。
@@ -730,7 +785,32 @@ pub unsafe extern "C" fn ebony_cursor_new_v2(
     err: *mut EbonyError,
 ) -> *mut EbonyCursor {
     // SAFETY: 契约由调用方保证。
-    unsafe { make_cursor(db, lo, lo_len, hi, hi_len, reverse != 0, err) }
+    unsafe { make_cursor(db, lo, lo_len, hi, hi_len, reverse != 0, false, err) }
+}
+
+/// 创建游标 v3：`reverse` + `key_only`（DD-123）。
+///
+/// `key_only != 0` 时游标只产出键：引擎不读 vLog、不复制值体。TTL 行仍会被正确
+/// 过滤（过期键不出现）。**key-only 游标必须用 [`ebony_cursor_next_buf_v2`]
+/// 或 [`ebony_cursor_next_n`] 取数**：v1 帧（`ebony_cursor_next_buf`）无法区分
+/// "没有值"和"空值"，会直接报错。
+///
+/// # Safety
+///
+/// 同 [`ebony_cursor_new`]。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_cursor_new_v3(
+    db: *const EbonyDb,
+    lo: *const u8,
+    lo_len: usize,
+    hi: *const u8,
+    hi_len: usize,
+    reverse: c_int,
+    key_only: c_int,
+    err: *mut EbonyError,
+) -> *mut EbonyCursor {
+    // SAFETY: 契约由调用方保证。
+    unsafe { make_cursor(db, lo, lo_len, hi, hi_len, reverse != 0, key_only != 0, err) }
 }
 
 /// 游标 `new` / `new_v2` 的共同实现。
@@ -745,6 +825,7 @@ unsafe fn make_cursor(
     hi: *const u8,
     hi_len: usize,
     reverse: bool,
+    key_only: bool,
     err: *mut EbonyError,
 ) -> *mut EbonyCursor {
     let r = guard(err, || {
@@ -778,6 +859,7 @@ unsafe fn make_cursor(
             after: None,
             at: None,
             reverse,
+            key_only,
             buf: Vec::new(),
             done: false,
         })))
@@ -868,12 +950,13 @@ pub unsafe extern "C" fn ebony_cursor_next_n(
         let h = unsafe { &*c.db };
         let limit = n.max(1);
         let (rows, has_more) = if c.reverse {
-            h.db.scan_page_rev_with(
+            h.db.scan_page_rev_key_only_with(
                 &c.snapshot,
                 c.lo.as_deref(),
                 c.after.as_deref(),
                 c.hi.as_deref(),
                 limit,
+                c.key_only,
             )?
         } else {
             // seek 的含起点与 `lo` 取较大者（seek 不能把游标带出区间）。
@@ -883,12 +966,13 @@ pub unsafe extern "C" fn ebony_cursor_next_n(
                 (None, Some(l)) => Some(l.clone()),
                 (None, None) => None,
             };
-            h.db.scan_page_with(
+            h.db.scan_page_key_only_with(
                 &c.snapshot,
                 lo_eff.as_deref(),
                 c.after.as_deref(),
                 c.hi.as_deref(),
                 limit,
+                c.key_only,
             )?
         };
         if let Some((k, _)) = rows.last() {
@@ -959,6 +1043,12 @@ pub unsafe extern "C" fn ebony_cursor_next_buf(
         }
         // SAFETY: 调用方契约保证 `cur` 有效。
         let c = unsafe { &mut *cur };
+        if c.key_only {
+            return Err(Error::InvalidOptions(
+                "key-only 游标请用 ebony_cursor_next_buf_v2 / ebony_cursor_next_n（v1 帧无法表达“没有值”）"
+                    .into(),
+            ));
+        }
         if c.done {
             return Ok(());
         }
@@ -989,6 +1079,89 @@ pub unsafe extern "C" fn ebony_cursor_next_buf(
             c.hi.as_deref(),
             limit,
             c.reverse,
+            &mut c.buf,
+            Some(&mut last_key),
+        )?;
+        if count > 0 {
+            c.after = Some(last_key);
+        }
+        if !has_more {
+            c.done = true;
+        }
+        // SAFETY: 调用方契约保证出参可写；缓冲在下次调用前一直有效。
+        unsafe {
+            *out_buf = c.buf.as_mut_ptr();
+            *out_len = c.buf.len();
+            *out_n = count;
+        }
+        Ok(())
+    });
+    match r {
+        Ok(()) => 0,
+        Err(c) => c,
+    }
+}
+
+/// 取下一批（最多 `n` 条），返回 **v2 帧**（DD-122）：
+/// `[u32 n_rows]` + 每行 `[u32 klen][u32 vlen][u64 expires_at][key…][value…]`。
+///
+/// - `expires_at = 0`：该行无 TTL，否则是绝对过期时刻（unix 毫秒）；
+/// - key-only 游标（[`ebony_cursor_new_v3`] / [`ebony_snapshot_cursor_new_v2`]）
+///   下 `vlen = 0`、`expires_at` 仍然有效；
+/// - 缓冲借用语义与 [`ebony_cursor_next_buf`] 相同（游标所有，下次调用前有效）。
+///
+/// # Safety
+///
+/// `cur` 有效（且其 `db` 仍有效）；`out_buf`/`out_len`/`out_n` 可写。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_cursor_next_buf_v2(
+    cur: *mut EbonyCursor,
+    n: usize,
+    out_buf: *mut *mut u8,
+    out_len: *mut usize,
+    out_n: *mut usize,
+    err: *mut EbonyError,
+) -> c_int {
+    let r = guard(err, || {
+        if cur.is_null() {
+            return Err(Error::InvalidOptions("cursor 句柄为 null".into()));
+        }
+        // SAFETY: 调用方契约保证出参可写。
+        unsafe {
+            *out_buf = ptr::null_mut();
+            *out_len = 0;
+            *out_n = 0;
+        }
+        // SAFETY: 调用方契约保证 `cur` 有效。
+        let c = unsafe { &mut *cur };
+        if c.done {
+            return Ok(());
+        }
+        // SAFETY: 游标创建时保证 `db` 有效，且文档要求 cursor 先于 db 释放。
+        let h = unsafe { &*c.db };
+        let limit = n.max(1);
+        let lo_eff: Option<Vec<u8>> = if c.reverse {
+            c.lo.clone()
+        } else {
+            match (&c.at, &c.lo) {
+                (Some(a), Some(l)) => Some(if a > l { a.clone() } else { l.clone() }),
+                (Some(a), None) => Some(a.clone()),
+                (None, Some(l)) => Some(l.clone()),
+                (None, None) => None,
+            }
+        };
+        if c.buf.capacity() == 0 {
+            c.buf = Vec::with_capacity(16 * 1024);
+        }
+        let mut last_key: Vec<u8> = Vec::new();
+        let (count, has_more) = h.db.scan_serialize_v2(
+            &c.snapshot,
+            lo_eff.as_deref(),
+            c.after.as_deref(),
+            c.hi.as_deref(),
+            limit,
+            c.reverse,
+            c.key_only,
             &mut c.buf,
             Some(&mut last_key),
         )?;
@@ -1117,11 +1290,76 @@ pub unsafe extern "C" fn ebony_subscribe(
     ctx: *mut c_void,
     err: *mut EbonyError,
 ) -> *mut EbonySubscription {
+    // SAFETY: 契约由调用方保证。
+    unsafe {
+        make_subscription(
+            db,
+            include_values != 0,
+            buffer,
+            None,
+            cb,
+            ctx,
+            err,
+        )
+    }
+}
+
+/// 带**前缀过滤**的订阅（DD-124）：只投递 key 以 `prefix` 开头的变更。
+///
+/// 过滤在引擎内完成（不在 Go 侧）：一条都没命中的写不会进入队列，因此
+/// [`ebony_subscription_dropped`] 仍然只统计"队列满丢掉的批次"。
+/// `prefix_len == 0` 等价于不过滤。
+///
+/// # Safety
+///
+/// 同 [`ebony_subscribe`]；`prefix` 非空时指向至少 `prefix_len` 个可读字节。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_subscribe_v2(
+    db: *mut EbonyDb,
+    prefix: *const u8,
+    prefix_len: usize,
+    include_values: c_int,
+    buffer: usize,
+    cb: EbonyChangeCb,
+    ctx: *mut c_void,
+    err: *mut EbonyError,
+) -> *mut EbonySubscription {
+    let p = if prefix_len == 0 {
+        None
+    } else if prefix.is_null() {
+        let e = Error::InvalidOptions("prefix 为 null 但 prefix_len > 0".into());
+        write_error(err, e.code().as_i32(), &e.to_string());
+        return ptr::null_mut();
+    } else {
+        // SAFETY: 调用方契约保证可读 `prefix_len` 字节。
+        Some(unsafe { std::slice::from_raw_parts(prefix, prefix_len) })
+    };
+    // SAFETY: 契约由调用方保证。
+    unsafe { make_subscription(db, include_values != 0, buffer, p, cb, ctx, err) }
+}
+
+/// [`ebony_subscribe`] / [`ebony_subscribe_v2`] 的共同实现。
+///
+/// # Safety
+///
+/// `db` 有效；`cb` 可调用；`ctx` 原样回传。
+unsafe fn make_subscription(
+    db: *mut EbonyDb,
+    include_values: bool,
+    buffer: usize,
+    prefix: Option<&[u8]>,
+    cb: EbonyChangeCb,
+    ctx: *mut c_void,
+    err: *mut EbonyError,
+) -> *mut EbonySubscription {
     let r = guard(err, || {
         let cb = cb.ok_or_else(|| Error::InvalidOptions("ebony_subscribe 需要回调函数".into()))?;
         // SAFETY: 调用方契约保证 `db` 有效（null 会被拒绝）。
         let h = unsafe { db_ref(db)? };
-        let sub = Arc::new(h.db.subscribe(buffer, include_values != 0));
+        let sub = Arc::new(match prefix {
+            Some(p) => h.db.subscribe_prefix(buffer, include_values, p),
+            None => h.db.subscribe(buffer, include_values),
+        });
         let stop = Arc::new(AtomicBool::new(false));
         let tsub = Arc::clone(&sub);
         let tstop = Arc::clone(&stop);
@@ -2258,6 +2496,59 @@ pub unsafe extern "C" fn ebony_snapshot_cursor_new(
     hi_len: usize,
     err: *mut EbonyError,
 ) -> *mut EbonyCursor {
+    // SAFETY: 契约由调用方保证。
+    unsafe { make_snapshot_cursor(snap, lo, lo_len, hi, hi_len, false, false, err) }
+}
+
+/// 在快照上建游标 v2：`reverse` + `key_only`（DD-123）。
+///
+/// 反向遍历（`reverse != 0`）按 `[lo, hi)` 降序产出，与 [`ebony_cursor_new_v2`]
+/// 的语义一致；`key_only` 同 [`ebony_cursor_new_v3`]（必须配 v2 帧取数）。
+///
+/// # Safety
+///
+/// 同 [`ebony_snapshot_cursor_new`]。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_snapshot_cursor_new_v2(
+    snap: *const EbonySnapshot,
+    lo: *const u8,
+    lo_len: usize,
+    hi: *const u8,
+    hi_len: usize,
+    reverse: c_int,
+    key_only: c_int,
+    err: *mut EbonyError,
+) -> *mut EbonyCursor {
+    // SAFETY: 契约由调用方保证。
+    unsafe {
+        make_snapshot_cursor(
+            snap,
+            lo,
+            lo_len,
+            hi,
+            hi_len,
+            reverse != 0,
+            key_only != 0,
+            err,
+        )
+    }
+}
+
+/// 快照游标的共同实现。
+///
+/// # Safety
+///
+/// `snap` 有效；`lo`/`hi` 非空时各指向至少 `lo_len`/`hi_len` 个可读字节。
+unsafe fn make_snapshot_cursor(
+    snap: *const EbonySnapshot,
+    lo: *const u8,
+    lo_len: usize,
+    hi: *const u8,
+    hi_len: usize,
+    reverse: bool,
+    key_only: bool,
+    err: *mut EbonyError,
+) -> *mut EbonyCursor {
     let r = guard(err, || {
         if snap.is_null() {
             return Err(Error::InvalidOptions("snapshot 句柄为 null".into()));
@@ -2287,7 +2578,8 @@ pub unsafe extern "C" fn ebony_snapshot_cursor_new(
             hi: hi_v,
             after: None,
             at: None,
-            reverse: false,
+            reverse,
+            key_only,
             buf: Vec::new(),
             done: false,
         })))

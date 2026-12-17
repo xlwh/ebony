@@ -85,7 +85,7 @@ impl AlignedBufPool {
         let class = class_for(len);
         let mut raw = match class {
             Some(c) => {
-                // LOCK-ORDER: L1 buf-pool
+                // LOCK-ORDER: L2 buf-pool
                 let mut bucket = self.free[c].lock().expect("buf_pool 桶锁中毒");
                 match bucket.pop() {
                     Some(buf) if buf.len() >= CLASSES[c] + ALIGN => {
@@ -121,7 +121,7 @@ impl AlignedBufPool {
         let cached = self
             .free
             .iter()
-            // LOCK-ORDER: L1 buf-pool
+            // LOCK-ORDER: L2 buf-pool
             .map(|b| b.lock().expect("buf_pool 桶锁中毒").len() as u64)
             .sum();
         PoolStats {
@@ -202,7 +202,7 @@ impl Drop for AlignedBuf {
         let (Some(class), Some(pool)) = (self.class, self.pool.take()) else {
             return;
         };
-        // LOCK-ORDER: L1 buf-pool
+        // LOCK-ORDER: L2 buf-pool
         let mut bucket = match pool.free[class].lock() {
             Ok(b) => b,
             Err(_) => return, // 锁中毒：放弃归还，内存交给分配器

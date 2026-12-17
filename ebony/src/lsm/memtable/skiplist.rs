@@ -1084,7 +1084,7 @@ mod tests {
             let wlock = Arc::clone(&wlock);
             thread::spawn(move || {
                 for i in 0..2000u64 {
-                    // LOCK-ORDER: L9 test-sink
+                    // LOCK-ORDER: L10 test-sink
                     let _g = wlock.lock().unwrap();
                     put(&list, &format!("k{i:06}"), i, b"v");
                 }

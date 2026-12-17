@@ -317,6 +317,22 @@ int32_t ebony_get(ebony_db_t *db, const uint8_t *key, size_t key_len,
                   ebony_error_t *err);
 
 /*
+ * 单条读取 + 过期时刻。契约同 ebony_get，另外：
+ *
+ *   *out_expires_at  绝对 unix 毫秒（与 ebony_put_ttl 的口径一致）；
+ *                    0 表示该 key **没有 TTL**（永不过期）。
+ *
+ * 未命中（*out_found == 0）或已过期（引擎判定为不存在）时，*out_expires_at
+ * 恒为 0，*out_val 为 NULL。
+ *
+ * 为什么新增符号：ebony_get 的签名不能改（ABI 只增不改）。
+ */
+int32_t ebony_get_with_expiry(ebony_db_t *db, const uint8_t *key, size_t key_len,
+                              uint8_t **out_val, size_t *out_len,
+                              int32_t *out_found, uint64_t *out_expires_at,
+                              ebony_error_t *err);
+
+/*
  * **批量读取（推荐）**：out 由调用方分配 n 个 ebony_kv_t，本函数只填 value
  * 与 value_len（未命中时 value 为 NULL）。key 字段留空（调用方本来就知道键）。
  * 每个非空 value 都要用 ebony_bytes_free 归还。
@@ -367,6 +383,26 @@ int32_t ebony_cursor_next_buf(ebony_cursor_t *cur, size_t n, uint8_t **out_buf,
                               ebony_error_t *err);
 
 /*
+ * 取下一批（最多 n 条），v2 帧格式（**带过期时刻**）。缓冲所有权与生命周期
+ * 同 ebony_cursor_next_buf（借用游标内部缓冲，不要 free）。
+ *
+ * 布局（全部小端）：
+ *     [u32 n_rows]
+ *     ([u32 klen][u32 vlen][u64 expires_at][key…][value…]) × n_rows
+ *
+ *   expires_at  绝对 unix 毫秒；0 表示该行没有 TTL。
+ *   key-only 游标（ebony_cursor_new_v3 / ebony_snapshot_cursor_new_v2 传
+ *   key_only != 0）约定 vlen = 0、无 value 字节，此时 expires_at 仍然有效
+ *   （内联 TTL 行直接解出，vLog TTL 行只多读一次 8 字节前缀）。
+ *
+ * 为什么新增符号：帧格式不兼容（v1 没有 expires_at 字段），而帧是
+ * ebony_cursor_next_buf 的输出契约，不能原地改。
+ */
+int32_t ebony_cursor_next_buf_v2(ebony_cursor_t *cur, size_t n, uint8_t **out_buf,
+                                 size_t *out_len, size_t *out_n,
+                                 ebony_error_t *err);
+
+/*
  * 创建游标（v2：支持反向）。语义同 ebony_cursor_new，另外：
  *
  *   reverse == 0  正向：结果键升序，区间 [lo, hi)，ebony_cursor_seek 定位到
@@ -380,6 +416,25 @@ ebony_cursor_t *ebony_cursor_new_v2(const ebony_db_t *db, const uint8_t *lo,
                                     size_t lo_len, const uint8_t *hi,
                                     size_t hi_len, int32_t reverse,
                                     ebony_error_t *err);
+
+/*
+ * 创建游标（v3：支持反向 + key-only）。语义同 ebony_cursor_new_v2，另外：
+ *
+ *   key_only != 0  **不读 value 体**，只产出键（值列长度恒为 0）。用于
+ *                  "只扫键"的热路径（索引遍历、计数、取上下界），可省掉
+ *                  vLog 读与值拷贝。TTL 行的过期判定仍然生效：内联 TTL 直接
+ *                  解出过期时刻，vLog TTL 只多读 8 字节前缀。
+ *
+ * key-only 游标**必须**用 ebony_cursor_next_buf_v2 取数据（v2 帧带
+ * expires_at）；调用 ebony_cursor_next_buf 会返回 EBONY_ERR_INVALID_OPTIONS。
+ * ebony_cursor_next_n 对 key-only 游标返回空 value。
+ *
+ * 为什么新增符号：ebony_cursor_new_v2 的参数表不能改（ABI 只增不改）。
+ */
+ebony_cursor_t *ebony_cursor_new_v3(const ebony_db_t *db, const uint8_t *lo,
+                                    size_t lo_len, const uint8_t *hi,
+                                    size_t hi_len, int32_t reverse,
+                                    int32_t key_only, ebony_error_t *err);
 
 /*
  * 重新定位游标（M3）。key_len == 0 表示回到起点（清空续扫位置）。
@@ -552,6 +607,24 @@ typedef void (*ebony_change_cb)(void *ctx, const ebony_op_t *ops, size_t n,
 ebony_subscription_t *ebony_subscribe(ebony_db_t *db, int32_t include_values, size_t buffer,
                                       ebony_change_cb cb, void *ctx, ebony_error_t *err);
 
+/*
+ * 订阅变更（v2：多一个键前缀过滤）。语义同 ebony_subscribe，另外：
+ *
+ *   prefix / prefix_len  只投递以 prefix 开头的键；prefix_len == 0（或
+ *                        prefix == NULL 且 len == 0）= 不过滤（等同 v1）。
+ *                        prefix == NULL 且 prefix_len > 0 返回
+ *                        EBONY_ERR_INVALID_OPTIONS。
+ *
+ * 为什么过滤必须下沉到引擎：dropped 是"因队列满被丢弃的批次数"。若在绑定层
+ * 过滤，未命中的条目已经占过队列槽位，dropped 会把不相干的写也算进去，语义
+ * 与 v1 不再可比。引擎内过滤时未命中的批**根本不入队**，dropped 仍是
+ * "与你相关的写丢了".
+ */
+ebony_subscription_t *ebony_subscribe_v2(ebony_db_t *db, const uint8_t *prefix,
+                                         size_t prefix_len, int32_t include_values,
+                                         size_t buffer, ebony_change_cb cb, void *ctx,
+                                         ebony_error_t *err);
+
 /* 因队列满被丢弃的批次数（不是条目数）。 */
 uint64_t ebony_subscription_dropped(ebony_subscription_t *sub);
 
@@ -633,6 +706,19 @@ ebony_cursor_t *ebony_snapshot_cursor_new(const ebony_snapshot_t *snap,
                                           const uint8_t *lo, size_t lo_len,
                                           const uint8_t *hi, size_t hi_len,
                                           ebony_error_t *err);
+
+/*
+ * 在快照上建游标（v2：支持反向 + key-only）。语义同 ebony_cursor_new_v3，
+ * 只是数据源换成快照冻结的版本（销毁同样用 ebony_cursor_free）。
+ *
+ *   snapshot 游标此前只有正向，与 Snapshot.PrefixScan 支持 Reverse 的契约
+ *   不一致（DD 记录见 docs/design）。这里补齐反向，key_only 与反向可组合。
+ */
+ebony_cursor_t *ebony_snapshot_cursor_new_v2(const ebony_snapshot_t *snap,
+                                             const uint8_t *lo, size_t lo_len,
+                                             const uint8_t *hi, size_t hi_len,
+                                             int32_t reverse, int32_t key_only,
+                                             ebony_error_t *err);
 
 /* 归还快照句柄（必须先于 ebony_db_free）。 */
 void ebony_snapshot_free(ebony_snapshot_t *snap);

@@ -180,7 +180,7 @@ mod imp {
             entry: io_uring::squeue::Entry,
             op: &'static str,
         ) -> IoResult<i32> {
-            // LOCK-ORDER: L7 uring
+            // LOCK-ORDER: L8 uring
             let mut ring = match self.ring.lock() {
                 Ok(g) => g,
                 Err(poisoned) => poisoned.into_inner(),

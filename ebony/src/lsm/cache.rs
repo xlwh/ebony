@@ -194,7 +194,7 @@ impl BlockCache {
             return None;
         }
         let key = BlockKey { sst_id, idx };
-        // LOCK-ORDER: L4 block-cache
+        // LOCK-ORDER: L5 block-cache
         let mut sh = self.shard_of(key).lock().expect("block cache 锁中毒");
         if !sh.map.contains_key(&key) {
             self.misses.fetch_add(1, Ordering::Relaxed);
@@ -219,7 +219,7 @@ impl BlockCache {
             return; // 关闭 or 单条超过片容量：不缓存（07 篇 §6）
         }
         let key = BlockKey { sst_id, idx };
-        // LOCK-ORDER: L4 block-cache
+        // LOCK-ORDER: L5 block-cache
         let mut sh = self.shard_of(key).lock().expect("block cache 锁中毒");
         if sh.map.contains_key(&key) {
             return;
@@ -259,7 +259,7 @@ impl BlockCache {
     /// 丢弃某个 SST 的全部缓存块（文件被删除前调用，避免悬空缓存）。
     pub fn drop_sst(&self, sst_id: u64) {
         for shard in &self.shards {
-            // LOCK-ORDER: L4 block-cache
+            // LOCK-ORDER: L5 block-cache
             let mut sh = shard.lock().expect("block cache 锁中毒");
             let victims: Vec<BlockKey> = sh
                 .map
@@ -373,7 +373,7 @@ impl TableCache {
     /// 锁中毒时返回 `Corrupt` 而不是 `unwrap`：读路径上 panic 传播到 FFI 边界是
     /// 不可接受的（见 `docs/ops/lock-order.md` 的变更纪律）。
     fn acquire(&self) -> Result<std::sync::MutexGuard<'_, TableCacheInner>, SstError> {
-        // LOCK-ORDER: L3 table-cache
+        // LOCK-ORDER: L4 table-cache
         let guard = self.inner.lock();
         guard.map_err(|_| SstError::Corrupt("table cache 锁中毒".into()))
     }
