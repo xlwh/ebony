@@ -43,6 +43,7 @@ use crate::types::value_ref::ValueRef;
 use crate::types::version_edit::{CompactionProgress, FileMeta, VersionEdit};
 use std::collections::BinaryHeap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// compaction 错误。
 #[derive(Debug)]
@@ -120,7 +121,8 @@ pub struct CompactHooks<'a> {
 
 /// 执行一次 compaction。
 ///
-/// `next_sst_id` 会被推进（产出文件依次取号）。
+/// `next_sst_id` 会被推进（产出文件依次取号）。DB 内部走共享的原子分配器
+/// （[`run_compaction_filtered`]），这里是"本地递增号"的便捷包装，测试用。
 pub fn run_compaction(
     io: &dyn IoBackend,
     dir: &Path,
@@ -129,25 +131,31 @@ pub fn run_compaction(
     sst_opts: SstWriteOptions,
     target_file_bytes: u64,
 ) -> Result<CompactionOutcome, CompactionError> {
-    run_compaction_filtered(
+    let ids = AtomicU64::new(*next_sst_id);
+    let out = run_compaction_filtered(
         io,
         dir,
         plan,
-        next_sst_id,
+        &ids,
         sst_opts,
         target_file_bytes,
         CompactHooks::default(),
-    )
+    );
+    *next_sst_id = ids.load(Ordering::Relaxed);
+    out
 }
 
 /// 同 [`run_compaction`]，但可以按 user key 过滤（[`CompactHooks`]）。
 ///
 /// 只有 DB 层的范围删除（`drop_range` / `drop_prefix`）与 TTL 回收用它。
+///
+/// `ids` 是**共享**的 SST 号分配器（DD-127）：后台 compaction 与 flush 可以
+/// 并行，各自在取号时才 `fetch_add`，因此无论产出几个文件都不会撞号。
 pub fn run_compaction_filtered(
     io: &dyn IoBackend,
     dir: &Path,
     plan: &Compaction,
-    next_sst_id: &mut u64,
+    ids: &AtomicU64,
     sst_opts: SstWriteOptions,
     target_file_bytes: u64,
     hooks: CompactHooks<'_>,
@@ -382,8 +390,7 @@ pub fn run_compaction_filtered(
             }
         }
         if writer.is_none() {
-            let id = *next_sst_id;
-            *next_sst_id += 1;
+            let id = ids.fetch_add(1, Ordering::Relaxed);
             writer = Some(SstWriter::create(io, dir, id, sst_opts)?);
         }
         let w = writer.as_mut().expect("刚创建");

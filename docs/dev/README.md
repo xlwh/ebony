@@ -229,7 +229,7 @@ fn write_staged<T, F>(&self, f: F) -> Result<T, Error> {
 | `EBONY_TEST_SEED` | 让随机化套件在不同轮次跑不同数据（flaky 筛查靠它） |
 | `ebony-inspect verify <dir>` | 10 项一致性检查，退出码 0/1/2 |
 | `ebony-inspect manifest\|segments\|sst` | 看编辑序列、段垃圾率、单文件块级详情 |
-| `db.metrics()` / `render_prometheus()` | 13 counter + 6 gauge，含 `compaction_write_amp()` 等派生量 |
+| `db.metrics()` / `render_prometheus()` | 21 counter + 7 gauge，含 `compaction_write_amp()` 等派生量 |
 | `db.block_cache_hit_ratio()` | 低于 80% 说明缓存不够或访问太随机 |
 | `examples/profile_*.rs` | 分段剖析点查 / vLog 取值 / 工作集，复现 bench 里的数字 |
 | `db.stats()` / C ABI `ebony_stats` | 层级文件数、SST/vLog 字节、seqno，排"数据在 L0 堆着" |

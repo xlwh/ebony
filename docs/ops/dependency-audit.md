@@ -41,7 +41,7 @@
 |---|---|
 | `bytes` | 12 篇 §2.1 要求零拷贝 `Bytes`，但 v1 已用 `Vec<u8>` 落地并登记为取舍（DD-045）。引入 `bytes` 会把 `ValueRef`/SST 全链路改成引用计数切片，收益（一次 memcpy）小于改动面 |
 | `parking_lot` | 本引擎主路径单线程，锁只在缓存/缓冲池的极短临界区；标准库 `Mutex` 足够，且不引入额外 unsafe |
-| `crossbeam` | 无跨线程通道（无后台线程，DD-032） |
+| `crossbeam` | 不需要跨线程通道：后台 compaction worker（DD-127）用 `Mutex` + `Condvar` + 原子标志位，标准库够用 |
 | `serde` / `bincode` | 磁盘格式是手写的定长/变长编码（01 篇），需要**逐字节可控**与 CRC 覆盖域精确，序列化框架反而添乱 |
 | `log` / `tracing` | 引擎不持有 logger（DD-063），只提供结构化渲染 + 限流器，输出目标交给调用方 |
 | `rand` | 仅测试需要随机（skiplist 高度、差分测试），用 `AtomicU64` 自增做种子足够，避免依赖 |

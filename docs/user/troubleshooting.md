@@ -189,7 +189,7 @@ let m = db.metrics();
 println!("{}", m.render_prometheus());  // 直接喂给 Prometheus
 ```
 
-13 个 counter + 6 个 gauge。**最该盯的四个**：
+21 个 counter + 7 个 gauge。**最该盯的四个**：
 
 | 指标 | 阈值建议 | 含义 |
 |---|---|---|

@@ -42,19 +42,22 @@ fn churn(db: &mut DB) {
     }
 }
 
-/// P2 的 compaction 在**写路径上同步执行**（DD-032），因此走 `IoClass::Foreground`，
+/// 写路径上的**同步** compaction（L0 到 Stop 水位时的兜底）走 `IoClass::Foreground`，
 /// 不占用 `compactor_share` 份额。
 ///
 /// 这不是"少接一个闸门"，而是修一个秒级尖刺：一次 655MB 的 L0→L1 之后，防饿死回退
 /// 又把 L1 的 13 个文件逐个 trivial move 到 L2，每次都要向 compaction 份额申请 32MB；
 /// 份额被上一次超大输入记成深负后，`acquire_blocking` 每次最多睡到 3.7s —— 而这段睡眠
 /// 就在用户 `put` 的调用栈上（4KB 单键写只有 1.7k ops/s 的主因）。
-/// P4 有后台线程后，限速应回到 `IoClass::Compaction`。
+/// 常态压缩已交给后台 worker（DD-127，走 `IoClass::Compaction`），所以这里关掉后台
+/// 线程，只留写路径兜底这一条路，断言才对准 DD-032 的口径。
 #[test]
 fn compaction_does_not_consume_background_budget() {
     let d = TempDir::new("comp");
     // 08 篇的最小合法限速是 8MB/s
-    let mut db = DB::open(opts(d.path(), 8 * 1024 * 1024)).unwrap();
+    let mut o = opts(d.path(), 8 * 1024 * 1024);
+    o.background_compaction = false;
+    let mut db = DB::open(o).unwrap();
     churn(&mut db);
 
     let (throttled, gc_granted, comp_granted) = db.io_throttle_stats();

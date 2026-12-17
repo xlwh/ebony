@@ -253,7 +253,7 @@ ONLY_SURVEY=1 OUT=... N=100000 REPS=3 ./run.sh          # 只跑 survey + 功能
 3. ~~若 4KB 是主场景，把 `vlog_enabled` 设为默认~~ → 已改为默认开，见 §10.3；
 4. 排期 P2 最大缺口：SSI 事务 + 时间点读；
 5. ~~从 §10 剩下的短板里挑：后台 compaction 线程（消掉同步尖刺）、100B 组提交、scan 零拷贝迭代器~~ → 前三项里除"后台 compaction 线程"外都已处理：100B 组提交用数据否决（§11.2），scan 零拷贝迭代器已上线（§11.3），`multiget` 句柄复用（§11.4），`drop_range` 只重写受影响区间（§11.5）；
-6. 现在最值钱的三件事：① P4 后台 compaction 线程（4KB 单键写还剩同步尖刺，§10.1）；② 4KB 命中点查的访存墙（§4.2，要动 value 放置或索引结构）；③ `multiget`/`scan` 的块解析分配（§11.4，要改块格式成借用视图）。
+6. 现在最值钱的三件事：① P4 后台 compaction 线程（4KB 单键写还剩同步尖刺，§10.1；**DD-127 已落地**）；② 4KB 命中点查的访存墙（§4.2，要动 value 放置或索引结构）；③ `multiget`/`scan` 的块解析分配（§11.4，要改块格式成借用视图）。
 
 ## 10. 随后的一轮优化与复测（同日夜间）
 
@@ -274,7 +274,8 @@ ONLY_SURVEY=1 OUT=... N=100000 REPS=3 ./run.sh          # 只跑 survey + 功能
 | 本地 `ns_put`（1 万单键，4KB） | 1,515 | 9,060–10,444 |
 | 远端 `ns_put`（同上） | 1,721 | 9,264 |
 
-仍不到 10 万级：剩下的就是那一次同步 compaction 本身，要等 P4 后台 compaction 线程。
+仍不到 10 万级：剩下的就是那一次同步 compaction 本身，要等 P4 后台 compaction 线程
+（DD-127 已落地：这一步移到后台 worker，写者只在 Stop 水位等）。
 
 ### 10.2 内存模式写（`mem_write`）
 
@@ -926,7 +927,8 @@ memtable、group commit、range tombstone 三项仍未做（§14.6 逐项说明�
   崩溃恢复边界、`Drop` 语义都要重写，收益/风险比不如本轮读路径。
 
   > 后续：DD-125 已把 flush 的 SST 落盘与 compaction 重写移到 `core` 写锁**之外**，
-  > 读不再等待（证据见 §16.1）。后台线程仍未做，剩下的收益只是"下一次写不被 flush 拖慢"。
+  > 读不再等待（证据见 §16.1）。DD-127 已把 **compaction** 交给后台 worker；
+  > flush 仍在这个写线程上，剩下的收益只是"下一次写不被 flush 拖慢"。
 - **③ 并发 group commit**。现在 `sync_writes=true` 时每次 ack 自己 fsync，4 线程不合并
   （100B `write_sync` 2.05k ops/s，bbolt 1.75k / badger 2.58k）。要做就得让写锁内让出 CPU
   （condvar + 提交队列），与"单写者串行"的简单模型正面冲突。
@@ -1027,3 +1029,38 @@ memodb 接入评审提出的四个缺口，逐个落到引擎侧（ABI 只增不
 - `cargo clippy -p ebony --all-targets`：0 warning。
 - `bindings/go`：`go vet ./...` / `go test ./...` 全绿。
 - 锁序新增 L1 `db-write-mu`，`docs/ops/lock-order.md` 与 `api_contract.rs` 的扫描用例同步。
+
+## 17. 第七轮：后台 compaction（DD-127）
+
+DD-125 把 SST IO 移出了 `core` 写锁，但 compaction 的**触发点**仍在写路径：
+L0 越过 soft 水位时，撞上的那一批写要把整轮 compaction 跑完才返回。本轮把
+soft 水位以上的积压交给单个后台 worker（`ebony-compaction`），写者只在 L0
+触及 Stop 水位时才等它。
+
+### 17.1 写路径 A/B（同一台机器，baseline = 本轮改动前的 HEAD 构建）
+
+`bench-compare --scale-mb 100 --duration-s 10`，W4（70% 写 / 20% 读 / 10% 删，
+8 线程，vLog 小值），各跑两次：
+
+| 版本 | W4 ops/s（两次） |
+|---|---|
+| baseline（HEAD） | 132,742 / 133,174 |
+| DD-127 | 131,549 / 131,726 |
+
+差 **−0.9% ~ −1.1%**（在两次运行的离散度内）。W1 顺序灌入（100MB，459 个大 key）
+连跑 5 次：baseline 1,080–1,115 MB/s，DD-127 1,105–1,169 MB/s，同样在噪声内。
+
+**没有 >5% 的确定性回退。** 后台 worker 在 W4 期间确实并行压 L0，代价是抢
+一个核的 CPU 与 `Compaction` IO 配额（`try_acquire` 拿不到就停一轮，不持锁睡）；
+收益是四次 W4 全程 `stall_slow = 0`、`stall_stop = 0`，且最早一次 5s 跑
+（`--duration-s 5`）中同轮 W5 的收尾垃圾率（baseline 0.743 → DD-127 0.293）与
+`space_amp`（3.879 → 1.413）明显更低 —— 压缩不再等"下一次写"来触发。
+
+### 17.2 校验
+
+- `cargo test -p ebony --all-targets --features fault-inject`：全绿（新增
+  `background_compaction.rs` 6 条）。
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings`：0 warning。
+- `bash scripts/flaky-check.sh 20 1`：20 轮 × 5 套件全绿（466s），零 flaky。
+- `scripts/build-capi.sh && scripts/test-bindings.sh`、`scripts/check-module-deps.sh`、
+  `scripts/verify-milestones.sh` 全绿。

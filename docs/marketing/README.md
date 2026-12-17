@@ -31,8 +31,8 @@
 写路径拆成 `prepare（短锁）→ run（锁外 IO）→ commit（短锁）`。回归守卫
 `concurrency.rs::slow_flush_does_not_block_reads` 给 SST `rename` 注入 150ms
 延迟，窗口内点查最坏延迟仍 **< 50ms**；把落盘放回写锁里，最坏延迟立刻 ≥150ms。
-代价：flush / compaction 仍在调用方的写线程上执行（无后台线程），
-大 compaction 会让**下一次写**变慢，但不会拖住读。
+代价：flush 仍在调用方的写线程上执行；compaction 由后台 worker 接手（DD-127），
+写者只在 L0 触及 Stop 水位时才等它 —— 大 compaction 不会再让**下一次写**变慢。
 
 **③ 读路径是 mmap + 块级惰性解码 + 复用缓冲。**
 SST 整文件 mmap，块内只解需要的 entry；`get_into` / `scan_visit` 复用调用方缓冲。

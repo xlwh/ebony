@@ -83,7 +83,13 @@ fn dir_backup_and_restore_roundtrip() {
         backups.join(name)
     };
     {
-        let db = DB::open(Options::new(&backup_db)).unwrap();
+        // 备份目录是**某一时刻的快照**：`BACKUP-MANIFEST` 记录的文件长度与 crc
+        // 只对那一刻成立。以可写方式打开它会触发 compaction（DD-127 的 worker），
+        // MANIFEST 随之增长，后面的 `restore_from_dir` 自然判定"备份已损坏"。
+        // 所以这里用只读方式验证"备份产物可直接打开"。
+        let mut o = Options::new(&backup_db);
+        o.read_only = true;
+        let db = DB::open(o).unwrap();
         verify_all(&db, n);
         assert_eq!(db.get(b"key-000000").unwrap(), Some(value_of(0)));
     }

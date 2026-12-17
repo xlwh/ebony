@@ -225,6 +225,16 @@ o.vlog_enabled = false;             // 小内存下别开，省一次随机读�
 毫秒级以下的操作持 `core` 写锁；flush 的 SST 落盘与 compaction 的重写在
 `core` 写锁**之外**执行（`write_mu` 仍持有，所以写者之间依旧串行）。
 
+compaction 本身由引擎的后台 worker 执行（DD-127）：
+
+- worker **不取** `write_mu`，所以写者可以在持写锁时等它做完（`db.flush()` 就是这么做的）；
+- worker 每轮持 `compact_mu`（与手动维护操作互斥），只在 prepare / commit 的
+  短临界区取 `core` 写锁，重写期间不持任何 `DB` 锁；
+- 写者只在 L0 触及 **Stop** 水位时才等 compaction 收尾 —— soft 水位以上的积压
+  全在后台消化，不会摊到某一次 `put` 上；
+- 需要确定性（故障注入、层次断言）时把 `background_compaction` 设为 `false`，
+  退回"只在 Stop 水位由写者同步压"。
+
 所以：
 
 - **多线程读没问题**，把 `DB` 放进 `Arc` 即可；

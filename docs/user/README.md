@@ -104,7 +104,8 @@ db.close()?;
 | `inline_max_bytes` | 512 | 不超过该长度的 value 内联进 LSM，超过走 vLog |
 | `vlog_enabled` | `true` | 按值大小自动分离：> `inline_max_bytes` 的 value 走 vLog（见 §3） |
 | `target_file_bytes` | 32MB | 输出文件目标大小，超过在 key 边界切分 |
-| `compaction_enabled` | `true` | 是否在写路径上同步触发 compaction（DD-032） |
+| `compaction_enabled` | `true` | 是否允许 compaction（DD-032）：`false` 时不做任何重写，L0 到 Stop 水位就**拒绝写入**并报错 |
+| `background_compaction` | `true` | L0 到 soft 水位后交给后台 worker（DD-127）；`false` 退回"只在 Stop 水位由写者同步压"。需要确定性的故障注入测试可关掉 |
 | `table_cache_open_files` | 1024 | table cache 的 fd 上限（DD-016） |
 | `resident_max_level` | 2 | 该层及更浅层的 reader 常驻不淘汰 |
 | `io_rate_limit_bytes_per_sec` | 256MB/s | 后台 IO 带宽上限，0 = 不限速 |
@@ -296,7 +297,7 @@ let m = db.metrics();
 println!("{}", m.render_prometheus()); // Prometheus 文本格式
 ```
 
-13 个 counter + 6 个 gauge，含 `compaction_write_amp()` 等派生量。
+21 个 counter + 7 个 gauge，含 `compaction_write_amp()` 等派生量。
 关键指标：写放大（`sst_bytes_written / user_bytes_written`）、stall 次数、
 vLog 活/垃圾字节。
 
@@ -320,7 +321,7 @@ for s in ebony::cost::suggest(&opts, &report) {
 | 单写者 | **读可并发、写要串行**：`DB` 用一把独立写锁（`write_mu`）串行化写者，`get`/`scan` 等只碰读锁，**多线程读没问题**；多线程写请由调用方串行化。详见 [`tuning.md`](tuning.md) §6 与 DD-125 |
 | 读不被写阻塞 | flush 的 SST 落盘、compaction 的重写都在 `core` 写锁**之外**执行，读者只在"提交 bookkeeping"的短临界区等待（DD-125）。大批次写入不会把读延迟拖到秒级 |
 | 单 flusher | 同一时刻只有一个 memtable 在 flush（DD-015 的新鲜度模型依赖它） |
-| 无后台线程 | flush / compaction 仍在**调用方的写线程**上执行（已不阻塞读者），大 compaction 会让下一次写变慢 |
+| 一个压缩 worker | compaction 由引擎自己的 `ebony-compaction` 线程做（DD-127）；flush 仍在**调用方的写线程**上执行。`db.flush()` 会等后台把积压压完才返回，所以它的语义仍是"返回即落盘、L0 已处理" |
 | TTL | 支持逐条 TTL（`put_with_ttl` / `expire_at`，DD-095）：过期条目读时不可见、compaction 回收。**没有**"整库/整层过期策略"，日志型负载仍可配合 `Fifo` 层 |
 | io_uring | Linux 专属；初始化失败自动降级 `pread`/`pwrite`（08 篇 §3），用 `cargo run -p ebony-io --features io-uring --example backend` 查看实际生效后端 |
 | 无事务 | 只保证单批 `write` 的原子可见性（WAL 一条记录），没有跨批事务、没有 SSI 回滚 |

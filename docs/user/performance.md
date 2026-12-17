@@ -276,7 +276,7 @@ ebony 是同口径下最快的（496 µs 里 480 µs 是 fsync，引擎自身 ~1
 
 | 改动 | 口径 | 改前 | 改后 | 说明 |
 |---|---|---|---|---|
-| 同步 compaction 尖刺修复 | 4KB `ns_put`（单键写） | 1,721 | **9,612** | 5.6×；剩下的是一次 1.27 s 的 L0→L1 摊薄，等后台 compaction 线程 |
+| 同步 compaction 尖刺修复 | 4KB `ns_put`（单键写） | 1,721 | **9,612** | 5.6×；剩下的是一次 1.27 s 的 L0→L1 摊薄，当时只能等下一次写在调用栈上压（DD-127 之后交给后台 worker；这一格的两个数字仍是同步时代的） |
 | 内存模式写路径 | 4KB `mem_write` | 94,587 | **244,059** | 2.6×；WAL 长度预估 + 去中转拷贝 + MemIo 纯追加 |
 | `drop_range` 只重写受影响区间 | 4KB `drop_range` | 11,244 | **13,641** | +21%；整文件覆盖的场景从"读+写数百 MB"降到"一次 manifest 提交"（用例断言 0 重写） |
 | scan 零拷贝迭代器 | `reverse_scan` / `ns_scan` / `mem_scan` | — | **+11% / +33% / +17%** | 同机 paired A/B；取消每行 `to_vec` 与克隆 |
@@ -351,9 +351,10 @@ ebony 是同口径下最快的（496 µs 里 480 µs 是 fsync，引擎自身 ~1
 | `drop_range` 区间删除 | 整文件读出来、逐键过滤、再写回去 | 整文件只 append 一条 `DelFile` 并删文件 |
 | 内存模式写 | 每次写都按 memtable 上限预估 WAL 长度、过一次中转 `Vec` | 按实际键值长度、直接追加到 `MemIo` |
 
-**还没消掉的（下一批的靶子）**：① 同步 compaction 尖刺（4KB 单键写仍是 9.6k ops/s，
-要 P4 后台 compaction 线程）；② 4KB 命中点查的访存墙（§4.2，要动 value 放置或索引结构）；
-③ 块解析与逐行分配（`Block::parse_assuming_valid` + 每行 `Vec<u8>`，要改块格式成借用视图）。
+**还没消掉的（下一批的靶子）**：① 4KB 命中点查的访存墙（§4.2，要动 value 放置或索引结构）；
+② 块解析与逐行分配（`Block::parse_assuming_valid` + 每行 `Vec<u8>`，要改块格式成借用视图）。
+（原来的"① 同步 compaction 尖刺"已由 DD-127 的后台 worker 处理：写者只在 L0 触及
+Stop 水位时才等 compaction。）
 
 ---
 

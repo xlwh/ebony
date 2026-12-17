@@ -2,20 +2,28 @@
 
 ## 并发模型（M0 多语言改造后）
 
-`DB` 是**读侧并发 + 写侧单写者**，且写者有两把锁（DD-125）：
+`DB` 是**读侧并发 + 写侧单写者**，且写者有两把锁（DD-125），另有后台 compaction
+worker（DD-127）：
 
 ```text
-DB { core: RwLock<Core>, dir: PathBuf, write_mu: Mutex<()> }
+DB { bg: Option<Worker>,
+     core: Arc<RwLock<Core>>, dir: PathBuf, write_mu: Mutex<()>, compact_mu: Arc<Mutex<()>> }
      ├── 读（get / multi_get / scan / scan_range / 各类统计）→ core.read()  ⇒ 多读并发
-     └── 写（put / delete / write / flush / compact_range / gc_once）
-           → write_mu.lock() 串行化写者
-           → core.write() 只在"追加 WAL + 写 memtable + 提交 bookkeeping"短持
-           → flush / compaction 的 SST 落盘与重写在两段短锁**之间**执行
+     ├── 写（put / delete / write / flush / compact_range / gc_once）
+     │     → write_mu.lock() 串行化写者
+     │     → core.write() 只在"追加 WAL + 写 memtable + 提交 bookkeeping"短持
+     │     → flush / compaction 的 SST 落盘与重写在两段短锁**之间**执行
+     └── 后台 worker（ebony-compaction 线程）
+           → 不取 write_mu（写者可以持 write_mu 等它做完）
+           → 每轮持 compact_mu → 短持 core.write()（prepare / commit）→ 锁外 compact_run
 ```
 
 `write_mu` 存在的唯一目的：把 flush / compaction 的长 IO 移出 `core` 写锁，
 让读者只在毫秒级以下的短临界区里等待。它**不影响**读路径，因此读路径永远只碰
-`core` 读锁。
+`core` 读锁。`compact_mu` 存在的唯一目的：**版本只能有一个推进者** —— 后台
+worker 与手动维护（`compact_range` / `drop_range` / `drop_prefix` / `backup_to*` /
+`recount_vlog` / `gc_once` / 显式 `flush` 的同步兜底）若交叉提交，会拿着 prepare
+时的过期计划重复删文件。
 
 **为什么不用一把全局 `Mutex`**：那会把读也串起来，`scan` 持锁期间所有读阻塞。
 `ebony/tests/concurrency.rs::long_scan_does_not_block_point_reads` 就是这条的守卫
@@ -39,6 +47,8 @@ DB { core: RwLock<Core>, dir: PathBuf, write_mu: Mutex<()> }
 | L0 | `faulty-config` | `ebony/src/io/faulty.rs` | 故障注入配置/文件表（仅测试构建启用） |
 | L1 | `db-write-mu` | `ebony/src/db.rs` | `DB` 的写者串行锁（DD-125）；持它做 staged flush / compaction，内部只短暂取 L3 `db-core` |
 | L2 | `buf-pool` | `ebony/src/io/buf_pool.rs` | 对齐缓冲池的分桶空闲表 |
+| L2 | `db-compact-mu` | `ebony/src/db.rs` | compaction 串行化（DD-127）：后台 worker 一整轮与手动维护操作互斥。与 `bg-state`、`buf-pool` 同层但**互不嵌套** |
+| L2 | `bg-state` | `ebony/src/db.rs` | 后台 worker 的标志位 + 条件等待（DD-127）。只在等待/唤醒的瞬间持有，**不持它做 IO、不持它取 `db-compact-mu`** |
 | L3 | `db-core` | `ebony/src/db.rs` | `DB` 的 `RwLock<Core>`（写锁串行、读锁共享） |
 | L4 | `table-cache` | `ebony/src/lsm/cache.rs` | `TableCache` 的句柄 LRU（内部 `Mutex`） |
 | L5 | `block-cache` | `ebony/src/lsm/cache.rs` | `BlockCache` 的分片 LRU |
@@ -51,8 +61,13 @@ DB { core: RwLock<Core>, dir: PathBuf, write_mu: Mutex<()> }
 嵌套关系（低 → 高）：`db-write-mu` → `db-core` → `table-cache` → `block-cache`；
 `db-core` → `vlog-read`；`db-core` → `rate-limit`；`db-core` → `watch`
 （订阅投递只做非阻塞入队；注册表与队列同级，且不反向获取 `db-core`）。
+跨函数的固定顺序是 `db-write-mu` → `db-compact-mu` → `db-core`：手动维护先取
+写者锁、再取 compaction 锁、最后短持 `db-core`；后台 worker 只走后两段（它从不取
+`db-write-mu`），因此写者持 `db-write-mu` 等 worker 不会形成环。
 `buf-pool`（L2）只在 `db-core` 内部被获取，`db-write-mu` 持锁期间允许经
-`db-core` 间接取到它。
+`db-core` 间接取到它。三个 L2 锁（`buf-pool` / `db-compact-mu` / `bg-state`）
+彼此**不嵌套**：worker 读 `pending` 用原子量而不是 `bg-state` 锁，正是为了让
+它在持 `db-compact-mu` 时不必再取同层锁。
 
 ## 临界区纪律
 

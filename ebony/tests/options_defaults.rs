@@ -47,6 +47,10 @@ fn defaults_match_design_table() {
     );
     assert_eq!(o.target_file_bytes, 32 * MB);
     assert!(o.compaction_enabled);
+    assert!(
+        o.background_compaction,
+        "background_compaction 默认开（DD-127）：soft 水位以上交给后台 worker"
+    );
     assert_eq!(o.table_cache_open_files, 1024);
     assert_eq!(o.resident_max_level, 2);
     assert_eq!(o.vlog_segment_bytes, 512 * MB);

@@ -6,10 +6,10 @@
 //! |---|---|
 //! | put / delete / get / scan / flush | ✅ 可用 |
 //! | WAL + 崩溃恢复 | ✅ 可用（C3 语义已验证） |
-//! | L0 → L1+ compaction | ✅ 可用（写路径上同步触发，后台线程仍未落地） |
+//! | L0 → L1+ compaction | ✅ 可用（DD-127：soft 水位以上由后台 worker 接手，写路径只在 Stop 水位兜底） |
 //! | vLog（大 value 分离） | ✅ 可用，**默认开**（> `inline_max_bytes` 自动分离） |
 //! | 读写解耦 | ✅ 可用（DD-125：`write_mu` 串行化写者，flush / compaction 的 SST IO 在 `core` 写锁之外） |
-//! | 后台线程 | ❌ 未落地；flush / compaction 仍在**写线程**上同步跑（但已不阻塞读者） |
+//! | 后台线程 | ✅ 可用（DD-127：单个 `ebony-compaction` worker；flush 仍在写线程上，但已不阻塞读者） |
 //!
 //! # 读路径（07 篇 §4 的最小实现）
 //!
@@ -30,6 +30,10 @@
 //! **读写不互相阻塞**（DD-125）：写入口持 `write_mu` 串行化写者，`core` 写锁只在
 //! "追加 WAL + 写 memtable + 提交 bookkeeping" 内短持；flush 的 SST 落盘与
 //! compaction 的重写在释放 `core` 写锁之后执行，读者只在毫秒级以下的短临界区等待。
+//!
+//! **compaction 有独立线程**（DD-127）：soft 水位以上的积压由 `ebony-compaction`
+//! worker 消化（单次唤醒最多 64 轮，请求合并），写者只在 L0 触及 Stop 水位时才等它。
+//!
 //! 读路径因此是 `mem → imm（新→旧）→ L0`。
 
 use crate::io::{
@@ -56,7 +60,7 @@ use crate::vlog::gc::{GcOptions, GcOutcome};
 use crate::vlog::stats::VlogStats;
 use crate::vlog::{VlogError, VlogReader, VlogWriter};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, RwLock};
 
 /// 扫描结果的一行：`(key, value)`。
@@ -296,6 +300,15 @@ pub struct Options {
     pub target_file_bytes: u64,
     /// 是否在写路径上触发 compaction（DD-032）。
     pub compaction_enabled: bool,
+    /// 后台 compaction（DD-127，**默认开**）：L0 到 soft 水位后由引擎自己的
+    /// worker 线程接手，写者不再为一次 compaction 的落盘时长买单。
+    ///
+    /// 关掉它（`false`）就退回"写路径同步 compaction"：只有 L0 到达 **Stop**
+    /// 水位时写者才会在 `relieve` 里压缩，那一次写会明显变慢。需要确定性
+    /// （故障注入、层次断言）的测试可以关掉它。
+    ///
+    /// 注意：`compaction_enabled=false` 时本开关无意义；只读库不启线程。
+    pub background_compaction: bool,
     /// table cache 的 fd 上限（DD-016）。
     pub table_cache_open_files: usize,
     /// memtable 的分配上限（**故障演练用**，默认 `None` = 不限制）。
@@ -361,8 +374,8 @@ pub struct Options {
     pub lock_timeout: std::time::Duration,
     /// [`DB::drop_range`] 单次允许重写的字节上限（DD-096，默认 8GB）。
     ///
-    /// 超限返回 [`Error::Stalled`] 而不是"慢慢来做"——单写者 + 无后台线程的
-    /// 结构下，一次大区间删除会长时间阻塞写路径，必须由调用方分批。
+    /// 超限返回 [`Error::Stalled`] 而不是"慢慢来做"——它会长时间占用写者锁与
+    /// compaction 串行锁，必须由调用方分批。
     /// `0` = 不限制。
     pub drop_range_max_bytes: u64,
     /// 毫秒时钟注入点（DD-095）：`None` = 系统时钟。可在测试里注入假时钟。
@@ -434,6 +447,7 @@ impl Options {
             levels: LevelOptions::default(),
             target_file_bytes: 32 * 1024 * 1024,
             compaction_enabled: true,
+            background_compaction: true,
             arena_limit_bytes: None,
             table_cache_open_files: 1024,
             block_cache_bytes: 2 * 1024 * 1024 * 1024,
@@ -793,6 +807,14 @@ struct Core {
     /// 当前版本。用 `Arc` 持有以便**读者拿快照**：写者用 `Arc::make_mut`
     /// 做 COW（无读者持有时原地改，有读者时克隆一份再改）。
     version: Arc<Version>,
+    /// SST 号分配器（DD-127）。
+    ///
+    /// 为什么不能继续用 `version.next_sst_id`：后台 compaction 与 flush 现在
+    /// **可以并行**（一个在 worker 线程、一个在写线程），两边都在 `prepare`
+    /// 阶段取号、到 `commit` 才写回版本 —— 前者会拿到同一个号，输出文件互相覆盖。
+    /// 用原子分配器在 `prepare` 时就**真正占号**，`version.next_sst_id` 只由
+    /// `VersionEdit::AddFile` 在提交时取 max，两者单调一致。
+    sst_ids: Arc<AtomicU64>,
     manifest: Manifest,
     /// 当前 memtable。用 `Arc` 持有以便**扫描快照**能保住旧 memtable 的身份：
     /// flush 会换成新的 `Arc`，而正在进行的游标仍持有旧的 —— 因此
@@ -889,7 +911,9 @@ struct FlushTask {
 /// 在锁外消费。
 struct CompactTask {
     plan: Compaction,
-    next_id: u64,
+    /// SST 号分配器（DD-127）：输出可能不止一个，所以持分配器而不是单个号 ——
+    /// 与并行的 flush 共用同一把原子分配器，永不撞号。
+    ids: Arc<AtomicU64>,
     wopts: SstWriteOptions,
     io: Arc<dyn IoBackend>,
     dir: PathBuf,
@@ -1112,10 +1136,13 @@ impl Core {
         let mut vlog_reader = VlogReader::new(Arc::clone(&io), &opts.dir);
         vlog_reader.set_verified_capacity(opts.vlog_verify_entries);
         let read_only = opts.read_only;
+        // 先从版本取号起点，再把 `version` 移进 `Core`
+        let sst_ids = Arc::new(AtomicU64::new(version.next_sst_id));
         let mut db = Core {
             io,
             opts,
             version: Arc::new(version),
+            sst_ids,
             manifest,
             mem: Arc::new(mem),
             imm: Vec::new(),
@@ -1798,8 +1825,8 @@ impl Core {
     ///
     /// 单次调用会重写**整个相交文件**（而不是只删区间内的字节），因此可能
     /// 触达远超区间本身的数据量。超过 `drop_range_max_bytes` 时返回
-    /// [`Error::Stalled`]，调用方应分批删除（单写者 + 无后台线程，没有
-    /// "慢慢在后台做"这个选项）。
+    /// [`Error::Stalled`]，调用方应分批删除（它会长时间占用写者锁与
+    /// compaction 串行锁，没有"慢慢在后台做"这个选项）。
     ///
     /// # 崩溃语义
     ///
@@ -2813,8 +2840,9 @@ impl Core {
                 }
             }
         }
-        // 写路径上同步 compaction（DD-032：P2 无后台线程）。
-        self.maybe_compact()?;
+        // 只落 memtable，**不**在这里 compaction（DD-127）：L0 的整理归 DB 层
+        // ——有后台 worker 就交给它，没有就由 `DB::flush` / `relieve` 同步兜底。
+        // 维护路径（compact_range / drop_range / backup / close）各自决定要不要压。
         Ok(())
     }
 
@@ -2850,7 +2878,9 @@ impl Core {
         // 违反 11 篇 §4「契约内可丢，但绝不出现错值或无法启动」。
         // 无新数据时 `sync` 是空操作，代价可忽略。
         self.vlog_writer.sync()?;
-        let sst_id = self.version.next_sst_id;
+        // 号在 prepare 就**真正占用**：后台 compaction 可能同时在跑，两边都读
+        // `version.next_sst_id` 会撞号（DD-127）。
+        let sst_id = self.alloc_sst_id();
         let (comp, comp_level) = self.opts.compression_for(0);
         let wopts = SstWriteOptions {
             block_bytes: self.opts.block_bytes,
@@ -3010,30 +3040,21 @@ impl Core {
         }
     }
 
-    /// 反复 compaction 直到 picker 不再返回计划（**全程持写锁**，维护路径用）。
-    ///
-    /// 写路径的门面走 `compact_prepare → 锁外 compact_run → compact_commit`
-    /// （DD-125），不经过这里：维护操作（`compact_range` 等）本就持整把写锁且
-    /// 自身是重 IO，把长 IO 挪到锁外收益不大。
-    fn maybe_compact(&mut self) -> Result<(), Error> {
-        let mut rounds = 0usize;
-        while let Some(task) = self.compact_prepare()? {
-            rounds += 1;
-            if rounds > 100 {
-                // 防御：配置异常导致分数恒 >=1 时不至于卡死写路径。
-                break;
-            }
-            let outcome = Self::compact_run(&task)?;
-            self.compact_commit(&task.plan, outcome)?;
-        }
-        Ok(())
-    }
-
     /// 选一个 compaction 计划并备好锁外执行所需的全部输入（**写锁内**）。
     ///
-    /// 限速配额在这里申请：`IoClass::Foreground` 在前台**立即放行**（I5），
-    /// 绝不睡；真正的 compaction IO 在锁外跑。
+    /// 限速配额在这里申请：前台用 `IoClass::Foreground`（**立即放行**，I5），
+    /// 后台 worker 用 [`Self::compact_prepare_background`] 走非阻塞的 `Compaction`
+    /// 配额 —— 后台若在**持写锁**时睡等配额，读者/写者都会被拖住。
     fn compact_prepare(&mut self) -> Result<Option<CompactTask>, Error> {
+        self.compact_prepare_inner(false)
+    }
+
+    /// 后台 worker 用的版本（DD-127）：配额拿不到就本轮放弃，交给下一次唤醒重试。
+    fn compact_prepare_background(&mut self) -> Result<Option<CompactTask>, Error> {
+        self.compact_prepare_inner(true)
+    }
+
+    fn compact_prepare_inner(&mut self, background: bool) -> Result<Option<CompactTask>, Error> {
         self.reap_pending_sst_deletes();
         if !self.opts.compaction_enabled {
             return Ok(None);
@@ -3042,12 +3063,18 @@ impl Core {
             return Ok(None);
         };
         let want = plan.input_bytes();
-        if !self.limiter.acquire_blocking(
-            want,
-            IoClass::Foreground,
-            std::time::Duration::from_millis(1),
-            std::time::Duration::from_secs(5),
-        ) {
+        let granted = if background {
+            // 非阻塞：拿不到配额就返回，**绝不持锁睡**。
+            self.limiter.try_acquire(want, IoClass::Compaction)
+        } else {
+            self.limiter.acquire_blocking(
+                want,
+                IoClass::Foreground,
+                std::time::Duration::from_millis(1),
+                std::time::Duration::from_secs(5),
+            )
+        };
+        if !granted {
             return Ok(None); // 逃逸：本轮不再压，留给下次
         }
         let (comp, comp_level) = self.opts.compression_for(plan.output_level);
@@ -3059,8 +3086,8 @@ impl Core {
             compression_level: comp_level,
         };
         Ok(Some(CompactTask {
-            next_id: self.version.next_sst_id,
             plan,
+            ids: Arc::clone(&self.sst_ids),
             wopts,
             io: Arc::clone(&self.io),
             dir: self.opts.dir.clone(),
@@ -3070,9 +3097,13 @@ impl Core {
         }))
     }
 
+    /// 从原子分配器取一个 SST 号（DD-127）。
+    fn alloc_sst_id(&self) -> u64 {
+        self.sst_ids.fetch_add(1, AtomicOrdering::Relaxed)
+    }
+
     /// **锁外**执行一次 compaction（读输入、写输出，最长的 IO 不持写锁）。
     fn compact_run(task: &CompactTask) -> Result<CompactionOutcome, Error> {
-        let mut next_id = task.next_id;
         let reader = &task.vlog_reader;
         let now = task.now;
         // 保守取向：读不到 expire 前缀（vLog 读失败/长度不足）时**不丢**，
@@ -3099,7 +3130,7 @@ impl Core {
             &*task.io,
             &task.dir,
             &task.plan,
-            &mut next_id,
+            &task.ids,
             task.wopts,
             task.target_file_bytes,
             crate::lsm::compaction::CompactHooks {
@@ -3113,9 +3144,13 @@ impl Core {
     fn compact_commit(
         &mut self,
         plan: &Compaction,
+        background: bool,
         outcome: CompactionOutcome,
     ) -> Result<(), Error> {
         Counters::inc(&self.counters.compactions);
+        if background {
+            Counters::inc(&self.counters.bg_compactions);
+        }
         Counters::add(&self.counters.compaction_input_bytes, outcome.input_bytes);
         Counters::add(&self.counters.compaction_output_bytes, outcome.output_bytes);
 
@@ -3145,7 +3180,10 @@ impl Core {
         Ok(())
     }
 
-    /// 执行一次 compaction 并原子提交（`maybe_compact` 与 `compact_range` 共用）。
+    /// 执行一次 compaction 并原子提交（手动维护路径共用）。
+    ///
+    /// 写路径与后台 worker 不走这里：它们用 `compact_prepare → 锁外
+    /// compact_run → compact_commit` 三段式，把长 IO 挪出 `core` 写锁（DD-125）。
     fn run_and_commit(&mut self, plan: &Compaction) -> Result<CompactionOutcome, Error> {
         self.run_and_commit_filtered(plan, None)
     }
@@ -3153,14 +3191,13 @@ impl Core {
     /// [`Self::run_and_commit`] 的可过滤版本（供 `drop_range` 使用）。
     ///
     /// 同时挂上 TTL 回收钩子（DD-095）：compaction 是所有层的公共汇合点，
-    /// 过期项只有在这里才会真正从磁盘上消失（单写者 + 无后台线程 ⇒ 没有
-    /// 独立的后台回收器）。
+    /// 过期项只有在这里才会真正从磁盘上消失。后台 worker 走
+    /// [`Self::compact_run`]，那里挂着同一套过期钩子（DD-127）。
     fn run_and_commit_filtered(
         &mut self,
         plan: &Compaction,
         filter: Option<crate::lsm::compaction::KeepHook<'_>>,
     ) -> Result<CompactionOutcome, Error> {
-        let mut next_id = self.version.next_sst_id;
         let now = self.opts.now_ms();
         let reader = &self.vlog_reader;
         // 保守取向：读不到 expire 前缀（vLog 读失败/长度不足）时**不丢**，
@@ -3187,7 +3224,7 @@ impl Core {
             &*self.io,
             &self.opts.dir,
             plan,
-            &mut next_id,
+            &self.sst_ids,
             {
                 let (comp, comp_level) = self.opts.compression_for(plan.output_level);
                 SstWriteOptions {
@@ -3559,6 +3596,8 @@ impl Core {
             scans: Counters::get(&self.counters.scans),
             flushes: Counters::get(&self.counters.flushes),
             compactions: Counters::get(&self.counters.compactions),
+            bg_compactions: Counters::get(&self.counters.bg_compactions),
+            bg_compaction_errors: Counters::get(&self.counters.bg_compaction_errors),
             gc_runs: Counters::get(&self.counters.gc_runs),
             bytes_written: Counters::get(&self.counters.bytes_written),
             compaction_input_bytes: Counters::get(&self.counters.compaction_input_bytes),
@@ -4012,24 +4051,34 @@ impl<'a> RevScanCursor<'a> {
 
 /// 对外门面（12 篇 §3）。
 ///
-/// # 并发模型（M0 多语言改造）
+/// # 并发模型（DD-125 / DD-127）
 ///
-/// 内部是 `RwLock<Core>`：
+/// 内部是 `Arc<RwLock<Core>>` + 两把编排锁：
 ///
 /// - **读**（`get`/`multi_get`/`scan`/`scan_range`/各类统计）：取读锁 ⇒ **多读并发**；
-/// - **写**（`put`/`delete`/`write`/`flush`/`compact_range`/`gc_once`）：取写锁 ⇒
-///   单写者串行，与原 `&mut self` 语义完全一致。
+/// - **写**（`put`/`delete`/`write`）：先取 `write_mu` 串行化写者，`core` 写锁只在
+///   "追加 WAL + 写 memtable + 提交 bookkeeping" 的短临界区里取；flush 的 SST 落盘在
+///   锁外执行（DD-125）；
+/// - **compaction**：由后台 worker（线程名 `ebony-compaction`）执行，每轮持
+///   `compact_mu`，只在 prepare / commit 短临界区取 `core` 写锁（DD-127）；
+///   手动维护（`compact_range` / `drop_range` / `gc_once` / `backup_to` 等）
+///   同样走 `compact_mu`，与 worker 互斥。
 ///
 /// 为什么不是"在 FFI 层套一把 `Mutex<DB>`"：那会把读也串起来，`scan` 持锁期间其它
-/// 读全部阻塞。用 `RwLock` 后多读互不阻塞；代价是写期间读等待，而写是 12.8µs 级的
-/// 短临界区（见 `docs/bench/2026-12-09-rocksdb-comparison.md`）。
+/// 读全部阻塞。用 `RwLock` 后多读互不阻塞；写只在毫秒级以下的短临界区里挡住读者
+/// （长 IO 都在锁外，见 `docs/ops/lock-order.md`）。
 ///
 /// # 锁中毒
 ///
 /// 某线程 panic 导致锁中毒时，本层用 `into_inner()` **继续工作**而不是永久报错：
 /// 数据在磁盘上、重启可恢复；把整个库变成"永久不可用"比继续服务更糟。
 pub struct DB {
-    core: RwLock<Core>,
+    /// 后台 compaction worker（DD-127）。**必须声明在 `core` 之前**：字段按声明
+    /// 顺序 Drop，线程要先 join（它会读 `core`），否则可能在 `Core` 已销毁后
+    /// 访问它。`close` 里也先把它置 `None` 再取走 `core`。
+    bg: Option<bg::Worker>,
+    /// 用 `Arc` 而不是裸 `RwLock`：后台 worker 需要一份独立于 `DB` 的句柄。
+    core: Arc<RwLock<Core>>,
     /// 目录副本：`dir()` 要返回 `&Path`，而引用无法穿过锁守卫。
     dir: PathBuf,
     /// **写者串行化锁**（DD-125）：与 `core` 的写锁是两把独立的锁。
@@ -4038,6 +4087,13 @@ pub struct DB {
     /// 写锁后，在**锁外**跑 flush / compaction 的长 IO。这样读者只会在那些短的
     /// 临界区里等，不会因为一次全量落盘被阻塞整个 SST 写入过程。
     write_mu: Mutex<()>,
+    /// **compaction 串行化锁**（L2，DD-127）：后台 worker 与手动维护
+    /// （`compact_range` / `drop_range` / `gc_once` / 显式 `flush`）不能同时改版本
+    /// —— 两边都按 prepare 时的版本挑计划，交叉提交会重复删文件。
+    ///
+    /// worker 一整轮（prepare → 锁外 run → commit）都持它，因此手动维护要等一次
+    /// compaction 做完；反过来 worker 不持 `write_mu`，写者不会被它拖住。
+    compact_mu: Arc<Mutex<()>>,
 }
 
 impl std::fmt::Debug for DB {
@@ -4051,21 +4107,37 @@ impl std::fmt::Debug for DB {
 impl DB {
     /// 用默认 IO 后端打开（`SyncIo`）。
     pub fn open(opts: Options) -> Result<Self, Error> {
-        let dir = opts.dir.clone();
-        Ok(DB {
-            core: RwLock::new(Core::open(opts)?),
-            dir,
-            write_mu: Mutex::new(()),
-        })
+        Self::from_core(Core::open(opts)?)
     }
 
     /// 用指定 IO 后端打开（故障注入、io_uring 等）。
     pub fn open_with_io(opts: Options, io: Arc<dyn IoBackend>) -> Result<Self, Error> {
-        let dir = opts.dir.clone();
+        Self::from_core(Core::open_with_io(opts, io)?)
+    }
+
+    /// 包一层门面并按需启动后台 compaction worker（DD-127）。
+    ///
+    /// 只在「允许写入 + 开了 compaction + 开了 `background_compaction`」时启动：
+    /// 只读库不需要（也不能碰盘），`compaction_enabled=false` 时无人消费请求。
+    /// 线程创建失败（fd/内存耗尽）**不致命**：退回 DD-125 的同步路径，写者仍能
+    /// 在 Stop 水位自己压。
+    fn from_core(core: Core) -> Result<Self, Error> {
+        let dir = core.opts.dir.clone();
+        let want_bg =
+            core.opts.background_compaction && core.opts.compaction_enabled && !core.opts.read_only;
+        let core = Arc::new(RwLock::new(core));
+        let compact_mu = Arc::new(Mutex::new(()));
+        let bg = if want_bg {
+            bg::Worker::start(Arc::clone(&core), Arc::clone(&compact_mu))
+        } else {
+            None
+        };
         Ok(DB {
-            core: RwLock::new(Core::open_with_io(opts, io)?),
+            bg,
+            core,
             dir,
             write_mu: Mutex::new(()),
+            compact_mu,
         })
     }
 
@@ -4142,6 +4214,15 @@ impl DB {
             if has_pending {
                 self.flush_staged()?;
             }
+            // DD-127：先让后台 worker 压（它会顺带处理 soft 水位以上的积压）。
+            // 持 `write_mu` 等它是安全的 —— worker 从不取 `write_mu`，所以不存在
+            // 互相等待；这也是"后台压不动时"唯一能把错误带回写者的地方。
+            if let Some(bg) = &self.bg {
+                bg.request();
+                bg.wait_idle()?;
+            }
+            // 后台没压够（或被限速配额挡住）才同步兜底：Stop 水位必须在这里被
+            // 消掉，否则下面的写入门禁会拒绝本次写。
             let rounds = self.compact_staged()?;
             if rounds == 0 {
                 break; // 无法再压（如 compaction_enabled=false），交给写入门禁拒绝
@@ -4156,7 +4237,16 @@ impl DB {
             return Ok(());
         };
         match Core::flush_run(&task) {
-            Ok(info) => self.w().flush_commit(task, info),
+            Ok(info) => {
+                self.w().flush_commit(task, info)?;
+                // 新 L0 文件可能已把该层推过 soft 水位：叫醒后台 worker（非阻塞）。
+                // 写者不等它 —— 这正是 DD-127 的目的；真要等（Stop 水位 / 显式
+                // flush）会在调用点 `request + wait_idle`。
+                if let Some(bg) = &self.bg {
+                    bg.request();
+                }
+                Ok(())
+            }
             Err(e) => {
                 self.w().flush_rollback(task);
                 Err(e)
@@ -4167,7 +4257,12 @@ impl DB {
     /// 最多一轮 staged compaction：`prepare`（短锁）→ `run`（锁外）→ `commit`（短锁）。
     ///
     /// 返回本轮执行的 compaction 次数（0 表示没有可压的计划）。
+    ///
+    /// 全程持 `compact_mu`（L2）：版本只能有一个推进者 —— 后台 worker 若在用
+    /// prepare 时的旧版本做计划，两边交叉提交会重复删文件（DD-127）。
     fn compact_staged(&self) -> Result<usize, Error> {
+        // LOCK-ORDER: L2 db-compact-mu
+        let _serial = self.compact_mu.lock().unwrap_or_else(|e| e.into_inner());
         let mut rounds = 0usize;
         loop {
             let Some(task) = self.w().compact_prepare()? else {
@@ -4178,7 +4273,7 @@ impl DB {
                 break;
             }
             let outcome = Core::compact_run(&task)?;
-            self.w().compact_commit(&task.plan, outcome)?;
+            self.w().compact_commit(&task.plan, false, outcome)?;
         }
         Ok(rounds)
     }
@@ -4672,6 +4767,8 @@ impl DB {
     pub fn compact_range(&self, lo: &[u8], hi: &[u8]) -> Result<usize, Error> {
         // LOCK-ORDER: L1 db-write-mu
         let _writer = self.write_mu.lock().unwrap_or_else(|e| e.into_inner());
+        // LOCK-ORDER: L2 db-compact-mu
+        let _serial = self.compact_mu.lock().unwrap_or_else(|e| e.into_inner());
         self.w().compact_range(lo, hi)
     }
 
@@ -4679,6 +4776,8 @@ impl DB {
     pub fn drop_range(&self, lo: &[u8], hi: &[u8]) -> Result<DropOutcome, Error> {
         // LOCK-ORDER: L1 db-write-mu
         let _writer = self.write_mu.lock().unwrap_or_else(|e| e.into_inner());
+        // LOCK-ORDER: L2 db-compact-mu
+        let _serial = self.compact_mu.lock().unwrap_or_else(|e| e.into_inner());
         self.w().drop_range(lo, hi)
     }
 
@@ -4686,6 +4785,8 @@ impl DB {
     pub fn drop_prefix(&self, prefix: &[u8]) -> Result<DropOutcome, Error> {
         // LOCK-ORDER: L1 db-write-mu
         let _writer = self.write_mu.lock().unwrap_or_else(|e| e.into_inner());
+        // LOCK-ORDER: L2 db-compact-mu
+        let _serial = self.compact_mu.lock().unwrap_or_else(|e| e.into_inner());
         self.w().drop_prefix(prefix)
     }
 
@@ -4693,6 +4794,8 @@ impl DB {
     pub fn backup_to(&self, dst: &Path) -> Result<crate::backup::BackupReport, Error> {
         // LOCK-ORDER: L1 db-write-mu
         let _writer = self.write_mu.lock().unwrap_or_else(|e| e.into_inner());
+        // LOCK-ORDER: L2 db-compact-mu
+        let _serial = self.compact_mu.lock().unwrap_or_else(|e| e.into_inner());
         self.w().backup_to(dst)
     }
 
@@ -4703,6 +4806,8 @@ impl DB {
     ) -> Result<crate::backup::BackupReport, Error> {
         // LOCK-ORDER: L1 db-write-mu
         let _writer = self.write_mu.lock().unwrap_or_else(|e| e.into_inner());
+        // LOCK-ORDER: L2 db-compact-mu
+        let _serial = self.compact_mu.lock().unwrap_or_else(|e| e.into_inner());
         self.w().backup_to_writer(w)
     }
 
@@ -4721,7 +4826,11 @@ impl DB {
         crate::backup::restore_from_reader(&io, r, dst)
     }
 
-    /// 把 memtable 落盘并按需 compaction（staged：SST 落盘不持 `core` 写锁）。
+    /// 把 memtable 落盘并**等待 compaction 收尾**（staged：SST 落盘不持 `core` 写锁）。
+    ///
+    /// 语义仍是"返回时数据已落到 SST、L0 压力已处理"（测试与运维都依赖这个
+    /// 确定性），只是 compaction 的活由后台 worker 做，而这里等它做完（DD-127）。
+    /// 后台失败会把错误带回调用者，而不是静默留在 worker 里。
     pub fn flush(&self) -> Result<(), Error> {
         // LOCK-ORDER: L1 db-write-mu
         let _writer = self.write_mu.lock().unwrap_or_else(|e| e.into_inner());
@@ -4737,25 +4846,268 @@ impl DB {
         } {
             self.flush_staged()?;
         }
-        self.compact_staged()?;
+        if let Some(bg) = &self.bg {
+            // 即使本轮没有 flush 出新文件，也唤醒一次：崩溃恢复后的遗留 L0 需要
+            // 有人来压，而 worker 启动时的初始请求可能早已被消费。
+            bg.request();
+            bg.wait_idle()?;
+        } else {
+            self.compact_staged()?;
+        }
         Ok(())
     }
 
     pub fn recount_vlog(&self) -> Result<Vec<VlogRecount>, Error> {
         // LOCK-ORDER: L1 db-write-mu
         let _writer = self.write_mu.lock().unwrap_or_else(|e| e.into_inner());
+        // LOCK-ORDER: L2 db-compact-mu
+        let _serial = self.compact_mu.lock().unwrap_or_else(|e| e.into_inner());
         self.w().recount_vlog()
     }
 
     pub fn gc_once(&self) -> Result<Option<GcOutcome>, Error> {
         // LOCK-ORDER: L1 db-write-mu
         let _writer = self.write_mu.lock().unwrap_or_else(|e| e.into_inner());
+        // LOCK-ORDER: L2 db-compact-mu
+        let _serial = self.compact_mu.lock().unwrap_or_else(|e| e.into_inner());
         self.w().gc_once()
     }
 
-    /// 关闭：flush 残留数据并刷盘。
-    pub fn close(self) -> Result<(), Error> {
-        let core = self.core.into_inner().unwrap_or_else(|e| e.into_inner());
+    /// 关闭：先停后台 worker，再 flush 残留数据并刷盘。
+    pub fn close(mut self) -> Result<(), Error> {
+        // 先 join 线程：它持有 `Arc<RwLock<Core>>`，不停掉就取不回独占的 `Core`。
+        self.bg = None;
+        let lock = Arc::try_unwrap(self.core)
+            .map_err(|_| Error::Corrupt("close 时仍有其他句柄持有 DB".into()))?;
+        let core = lock.into_inner().unwrap_or_else(|e| e.into_inner());
         core.close()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 后台 compaction worker（DD-127）
+// ---------------------------------------------------------------------------
+
+/// 后台 compaction：一个线程 + 一个"待办"槽（合并多次请求，不排队）。
+///
+/// # 为什么需要它
+///
+/// 单线程引擎里 L0 到水位只能在下次写时同步压（DD-125 的 `relieve`），那一次写
+/// 要替整轮 compaction 的落盘时长买单。有了 worker，写者只在 L0 触及 **Stop**
+/// 水位时等它（那是正确性要求），soft 水位以上的积压全在后台消化。
+///
+/// # 线程纪律
+///
+/// - **不取 `db-write-mu`**：写者可以在持写锁时 `wait_idle` 而不会死锁。
+/// - 每一轮（prepare → 锁外 run → commit）持 `db-compact-mu`（L2），与手动维护
+///   操作互斥；`Core` 写锁（L3）只在 prepare / commit 的短临界区里取。
+/// - 配额（`IoClass::Compaction`）用非阻塞申请：拿不到就放弃本轮，**绝不持锁睡**。
+/// - 轮次用 `catch_unwind` 兜住：panic 不能让等待者永久挂起，也不能带走整个进程。
+mod bg {
+    use super::*;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Condvar;
+
+    /// 一次唤醒最多做多少轮（防止"请求源源不断"时永不回到等待点）。
+    ///
+    /// 取值与写路径同步兜底的上限（100）同量级：一轮只压一个计划，backlog 大时
+    /// 需要连续多轮才能把 L0 压回 soft 以下，`flush` 等的正是这一批。
+    const MAX_ROUNDS_PER_WAKE: usize = 64;
+
+    /// 条件等待用的标志位（L2 `bg-state` 保护）。
+    struct Flags {
+        /// worker 正在跑轮次。
+        running: bool,
+        /// worker 已退出（正常停止）。等待方据此不再死等。
+        exited: bool,
+        /// 上一轮失败的**第一手**错误，等第一个等待者取走（不重复报）。
+        error: Option<Error>,
+    }
+
+    /// worker 与等待方共享的状态。
+    struct Shared {
+        flags: Mutex<Flags>,
+        cv: Condvar,
+        /// 有未处理的请求。用原子而不是放进 `flags`：worker 在持
+        /// `db-compact-mu` 跑轮次时也要读它，不能让 L2 与 L2 嵌套。
+        pending: AtomicBool,
+        stop: AtomicBool,
+        core: Arc<RwLock<Core>>,
+        compact_mu: Arc<Mutex<()>>,
+    }
+
+    /// 后台 worker 句柄（`Drop` 会置停止位并 join）。
+    pub(super) struct Worker {
+        shared: Arc<Shared>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Worker {
+        /// 启动线程；**创建失败返回 `None`**（退回同步 compaction，不影响正确性）。
+        pub(super) fn start(core: Arc<RwLock<Core>>, compact_mu: Arc<Mutex<()>>) -> Option<Self> {
+            let shared = Arc::new(Shared {
+                flags: Mutex::new(Flags {
+                    running: false,
+                    exited: false,
+                    error: None,
+                }),
+                cv: Condvar::new(),
+                // 初始就有一次待办：崩溃恢复后可能留下没人压的 L0。
+                pending: AtomicBool::new(true),
+                stop: AtomicBool::new(false),
+                core,
+                compact_mu,
+            });
+            let s = Arc::clone(&shared);
+            let handle = std::thread::Builder::new()
+                .name("ebony-compaction".into())
+                .spawn(move || run(&s))
+                .ok()?;
+            Some(Worker {
+                shared,
+                handle: Some(handle),
+            })
+        }
+
+        /// 叫醒 worker（非阻塞）。多次请求会合并成一次。
+        pub(super) fn request(&self) {
+            self.shared.pending.store(true, AtomicOrdering::SeqCst);
+            // 持标志锁再 notify：否则"等待方检查完谓词、还没进入等待"这一刻的
+            // 唤醒会丢失，等待方可能睡到下一次请求。
+            // LOCK-ORDER: L2 bg-state
+            let _g = self.shared.flags.lock().unwrap_or_else(|e| e.into_inner());
+            self.shared.cv.notify_all();
+        }
+
+        /// 等到后台把当前请求做完；有错误就交给调用者（只报一次）。
+        ///
+        /// 调用方**可以**持 `db-write-mu`：worker 从不取那把锁。
+        pub(super) fn wait_idle(&self) -> Result<(), Error> {
+            // LOCK-ORDER: L2 bg-state
+            let mut f = self.shared.flags.lock().unwrap_or_else(|e| e.into_inner());
+            while (self.shared.pending.load(AtomicOrdering::SeqCst) || f.running) && !f.exited {
+                f = self.shared.cv.wait(f).unwrap_or_else(|e| e.into_inner());
+            }
+            match f.error.take() {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
+        }
+    }
+
+    impl Drop for Worker {
+        fn drop(&mut self) {
+            self.shared.stop.store(true, AtomicOrdering::SeqCst);
+            {
+                // LOCK-ORDER: L2 bg-state
+                let _g = self.shared.flags.lock().unwrap_or_else(|e| e.into_inner());
+                self.shared.cv.notify_all();
+            }
+            if let Some(h) = self.handle.take() {
+                // 线程只在"跑完手上这一轮"后退出，所以这里可能等一次 compaction。
+                let _ = h.join();
+            }
+        }
+    }
+
+    /// 线程主体：等请求 → 跑若干轮 → 报完成。
+    fn run(shared: &Shared) {
+        loop {
+            {
+                // LOCK-ORDER: L2 bg-state
+                let mut f = shared.flags.lock().unwrap_or_else(|e| e.into_inner());
+                while !shared.pending.load(AtomicOrdering::SeqCst)
+                    && !shared.stop.load(AtomicOrdering::SeqCst)
+                {
+                    f = shared.cv.wait(f).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+            if shared.stop.load(AtomicOrdering::SeqCst) {
+                break;
+            }
+            // 先清待办再跑：跑的过程中新来的请求会重新置位，由 `rounds` 接住。
+            shared.pending.store(false, AtomicOrdering::SeqCst);
+            {
+                // LOCK-ORDER: L2 bg-state
+                let mut f = shared.flags.lock().unwrap_or_else(|e| e.into_inner());
+                f.running = true;
+            }
+            let outcome = catch_unwind(AssertUnwindSafe(|| rounds(shared)));
+            let err = match outcome {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(e),
+                Err(p) => Some(Error::Corrupt(format!(
+                    "后台 compaction 线程 panic：{}",
+                    panic_message(&*p)
+                ))),
+            };
+            let failed = err.is_some();
+            {
+                // LOCK-ORDER: L2 bg-state
+                let mut f = shared.flags.lock().unwrap_or_else(|e| e.into_inner());
+                f.running = false;
+                if let Some(e) = err {
+                    f.error = Some(e);
+                }
+                shared.cv.notify_all();
+            }
+            if failed {
+                // 口径与 `compactions` 一致；写路径会在 Stop 水位同步兜底，
+                // 所以这里只记账，不把库变成只读。
+                // LOCK-ORDER: L3 db-core
+                let core = shared.core.read().unwrap_or_else(|e| e.into_inner());
+                Counters::inc(&core.counters.bg_compaction_errors);
+            }
+        }
+        {
+            // LOCK-ORDER: L2 bg-state
+            let mut f = shared.flags.lock().unwrap_or_else(|e| e.into_inner());
+            f.running = false;
+            f.exited = true;
+            shared.cv.notify_all();
+        }
+    }
+
+    /// 一轮一轮压，直到没计划 / 被限速挡住 / 到达批量上限。
+    fn rounds(shared: &Shared) -> Result<(), Error> {
+        for _ in 0..MAX_ROUNDS_PER_WAKE {
+            if shared.stop.load(AtomicOrdering::SeqCst) {
+                break;
+            }
+            // 在 prepare **之前**清待办：这样本轮之后到达的请求不会被吃掉，
+            // 它会留在 `pending` 里让外层循环再跑一批（不丢唤醒）。
+            shared.pending.store(false, AtomicOrdering::SeqCst);
+            // `_serial` 活到本轮结束：prepare 挑计划、run 读输入文件、commit 改版本
+            // 必须整体互斥，否则手动维护可能在中间把输入文件删掉。
+            // LOCK-ORDER: L2 db-compact-mu
+            let _serial = shared.compact_mu.lock().unwrap_or_else(|e| e.into_inner());
+            let task = {
+                // LOCK-ORDER: L3 db-core
+                let mut core = shared.core.write().unwrap_or_else(|e| e.into_inner());
+                core.compact_prepare_background()?
+            };
+            let Some(task) = task else {
+                break; // 没有可压的（或被配额挡住，留待下次唤醒）
+            };
+            // 最长的 IO 在锁外：不持 `db-core`。
+            let outcome = Core::compact_run(&task)?;
+            {
+                // LOCK-ORDER: L3 db-core
+                let mut core = shared.core.write().unwrap_or_else(|e| e.into_inner());
+                core.compact_commit(&task.plan, true, outcome)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn panic_message(p: &(dyn std::any::Any + Send)) -> &str {
+        if let Some(s) = p.downcast_ref::<&str>() {
+            s
+        } else if let Some(s) = p.downcast_ref::<String>() {
+            s.as_str()
+        } else {
+            "未知 panic"
+        }
     }
 }

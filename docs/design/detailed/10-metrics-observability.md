@@ -110,6 +110,7 @@ pub fn set_global_collector(c: Arc<dyn MetricsCollector>);
 | `ebony_lsm_trivial_move_total` / `ebony_lsm_intra_merge_rounds_total` | counter |
 | `ebony_lsm_tombstones_dropped_total` | counter |
 | `ebony_lsm_stall_events_total{kind}` | counter |
+| `ebony_bg_compactions_total` / `ebony_bg_compaction_errors_total` | counter（DD-127：后台 worker 完成 / 失败的轮数，无 label 的现有实现口径） |
 
 ### 4.7 vLog 与 GC（05 篇）
 
