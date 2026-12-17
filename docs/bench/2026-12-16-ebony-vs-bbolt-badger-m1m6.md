@@ -944,3 +944,39 @@ memtable、group commit、range tombstone 三项仍未做（§14.6 逐项说明�
   （借用语义下"帧写错"会静默串行，必须有用例守）。
 - 崩溃/持久化面本轮没碰（只改了读路径 + 一处 compaction 的读方式），`crash_*`、
   `fault_matrix`、`durability` 全部照旧通过。
+
+## 15. 第五轮：编码 / 架构规范整改
+
+只改实现细节与工程门禁，**不动磁盘格式、不改公开语义**。
+
+### 15.1 落实清单
+
+| 报告条目 | 处理 |
+|---|---|
+| 生产路径 panic | 过期时间前缀解码抽成 `value_ref::expiry_of`（长度不足即 `None`，绝不 panic）；`wal_record` / `sst_block` 的 `assert!` 降为 `debug_assert!` + 编译期常量断言；**新增写入口 key 长度校验** `MAX_USER_KEY_BYTES = u16::MAX - 9` —— 此前 `key.len() > 65535` 会在 WAL 编码时 panic，这是唯一能从公开 API 触发的真实 panic 点 |
+| 多步操作半途失败无进度 | 新增 `Error::Context`（错误码 / 致命性透传，只给 `Display` 加前缀），`drop_range` 报"第 n/N 组" |
+| 读锁持有过久 | `DB::scan` / `scan_range` 走 `scan_chunked`：每块 8192 行、块间释放读锁 |
+| 硬编码 IO 后端 | `DB::verify` 改用 `core.io`，内存 / 故障注入模式也能自检 |
+| 死代码与多条输出路径 | 删 `scan_visit_with`、`RowSink`、`Core::scan`；`emit_row` 只保留直写缓冲一条路 |
+| watch 每次发布构建两份批次 | 按 `include_values` 惰性共享同一 `Arc<ChangeBatch>`；`L8` 拆 `L8a registry` / `L8b state` 并固定"先注册表后队列"，`Drop` 不再反序 |
+| backup 四处重复搬运循环 | 归并成 `pump` + `FileChunks`，"源变短 ⇒ Corrupt"只写一次；流式容器"读两遍"是"文件头在前 + `Write` 不可 seek"的固有代价，已在代码里注明 |
+| `level_compression` 短向量语义不明 | 明确"深层继承最后一项"（不是回落 0），写进 `docs/user/tuning.md`；picker 里 `max_grandparent_overlap_bytes` 不再声称与 `target_file_bytes` 成比例 |
+| DD 未登记 | 补 DD-121（读路径零拷贝），修正文档审计注释里的 DD 编号 |
+| 工程门禁 | 4 个 `Cargo.toml` 落 `[lints]`；38 处 unsafe 补齐 `// SAFETY:`；`flaky-check.sh` 修正用例名与 `--features fault-inject`；59 个测试文件共用 `tests/common::TempDir` |
+
+### 15.2 本地 A/B（scan 热路径）
+
+```
+scan/10k_keys  time:   [1.2210 ms 1.2279 ms 1.2419 ms]
+               change: [-14.1% -5.4% +0.4%] (p = 0.28 > 0.05)
+```
+
+中位数 −5.4%、p = 0.28 落在噪声内：分块扫描（每 8192 行释放一次读锁）没有可测开销，
+`emit_row` 去掉一次中转拷贝的方向是对的。**没有 >5% 的回退需要解释。**
+
+### 15.3 校验
+
+- `cargo test -p ebony --all-targets`：66 个测试二进制全绿（含 359 条 lib 单测）。
+- `cargo clippy --workspace --all-targets`：**0 warning**（顺手清掉既有 5 条：2×`unit_arg`、
+  `useless_vec`、`len_zero`、`unnecessary_cast`）。
+- `bash scripts/flaky-check.sh 2 1`：2 轮 × 5 套件全绿，零 flaky。

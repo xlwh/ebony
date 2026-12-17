@@ -37,7 +37,7 @@ DB { core: RwLock<Core>, dir: PathBuf }
 | L5 | `vlog-read` | `ebony/src/vlog/reader.rs` | vLog 段句柄缓存与读计数 |
 | L6 | `rate-limit` | `ebony/src/io/rate_limit.rs` | 令牌桶 |
 | L7 | `uring` | `ebony/src/io/uring.rs` | io_uring 提交/完成队列 |
-| L8 | `watch` | `ebony/src/watch.rs` | 订阅注册表与每订阅队列（M5）：写路径持 `db-core` 时只做非阻塞入队，二者同层、互不嵌套 |
+| L8 | `watch` | `ebony/src/watch.rs` | 订阅注册表 L8a（`Registry::lock`）与每订阅队列 L8b（`Inner::push`）：写路径持 `db-core` 时只做非阻塞入队。**固定先 L8a 后 L8b** —— `subscribe` / `publish` / `Subscription::drop` 都是"先拿注册表再拿队列"，反过来（drop 先 `close()` 再摘注册表）会与它们形成 ABBA |
 | L9 | `test-sink` | `*/mod tests` 内的计数器 | 测试专用，不参与生产路径 |
 
 嵌套关系（低 → 高）：`db-core` → `table-cache` → `block-cache`；
