@@ -958,7 +958,7 @@ memtable、group commit、range tombstone 三项仍未做（§14.6 逐项说明�
 | 读锁持有过久 | `DB::scan` / `scan_range` 走 `scan_chunked`：每块 8192 行、块间释放读锁 |
 | 硬编码 IO 后端 | `DB::verify` 改用 `core.io`，内存 / 故障注入模式也能自检 |
 | 死代码与多条输出路径 | 删 `scan_visit_with`、`RowSink`、`Core::scan`；`emit_row` 只保留直写缓冲一条路 |
-| watch 每次发布构建两份批次 | 按 `include_values` 惰性共享同一 `Arc<ChangeBatch>`；`L8` 拆 `L8a registry` / `L8b state` 并固定"先注册表后队列"，`Drop` 不再反序 |
+| watch 每次发布构建两份批次 | 按 `include_values` 惰性共享同一 `Arc<ChangeBatch>`；`L9` 拆 `L9a registry` / `L9b state` 并固定"先注册表后队列"，`Drop` 不再反序 |
 | backup 四处重复搬运循环 | 归并成 `pump` + `FileChunks`，"源变短 ⇒ Corrupt"只写一次；流式容器"读两遍"是"文件头在前 + `Write` 不可 seek"的固有代价，已在代码里注明 |
 | `level_compression` 短向量语义不明 | 明确"深层继承最后一项"（不是回落 0），写进 `docs/user/tuning.md`；picker 里 `max_grandparent_overlap_bytes` 不再声称与 `target_file_bytes` 成比例 |
 | DD 未登记 | 补 DD-121（读路径零拷贝），修正文档审计注释里的 DD 编号 |
@@ -980,3 +980,47 @@ scan/10k_keys  time:   [1.2210 ms 1.2279 ms 1.2419 ms]
 - `cargo clippy --workspace --all-targets`：**0 warning**（顺手清掉既有 5 条：2×`unit_arg`、
   `useless_vec`、`len_zero`、`unnecessary_cast`）。
 - `bash scripts/flaky-check.sh 2 1`：2 轮 × 5 套件全绿，零 flaky。
+
+## 16. 第六轮：适配层缺口补齐（DD-122 ~ DD-125）
+
+memodb 接入评审提出的四个缺口，逐个落到引擎侧（ABI 只增不改）：
+
+| 缺口 | 处理 |
+|---|---|
+| TTL 元数据只写不读 | `ebony_get_with_expiry` 直接回绝对毫秒过期时刻；扫描帧 v2（`ebony_cursor_next_buf_v2`）每行多 8B `expires_at`。适配层不再需要给每条 KV 贴 `expMs` 包装 |
+| KeyOnly 无法下推 | `ebony_cursor_new_v3(..., key_only)`：`vlen = 0` 且不打开 vLog、不验 CRC，把 `Item.Val = nil` 的热路径优化真正落到 IO |
+| 快照游标只有正向 | `ebony_snapshot_cursor_new_v2(..., reverse, key_only)`，契约补完（`Snapshot.PrefixScan` 的 `Reverse`） |
+| 订阅无前缀过滤 | `ebony_subscribe_v2(prefix, prefix_len, ...)`：入队前裁决，`dropped` 只统计该投递而被挤掉的批次 |
+| **读写互相阻塞**（最重） | `write_mu` 串行化写者 + `imm` 不可变 memtable + staged flush/compaction：`core` 写锁只覆盖"追加 WAL + 写 memtable + 提交 bookkeeping"，SST 落盘与 compaction 重写在锁外（DD-125） |
+
+### 16.1 读写解耦的读延迟证据
+
+`ebony/tests/concurrency.rs::slow_flush_does_not_block_reads`：给 SST 的 `rename` 注入
+150ms 延迟（一次 flush 必然 ≫ 一次点查），写线程持续灌数据，主线程连续点查。
+
+```
+断言：窗口内至少发生 1 次被延迟的 flush；点查最坏延迟 < 50ms
+```
+
+把 flush 的 `run` 段放回 `core` 写锁里，最坏延迟立刻跳到 ≥150ms —— 这条用例是 DD-125 的
+回归守卫，而不是"看起来合理"的描述。
+
+### 16.2 写路径 A/B（criterion，同机）
+
+| 用例 | change |
+|---|---|
+| `put/inline_100B` | [-68.7% -29.7% +44.6%]（p = 0.46，噪声内；点估计更快） |
+| `batch_write/vlog_4KB_x256` | 无显著变化 |
+| `get/hit_sst` | −12%（读路径本轮未改，属机器状态浮动） |
+| `scan/10k_keys` | 无回退 |
+
+**没有 >5% 的确定性回退。** `write_mu` 的额外开销只有一次无竞争 `Mutex` 加解锁 +
+两次不分配的 `should_stop` 水位检查（每次写仍只有一次 `stall.event`，与改造前一致）。
+
+### 16.3 校验
+
+- `cargo test -p ebony --all-targets`：66 个测试二进制全绿（359 条 lib 单测 + 新增 4 条
+  ABI 一致性用例 + 1 条并发回归守卫）。
+- `cargo clippy -p ebony --all-targets`：0 warning。
+- `bindings/go`：`go vet ./...` / `go test ./...` 全绿。
+- 锁序新增 L1 `db-write-mu`，`docs/ops/lock-order.md` 与 `api_contract.rs` 的扫描用例同步。

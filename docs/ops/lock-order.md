@@ -2,13 +2,20 @@
 
 ## 并发模型（M0 多语言改造后）
 
-`DB` 是**读侧并发 + 写侧单写者**：
+`DB` 是**读侧并发 + 写侧单写者**，且写者有两把锁（DD-125）：
 
 ```text
-DB { core: RwLock<Core>, dir: PathBuf }
+DB { core: RwLock<Core>, dir: PathBuf, write_mu: Mutex<()> }
      ├── 读（get / multi_get / scan / scan_range / 各类统计）→ core.read()  ⇒ 多读并发
-     └── 写（put / delete / write / flush / compact_range / gc_once）→ core.write() ⇒ 串行
+     └── 写（put / delete / write / flush / compact_range / gc_once）
+           → write_mu.lock() 串行化写者
+           → core.write() 只在"追加 WAL + 写 memtable + 提交 bookkeeping"短持
+           → flush / compaction 的 SST 落盘与重写在两段短锁**之间**执行
 ```
+
+`write_mu` 存在的唯一目的：把 flush / compaction 的长 IO 移出 `core` 写锁，
+让读者只在毫秒级以下的短临界区里等待。它**不影响**读路径，因此读路径永远只碰
+`core` 读锁。
 
 **为什么不用一把全局 `Mutex`**：那会把读也串起来，`scan` 持锁期间所有读阻塞。
 `ebony/tests/concurrency.rs::long_scan_does_not_block_point_reads` 就是这条的守卫
@@ -30,26 +37,32 @@ DB { core: RwLock<Core>, dir: PathBuf }
 | 层号 | 名字 | 位置 | 说明 |
 |---|---|---|---|
 | L0 | `faulty-config` | `ebony/src/io/faulty.rs` | 故障注入配置/文件表（仅测试构建启用） |
-| L1 | `buf-pool` | `ebony/src/io/buf_pool.rs` | 对齐缓冲池的分桶空闲表 |
-| L2 | `db-core` | `ebony/src/db.rs` | `DB` 的 `RwLock<Core>`（写锁串行、读锁共享） |
-| L3 | `table-cache` | `ebony/src/lsm/cache.rs` | `TableCache` 的句柄 LRU（内部 `Mutex`） |
-| L4 | `block-cache` | `ebony/src/lsm/cache.rs` | `BlockCache` 的分片 LRU |
-| L5 | `vlog-read` | `ebony/src/vlog/reader.rs` | vLog 段句柄缓存与读计数 |
-| L6 | `rate-limit` | `ebony/src/io/rate_limit.rs` | 令牌桶 |
-| L7 | `uring` | `ebony/src/io/uring.rs` | io_uring 提交/完成队列 |
-| L8 | `watch` | `ebony/src/watch.rs` | 订阅注册表 L8a（`Registry::lock`）与每订阅队列 L8b（`Inner::push`）：写路径持 `db-core` 时只做非阻塞入队。**固定先 L8a 后 L8b** —— `subscribe` / `publish` / `Subscription::drop` 都是"先拿注册表再拿队列"，反过来（drop 先 `close()` 再摘注册表）会与它们形成 ABBA |
-| L9 | `test-sink` | `*/mod tests` 内的计数器 | 测试专用，不参与生产路径 |
+| L1 | `db-write-mu` | `ebony/src/db.rs` | `DB` 的写者串行锁（DD-125）；持它做 staged flush / compaction，内部只短暂取 L3 `db-core` |
+| L2 | `buf-pool` | `ebony/src/io/buf_pool.rs` | 对齐缓冲池的分桶空闲表 |
+| L3 | `db-core` | `ebony/src/db.rs` | `DB` 的 `RwLock<Core>`（写锁串行、读锁共享） |
+| L4 | `table-cache` | `ebony/src/lsm/cache.rs` | `TableCache` 的句柄 LRU（内部 `Mutex`） |
+| L5 | `block-cache` | `ebony/src/lsm/cache.rs` | `BlockCache` 的分片 LRU |
+| L6 | `vlog-read` | `ebony/src/vlog/reader.rs` | vLog 段句柄缓存与读计数 |
+| L7 | `rate-limit` | `ebony/src/io/rate_limit.rs` | 令牌桶 |
+| L8 | `uring` | `ebony/src/io/uring.rs` | io_uring 提交/完成队列 |
+| L9 | `watch` | `ebony/src/watch.rs` | 订阅注册表 L9a（`Registry::lock`）与每订阅队列 L9b（`Inner::push`）：写路径持 `db-core` 时只做非阻塞入队。**固定先 L9a 后 L9b** —— `subscribe` / `publish` / `Subscription::drop` 都是"先拿注册表再拿队列"，反过来（drop 先 `close()` 再摘注册表）会与它们形成 ABBA |
+| L10 | `test-sink` | `*/mod tests` 内的计数器 | 测试专用，不参与生产路径 |
 
-嵌套关系（低 → 高）：`db-core` → `table-cache` → `block-cache`；
+嵌套关系（低 → 高）：`db-write-mu` → `db-core` → `table-cache` → `block-cache`；
 `db-core` → `vlog-read`；`db-core` → `rate-limit`；`db-core` → `watch`
 （订阅投递只做非阻塞入队；注册表与队列同级，且不反向获取 `db-core`）。
+`buf-pool`（L2）只在 `db-core` 内部被获取，`db-write-mu` 持锁期间允许经
+`db-core` 间接取到它。
 
 ## 临界区纪律
 
 - 临界区内**不得做 IO、不得调用外部闭包**。典型正例：`TableCache::get` 未命中时
   **先放锁做 open**，再重新加锁双检插入（否则会出现"持锁 fsync"这类长临界区）。
 - **两把锁不嵌套**：`TableCache::remove` 先放 `table-cache` 锁，再拿 `block-cache`
-  锁清块 —— 严格分离，因此不存在 L3 → L4 的实际嵌套路径。
+  锁清块 —— 严格分离，因此不存在 L4 → L5 的实际嵌套路径。
+- **长 IO 不持 `db-core`**（DD-125）：`DB` 的全部写入口都经 `write_staged`，
+  flush / compaction 的 SST 写入与重写在 `core` 写锁之外执行。持 `db-write-mu`
+  可以跑长 IO（那正是它的用途），但**永远不持 `db-core` 跑长 IO**。
 - 锁中毒不 `unwrap`：`DB` 用 `into_inner()` 继续服务（数据在磁盘上，重启可恢复；
   把库变成"永久不可用"比继续服务更糟），`TableCache` 返回 `Corrupt` 错误。
 
