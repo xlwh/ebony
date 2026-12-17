@@ -89,6 +89,9 @@ impl Inner {
     }
 }
 
+/// 订阅的过滤条件：`(是否带 value, key 前缀)`。同条件的订阅共享一次批次构造。
+type SubFilter = (bool, Option<Vec<u8>>);
+
 /// 订阅者注册表。
 ///
 /// `Core` 与每个 [`Subscription`] 各持一份 `Arc`：`Subscription` 因此不必反向
@@ -135,7 +138,7 @@ impl Registry {
         }
         // 同一 `(include_values, prefix)` 的订阅共享一个批次；带前缀的订阅
         // 只构造命中该前缀的子集（DD-124）。订阅数很少，线性查重足够。
-        let mut cache: Vec<((bool, Option<Vec<u8>>), Arc<ChangeBatch>)> = Vec::new();
+        let mut cache: Vec<(SubFilter, Arc<ChangeBatch>)> = Vec::new();
         for s in subs.iter() {
             let key = (s.include_values, s.prefix.clone());
             let batch = match cache.iter().find(|(k, _)| *k == key) {

@@ -21,12 +21,7 @@ impl TempDir {
     pub fn new(tag: &str) -> Self {
         static SEQ: AtomicU32 = AtomicU32::new(0);
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "ebony-{}-{}-{}",
-            std::process::id(),
-            tag,
-            n
-        ));
+        let path = std::env::temp_dir().join(format!("ebony-{}-{}-{}", std::process::id(), tag, n));
         let _ = std::fs::remove_dir_all(&path);
         if let Err(e) = std::fs::create_dir_all(&path) {
             panic!("创建临时目录失败 {}: {e}", path.display());

@@ -65,6 +65,13 @@ pub type KeyValue = (Vec<u8>, Vec<u8>);
 /// 一次写入操作：`(key, Some(value))` = put，`(key, None)` = delete。
 pub type WriteOp = (Vec<u8>, Option<Vec<u8>>);
 
+/// 点查结果：**值 + 绝对过期时刻**（`None` = 永不过期，DD-122）。
+pub type ValueWithExpiry = (Vec<u8>, Option<u64>);
+
+/// [`DB::get_with_expiry`] / [`Core::get_with_expiry`] 的返回：
+/// `None` = key 不存在**或已过期**（两者不区分）。
+pub type ExpiryLookup = Result<Option<ValueWithExpiry>, Error>;
+
 /// 批量写入（12 篇 §2）。
 ///
 /// 一个 `WriteBatch` 共享**同一个 seqno 区间**：崩溃恢复时整批要么全在、要么全不在
@@ -1519,13 +1526,10 @@ impl Core {
 
         // 4) 容量水位与停顿控制（04 篇 §8）只**记账**，不在这里 flush / compaction：
         // 真正把 memtable 落盘、把 L0 压下去由 `DB` 门面在锁外做（DD-125）。
-        let event = self.stall.event(&self.version, 0);
-        match event.level {
-            StallLevel::Slow => Counters::inc(&self.counters.stall_slow),
-            StallLevel::Stop => Counters::inc(&self.counters.stall_stop),
-            _ => {}
-        }
-        self.last_stall = Some(event);
+        //
+        // 快照只在真进入 soft/slow/stop 时覆盖：把 `None` 也记进去，压力一消退
+        // `last_stall_event()` 就会立刻"忘掉"上一次停顿，事后无法复盘。
+        self.record_stall_event(true);
 
         // 5) 变更订阅（M5，DD-110）：写锁内**非阻塞**投递，队列满则丢最旧。
         //
@@ -1535,6 +1539,28 @@ impl Core {
         let seqno = self.change_seqno;
         self.watchers.publish(seqno, ops);
         Ok(())
+    }
+
+    /// 刷新停顿现场快照（10 篇 §5）。
+    ///
+    /// `count` = 是否同时记指标：写入路径记（`ebony_stall_*_total` 的口径是
+    /// "写入观测到该水位的次数"），flush 落盘后只刷新现场、不重复计数。
+    ///
+    /// 只在真正进入 soft/slow/stop 时覆盖：把 `None` 也写进去会让
+    /// `last_stall_event()` 在压力消退后立刻丢掉上一次停顿的现场。
+    fn record_stall_event(&mut self, count: bool) {
+        let event = self.stall.event(&self.version, self.imm.len());
+        if event.level == StallLevel::None {
+            return;
+        }
+        if count {
+            match event.level {
+                StallLevel::Slow => Counters::inc(&self.counters.stall_slow),
+                StallLevel::Stop => Counters::inc(&self.counters.stall_stop),
+                _ => {}
+            }
+        }
+        self.last_stall = Some(event);
     }
 
     /// 只写 ref（GC 回写用）：走标准 WAL + memtable 路径，但不重新决定 inline/vLog。
@@ -1998,7 +2024,7 @@ impl Core {
     ///
     /// 过期时刻是**写入时折算好的绝对值**，语义与 [`Self::get`] 相同：已过期的
     /// key 一律返回 `None`，不会把"过期的 at"交给调用方去判断。
-    pub fn get_with_expiry(&self, key: &[u8]) -> Result<Option<(Vec<u8>, Option<u64>)>, Error> {
+    pub fn get_with_expiry(&self, key: &[u8]) -> ExpiryLookup {
         Counters::inc(&self.counters.gets);
         match self.lookup(key)? {
             None => Ok(None),
@@ -2143,7 +2169,9 @@ impl Core {
     }
 
     fn scan_inner(&self, lo: Option<&[u8]>, hi: Option<&[u8]>) -> Result<Vec<KeyValue>, Error> {
-        Ok(self.scan_page(&self.snapshot_now(), lo, None, hi, None, false)?.0)
+        Ok(self
+            .scan_page(&self.snapshot_now(), lo, None, hi, None, false)?
+            .0)
     }
 
     /// 建一个变更订阅（M5，DD-110）。注册表本身线程安全，因此读锁足够。
@@ -2912,6 +2940,10 @@ impl Core {
             self.imm.remove(pos);
         }
 
+        // 这次 flush 新增了 L0 文件 ⇒ 按新版本刷新停顿现场（DD-125 把 flush 挪到
+        // 锁外之后，写入侧记到的是 flush **之前**的 L0 数，不刷新就会一直停在旧水位）。
+        self.record_stall_event(false);
+
         // 轮转 WAL + 删旧 WAL。
         //
         // **回滚点**：此刻 manifest 已提交 `SetLogNumber(new_log)`，但内存里的 WAL
@@ -3668,10 +3700,7 @@ impl Core {
     }
 
     /// [`Self::get_with_expiry`] 的解析部分：值体 + 绝对过期时刻。
-    fn resolve_found_with_expiry(
-        &self,
-        found: Found,
-    ) -> Result<Option<(Vec<u8>, Option<u64>)>, Error> {
+    fn resolve_found_with_expiry(&self, found: Found) -> ExpiryLookup {
         if found.value_ref.kind() == RefKind::Delete {
             return Ok(None);
         }
@@ -4083,13 +4112,12 @@ impl DB {
         loop {
             let need = {
                 let core = self.r();
-                let wal_hot = !core.opts.in_memory
-                    && core.wal.offset() * 10 >= core.wal.limit() * 9;
+                let wal_hot =
+                    !core.opts.in_memory && core.wal.offset() * 10 >= core.wal.limit() * 9;
                 // `imm` 非空 = flush 失败回滚留下的残块，必须优先补落盘。
                 !core.imm.is_empty()
                     || (!core.mem.is_empty()
-                        && (core.mem.approximate_size() >= core.opts.write_buffer_bytes
-                            || wal_hot))
+                        && (core.mem.approximate_size() >= core.opts.write_buffer_bytes || wal_hot))
             };
             if !need {
                 break;
@@ -4107,10 +4135,11 @@ impl DB {
             if !stop {
                 break;
             }
-            if {
+            let has_pending = {
                 let core = self.r();
                 !core.mem.is_empty() || !core.imm.is_empty()
-            } {
+            };
+            if has_pending {
                 self.flush_staged()?;
             }
             let rounds = self.compact_staged()?;
@@ -4164,7 +4193,7 @@ impl DB {
     ///
     /// 语义与 [`Self::get`] 完全一致：已过期的 key 返回 `None`，不暴露"已过期的
     /// 过期时刻"。`None` 的第二项表示该 key 永久有效。
-    pub fn get_with_expiry(&self, key: &[u8]) -> Result<Option<(Vec<u8>, Option<u64>)>, Error> {
+    pub fn get_with_expiry(&self, key: &[u8]) -> ExpiryLookup {
         self.r().get_with_expiry(key)
     }
 
@@ -4360,9 +4389,8 @@ impl DB {
         out.clear();
         out.extend_from_slice(&0u32.to_le_bytes()); // 行数占位
         let (count, has_more) = if reverse {
-            self.r().scan_rows_rev(
-                snapshot, lo, after, hi, limit, false, false, out, last_key,
-            )
+            self.r()
+                .scan_rows_rev(snapshot, lo, after, hi, limit, false, false, out, last_key)
         } else {
             self.r()
                 .scan_rows(snapshot, lo, after, hi, limit, false, false, out, last_key)
@@ -4398,8 +4426,9 @@ impl DB {
                 snapshot, lo, after, hi, limit, key_only, true, out, last_key,
             )
         } else {
-            self.r()
-                .scan_rows(snapshot, lo, after, hi, limit, key_only, true, out, last_key)
+            self.r().scan_rows(
+                snapshot, lo, after, hi, limit, key_only, true, out, last_key,
+            )
         }?;
         out[0..4].copy_from_slice(&(count as u32).to_le_bytes());
         Ok((count, has_more))
@@ -4620,9 +4649,7 @@ impl DB {
 
     /// 引擎内部写（跳过保留前缀校验）：命名空间数据用 `0x01` 开头。
     pub(crate) fn put_internal(&self, key: &[u8], value: &[u8]) -> Result<(), Error> {
-        self.write_staged(|core| {
-            core.write_internal(&[(key.to_vec(), Some(value.to_vec()))], None)
-        })
+        self.write_staged(|core| core.write_internal(&[(key.to_vec(), Some(value.to_vec()))], None))
     }
 
     /// 引擎内部删（跳过保留前缀校验）。

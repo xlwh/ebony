@@ -232,9 +232,10 @@ fn crc_of(io: &dyn IoBackend, path: &Path) -> Result<u32, Error> {
 fn copy_with_crc(io: &dyn IoBackend, src: &Path, dst: &Path) -> Result<(u64, u32), Error> {
     let mut chunks = FileChunks::open(io, src)?;
     let mut w = fs::File::create(dst).map_err(|e| io_err("backup_create", dst, e))?;
-    let stat = pump(|| chunks.next(), |b| {
-        w.write_all(b).map_err(|e| io_err("backup_write", dst, e))
-    })?;
+    let stat = pump(
+        || chunks.next(),
+        |b| w.write_all(b).map_err(|e| io_err("backup_write", dst, e)),
+    )?;
     w.sync_all().map_err(|e| io_err("backup_fsync", dst, e))?;
     Ok(stat)
 }

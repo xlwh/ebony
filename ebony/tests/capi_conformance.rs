@@ -14,8 +14,8 @@ use ebony::capi::{
     ebony_db_free, ebony_db_open, ebony_delete, ebony_error_free, ebony_flush, ebony_get,
     ebony_get_with_expiry, ebony_kv_array_free, ebony_multi_get, ebony_put, ebony_put_ttl,
     ebony_snapshot_cursor_new_v2, ebony_snapshot_free, ebony_snapshot_new, ebony_subscribe_v2,
-    ebony_subscription_free, ebony_write_batch, EbonyCursor, EbonyDb, EbonyError, EbonyKv,
-    EbonyOp, EbonySlice,
+    ebony_subscription_free, ebony_write_batch, EbonyCursor, EbonyDb, EbonyError, EbonyKv, EbonyOp,
+    EbonySlice,
 };
 use serde::Deserialize;
 use std::path::Path;
@@ -568,15 +568,7 @@ fn get_with_expiry_reports_ttl() {
             "put",
         );
         assert_ok(
-            ebony_put_ttl(
-                db,
-                b"ttl".as_ptr(),
-                3,
-                b"v".as_ptr(),
-                1,
-                60_000,
-                &mut err,
-            ),
+            ebony_put_ttl(db, b"ttl".as_ptr(), 3, b"v".as_ptr(), 1, 60_000, &mut err),
             &err,
             "put_ttl",
         );
@@ -792,8 +784,7 @@ fn snapshot_cursor_supports_reverse() {
         let mut len: usize = 0;
         let mut rows: usize = 0;
         // SAFETY: cur 有效；出参可写。
-        let rc =
-            unsafe { ebony_cursor_next_buf(cur, 2, &mut buf, &mut len, &mut rows, &mut err) };
+        let rc = unsafe { ebony_cursor_next_buf(cur, 2, &mut buf, &mut len, &mut rows, &mut err) };
         assert_ok(rc, &err, "next_buf");
         if len == 0 {
             break;
@@ -842,11 +833,16 @@ fn subscribe_prefix_filters_in_engine() {
         tx: mpsc::Sender<()>,
     }
 
-    unsafe extern "C" fn on_change(ctx: *mut std::os::raw::c_void, ops: *const EbonyOp, n: usize,
-                                   _seqno: u64) {
+    unsafe extern "C" fn on_change(
+        ctx: *mut std::os::raw::c_void,
+        ops: *const EbonyOp,
+        n: usize,
+        _seqno: u64,
+    ) {
         // SAFETY: ctx 是 Sink 的地址，生命周期覆盖整个订阅（测试内保证）。
         let sink = unsafe { &*(ctx as *const Sink) };
         let mut g = sink.keys.lock().unwrap();
+        // SAFETY: 回调期间 `ops` 指向 `n` 个有效的 `EbonyOp`（ABI 契约）。
         for op in unsafe { std::slice::from_raw_parts(ops, n) } {
             // SAFETY: 回调期间 key 有效。
             g.push(unsafe { std::slice::from_raw_parts(op.key, op.key_len) }.to_vec());

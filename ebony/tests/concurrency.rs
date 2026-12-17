@@ -359,9 +359,8 @@ fn slow_flush_does_not_block_reads() {
     o.levels.l0_soft_files = 1000;
     o.levels.l0_slow_files = 2000;
     o.levels.l0_stop_files = 3000;
-    let db = Arc::new(
-        DB::open_with_io(o, Arc::clone(&io) as Arc<dyn IoBackend>).expect("打开应成功"),
-    );
+    let db =
+        Arc::new(DB::open_with_io(o, Arc::clone(&io) as Arc<dyn IoBackend>).expect("打开应成功"));
 
     // 先铺一批数据并落盘（此时还没开延迟），让读者有稳定的命中集合。
     const PRELOAD: u32 = 2000;

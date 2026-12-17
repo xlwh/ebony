@@ -1291,17 +1291,7 @@ pub unsafe extern "C" fn ebony_subscribe(
     err: *mut EbonyError,
 ) -> *mut EbonySubscription {
     // SAFETY: 契约由调用方保证。
-    unsafe {
-        make_subscription(
-            db,
-            include_values != 0,
-            buffer,
-            None,
-            cb,
-            ctx,
-            err,
-        )
-    }
+    unsafe { make_subscription(db, include_values != 0, buffer, None, cb, ctx, err) }
 }
 
 /// 带**前缀过滤**的订阅（DD-124）：只投递 key 以 `prefix` 开头的变更。
