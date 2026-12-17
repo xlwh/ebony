@@ -6,6 +6,10 @@ rust-version = "1.75"
 publish = false
 description = "Ebony W1~W5 端到端 KPI harness（11 篇 §9）"
 
+# lint 门禁继承 workspace 根配置（见根 Cargo.toml 的 [workspace.lints]）。
+[lints]
+workspace = true
+
 [dependencies]
 # 合并为单 crate 后，harness 只依赖 `ebony`；`fault-inject` 提供 `io::FaultyFs`
 # 用于**独立于引擎内部计数**的 IO 字节对账（10 篇 224）。

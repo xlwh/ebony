@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 description = "Ebony 嵌入式 KV 引擎：WiscKey 式 KV 分离 + 可调分层 LSM"
 
+# lint 门禁继承 workspace 根配置（见根 Cargo.toml 的 [workspace.lints]）。
+[lints]
+workspace = true
+
 # 多语言封装（M1）：rlib 供 Rust 测试链接，cdylib/staticlib 供 Go/C/Java 调用。
 [lib]
 crate-type = ["rlib", "cdylib", "staticlib"]

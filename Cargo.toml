@@ -10,6 +10,18 @@ edition = "2021"
 rust-version = "1.80"
 license = "MIT OR Apache-2.0"
 
+# workspace 级 lint 门禁：统一各 crate 的编译期约束。
+# unsafe_op_in_unsafe_fn：Rust 2024 起默认 deny，提前锁定写法，避免 unsafe fn 内隐式 unsafe。
+# unused_must_use：忽略 `#[must_use]` 返回值（多为 Result/guard）在 KV 引擎里通常是真 bug。
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+# undocumented_unsafe_blocks：unsafe 块必须写明成立条件（安全审计基线）。
+[workspace.lints.clippy]
+too_many_arguments = "allow"
+undocumented_unsafe_blocks = "warn"
+
 [profile.release]
 debug = 1
 

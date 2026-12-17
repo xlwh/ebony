@@ -4,8 +4,11 @@
 set -uo pipefail
 
 BIN=${BIN:-./threeway}
-DATA=${DATA:-/root/bench/data}
-OUT=${OUT:-/root/bench/results}
+# 机器相关的绝对路径统一走 $BASE，默认值保持远端机上的老位置不变。
+BASE="${BASE:-/root/bench}"
+DATA=${DATA:-$BASE/data}
+OUT=${OUT:-$BASE/results}
+GO=${GO:-/usr/local/go/bin/go}
 CPU=${CPU:-0,1,3,5}
 N=${N:-100000}
 REPS=${REPS:-3}
@@ -27,9 +30,9 @@ ENVOUT="$OUT/env.txt"
   free -g | head -2
   cat /proc/loadavg
   echo "pin=$CPU GOMAXPROCS=4 n=$N reps=$REPS batch=$BATCH conc=$CONC"
-  /usr/local/go/bin/go version
-  echo "ebony_commit=$(cd /root/bench/ebony && git rev-parse --short HEAD 2>/dev/null || echo unknown)"
-  /root/bench/ebony/bench/three-way/threeway -h 2>&1 | head -3
+  "$GO" version
+  echo "ebony_commit=$(cd "$BASE/ebony" && git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+  "$BASE/ebony/bench/three-way/threeway" -h 2>&1 | head -3
 } > "$ENVOUT" 2>&1
 
 run_one() {

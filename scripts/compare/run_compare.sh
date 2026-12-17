@@ -14,7 +14,7 @@
 # 输出：$OUT/raw.tsv（每个 (engine,bench) 一行，已取中位数）+ $OUT/env.txt
 set -uo pipefail
 
-BASE=${BASE:-/root/bench}
+BASE="${BASE:-/root/bench}"
 EBN="$BASE/ebony/target/release/dbcmp"
 DBB="$BASE/rocksdb-8.11.4/db_bench"
 NUM=${NUM:-200000}
@@ -49,6 +49,11 @@ DBB_COMMON=(--num="$NUM" --value_size="$VSIZE" --enable_blob_files=1
 
 mkdir -p "$OUT"
 RAW="$OUT/raw.tsv"
+# 历史结果先留档再清空：直接 `: >` 会静默抹掉上一轮的 KPI 数据。
+# 备份名沿用 .tsv 扩展名，后续解析逻辑（只读 $RAW）不受影响。
+if [ -s "$RAW" ]; then
+  cp "$RAW" "${RAW%.*}.$(date +%Y%m%d-%H%M%S).tsv"
+fi
 : > "$RAW"
 
 # 环境快照：任何数字脱离 loadavg 都没有可比性
