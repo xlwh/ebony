@@ -11,7 +11,7 @@ KV 分离），目标是在"半读半写、value 4KB"的负载下用**默认配�
 | 文档 | 内容 | 什么时候看 |
 |---|---|---|
 | **本文** | 快速开始、默认值表、KV 分离与层级选择、运维工具 | 第一次接入 |
-| [`performance.md`](performance.md) | **性能口径与实测数据**、怎么自己测、五个"测错"的坑 | 评估性能、写基准、做容量规划 |
+| [`performance.md`](performance.md) | **性能口径与实测数据**、怎么自己测、七个"测错"的坑 | 评估性能、写基准、做容量规划 |
 | [`tuning.md`](tuning.md) | 调优指南：决策树、关键参数、按场景的配置、并发模型 | 负载偏离默认目标时 |
 | [`troubleshooting.md`](troubleshooting.md) | 错误码速查、故障排查、备份/监控/升级 | 出问题、上生产 |
 | [`multilang.md`](multilang.md) | C ABI 与 Go/Python/Java 接入、内存所有权、一致性测试 | 非 Rust 语言接入 |

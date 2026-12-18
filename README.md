@@ -10,7 +10,7 @@
 - 设计文档：[`docs/design/detailed/`](docs/design/detailed/README.md)（12 篇，每篇带自检清单）
 - 实施计划与进度：[`docs/plans/2026-12-08-ebony-implementation-plan.md`](docs/plans/2026-12-08-ebony-implementation-plan.md)
 - 决策登记表（DD-001~DD-125）：[`docs/design/detailed/README.md`](docs/design/detailed/README.md)
-- 实测报告：[`docs/bench/`](docs/bench/2026-12-16-ebony-vs-bbolt-badger-m1m6.md)
+- 实测报告：[`docs/bench/`](docs/bench/)（最新：[2026-12-18 本机 NVMe vs RocksDB](docs/bench/2026-12-18-local-nvme-vs-rocksdb.md)；另有三引擎与 ECS 轮）
 
 ## 快速开始
 

@@ -85,6 +85,20 @@ Rust 分配、Rust 释放**。ABI 只增不改，老绑定在新库上照常工�
 - 功能正确性：四引擎 × 14 条用例 `failures=0`；不可比的格子是能力差异
   （bbolt 无 TTL，badger 无区间删除），不是失败。
 
+**vs RocksDB 8.11.4**（2026-12-18，本机 NVMe 24 线程，单线程 4KB value；完整表格与
+根因见 [`../user/performance.md`](../user/performance.md) §3.1）：
+
+| 口径 | 写 | 未命中读 | 命中点查 | 范围扫描 |
+|---|---|---|---|---|
+| 引擎口径（tmpfs，不落盘） | **1.82× / 1.68×** | **1.80×** | 0.63× | 1.02× |
+| 真实盘冷读（丢页缓存） | — | — | **1.46×** | **5.16×** |
+| 真实盘写（默认持久化语义） | **0.13×** | — | — | — |
+
+引擎本身写快 1.8×、未命中读快 1.8×；端到端写只有 0.13×，是**持久化语义差**：
+ebony 每次 flush 都 `fdatasync` SST + manifest、关库同步 vLog 段，而 RocksDB 8.11.4
+默认对 flush 输出不做 fsync。这个倍数由"已 flush 的数据掉电后还在不在"决定，
+不是引擎优劣数字——需要更弱持久化换写吞吐的场景，目前请把这条算进来。
+
 ---
 
 ## 4. 什么时候别选它
@@ -129,7 +143,7 @@ C：链接 `libebony` 后调 `ebony_db_open` / `ebony_write_batch` / `ebony_curs
 | 你是 | 看 |
 |---|---|
 | 第一次接入 | [`../user/README.md`](../user/README.md)：快速开始、默认值表、已知边界 |
-| 评估性能 | [`../user/performance.md`](../user/performance.md)：口径、实测、五个"测错"的坑 |
+| 评估性能 | [`../user/performance.md`](../user/performance.md)：口径、实测、七个"测错"的坑 |
 | 要上生产 | [`../user/tuning.md`](../user/tuning.md) + [`../user/troubleshooting.md`](../user/troubleshooting.md) |
 | 非 Rust 语言 | [`../user/multilang.md`](../user/multilang.md)：C ABI、四个绑定、内存所有权 |
 | 要改引擎 | [`../dev/README.md`](../dev/README.md)：模块地图、读写路径、锁模型、门禁 |
