@@ -1,0 +1,13 @@
+engine	bench	rep	ops_per_s	p50_us	p99_us	read_bytes
+ebony	readrandom	1	12461	4.8	378.0	749559808
+ebony	readrandom	2	12977	4.6	317.8	735268864
+ebony	readrandom	3	13068	4.5	313.3	736579584
+ebony	seekrandom	1	1035	845.9	2765.3	646090752
+ebony	seekrandom	2	1089	850.7	1771.5	618582016
+ebony	seekrandom	3	1100	845.2	1712.6	624705536
+rocksdb	readrandom	1	11614	71.71	207.28	244854784
+rocksdb	readrandom	2	8895	115.28	206.52	163602432
+rocksdb	readrandom	3	7805	130.68	296.74	164700160
+rocksdb	seekrandom	1	211	5213.70	9900.00	615563264
+rocksdb	seekrandom	2	211	5109.00	11950.00	608399360
+rocksdb	seekrandom	3	208	5212.61	12633.33	617824320

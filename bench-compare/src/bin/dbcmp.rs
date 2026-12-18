@@ -40,6 +40,8 @@ struct Args {
     gc_threshold: f64,
     compression: i32,
     sync: bool,
+    /// 后台压缩（DD-127）开关：用于量化「同步压缩 vs 后台压缩」的写吞吐差异。
+    bg_compaction: bool,
     /// 已验证集合容量（DD-088）：>0 时跳过已校验 entry 的 CRC。默认 0=关闭。
     vlog_verify: usize,
 }
@@ -64,6 +66,7 @@ impl Default for Args {
             compression: 0,
             vlog_verify: 0,
             sync: false,
+            bg_compaction: true,
         }
     }
 }
@@ -91,6 +94,7 @@ fn parse_args() -> Args {
             "--compression" => a.compression = v().parse().unwrap_or(a.compression),
             "--sync" => a.sync = v().parse::<u8>().unwrap_or(1) != 0,
             "--vlog_verify" => a.vlog_verify = v().parse().unwrap_or(a.vlog_verify),
+            "--bg_compaction" => a.bg_compaction = v().parse::<u8>().unwrap_or(1) != 0,
             other => {
                 eprintln!("未知参数: {other}");
                 std::process::exit(2);
@@ -163,6 +167,7 @@ fn opts(a: &Args) -> Options {
     // 与 RocksDB 的 `--compression_type=none` 配平
     o.level_compression = vec![a.compression; 8];
     o.vlog_verify_entries = a.vlog_verify;
+    o.background_compaction = a.bg_compaction;
     o
 }
 

@@ -99,6 +99,7 @@ median() { sort -n | awk '{a[NR]=$1} END{ if(NR==0){print 0} else if(NR%2){print
 cv() { sort -n | awk '{a[NR]=$1; s+=$1} END{ if(NR<2){print 0; exit} m=s/NR; for(i=1;i<=NR;i++){d=a[i]-m; v+=d*d} sd=sqrt(v/NR); printf "%.2f\n", (m==0?0:sd/m*100) }'; }
 
 drop_cache() {
+  if [ "${DROP_CACHE:-1}" != "1" ]; then return; fi
   sync
   if [ -w /proc/sys/vm/drop_caches ]; then echo 3 > /proc/sys/vm/drop_caches
   else echo "  [warn] 无法丢页缓存（容器限制），本次读数为热缓存"; fi
@@ -125,6 +126,8 @@ measure() {
   for i in $(seq 1 "$REPEAT"); do
     local log="$OUT/$engine-$bench-$i.log" iof="$OUT/$engine-$bench-$i.io"
     [ "$fresh" = "1" ] && rm -rf "$dbdir"
+    # 每轮都丢页缓存，保证 REPEAT 各轮口径一致（否则只有第 1 轮是冷读）
+    drop_cache
     if [ "$engine" = "ebony" ]; then
       meter "$iof" "$EBN" --db "$dbdir" --benchmarks "$bench" "${EBN_COMMON[@]}" "$@" > "$log" 2>&1
       local line; line=$(grep '^BENCH' "$log" | tail -1)
@@ -151,7 +154,7 @@ measure() {
   rm -f "$opsf" "$p50f" "$p99f" "$wf" "$dbf"
 }
 
-echo "=== 配置：num=$NUM value=$VSIZE reads=$READS seek=$SEEK seek_reads=$SEEK_READS threads=$THREADS repeat=$REPEAT taskset=${TASKSET_CPU:-none} ==="
+echo "=== 配置：num=$NUM value=$VSIZE reads=$READS seek=$SEEK seek_reads=$SEEK_READS threads=$THREADS repeat=$REPEAT taskset=${TASKSET_CPU:-none} drop_cache=${DROP_CACHE:-1} ==="
 echo "=== 配平：min_blob=$MIN_BLOB blob_file=$BLOB_FILE block=$BLOCK target=$TARGET_FILE wbuf=$WRITE_BUF bloom=$BLOOM 压缩=none sync=off ==="
 echo "=== 环境：$(cat /proc/loadavg) ==="
 
@@ -161,15 +164,15 @@ measure rocksdb fillseq    "$BASE/data/rocks" 1
 measure ebony   fillrandom "$BASE/data/ebn" 1
 measure rocksdb fillrandom "$BASE/data/rocks" 1
 
-echo; echo "--- W2 点查（冷读尝试）---"
-drop_cache; measure ebony   readrandom  "$BASE/data/ebn" 0 --use_existing_db 1 --reads "$READS"
-drop_cache; measure rocksdb readrandom  "$BASE/data/rocks" 0 --use_existing_db=1 --reads="$READS"
-drop_cache; measure ebony   readmissing "$BASE/data/ebn" 0 --use_existing_db 1 --reads "$READS"
-drop_cache; measure rocksdb readmissing "$BASE/data/rocks" 0 --use_existing_db=1 --reads="$READS"
+echo; echo "--- W2 点查 ---"
+measure ebony   readrandom  "$BASE/data/ebn" 0 --use_existing_db 1 --reads "$READS"
+measure rocksdb readrandom  "$BASE/data/rocks" 0 --use_existing_db=1 --reads="$READS"
+measure ebony   readmissing "$BASE/data/ebn" 0 --use_existing_db 1 --reads "$READS"
+measure rocksdb readmissing "$BASE/data/rocks" 0 --use_existing_db=1 --reads="$READS"
 
 echo; echo "--- W3 范围扫描 ---"
-drop_cache; measure ebony   seekrandom "$BASE/data/ebn" 0 --use_existing_db 1 --reads "$SEEK_READS" --seek_nexts "$SEEK"
-drop_cache; measure rocksdb seekrandom "$BASE/data/rocks" 0 --use_existing_db=1 --reads="$SEEK_READS" --seek_nexts="$SEEK"
+measure ebony   seekrandom "$BASE/data/ebn" 0 --use_existing_db 1 --reads "$SEEK_READS" --seek_nexts "$SEEK"
+measure rocksdb seekrandom "$BASE/data/rocks" 0 --use_existing_db=1 --reads="$SEEK_READS" --seek_nexts="$SEEK"
 
 echo; echo "=== KPI 汇总（ours / rocks；W1/W3 越大越好，W2/WA/SA 越小越好）==="
 awk -F'\t' '
