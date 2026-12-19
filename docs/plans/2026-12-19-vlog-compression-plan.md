@@ -213,11 +213,18 @@ P3 实测后的定档（数据见 `docs/bench/2026-12-19-kpi-round.md` §8）：
 
 - 单测：压缩/不可压自适应（payload ≥ 原值时回退）、`len` 与 `logical_len` 不一致报 corrupt、
   截断 payload 报 corrupt、混段（v1/v2）扫描与 GC。
+  ✅ `writer.rs` 6 条 + `reader.rs` 2 条（混段、截断报 corrupt）全绿。
 - 回归：`read_path`、`block_cache`、`scan`、`snapshot`（快照读压缩前的老 entry）、
   `vlog_verify_entries=1`、`backup/restore` 往返。
-- 兼容矩阵：新写→新读 ✅；老库（v1 段）→新读 ✅；新库（压缩段）→老读 **显式报错** ✅。
+  ✅ `cargo test -p ebony --features fault-inject` 全绿（392 lib + 全部集成）；新增
+  `kv_separation::compressed_vlog_survives_gc_and_reopen`（跨 GC + 重开逐键一致）、
+  `backup::dir_backup_and_restore_roundtrip_with_compressed_vlog`（备份只读校验 + 还原校验）。
+- 兼容矩阵：新写→新读 ✅；老库（v1 段）→新读 ✅；新库（压缩段）→老读 **显式报错** ✅
+  （`SegmentMeta` 解码遇 `vlog_format > 1` 报 `BadPadding`）。
 - KPI：四口径（绑核/不绑核 × 无压缩/压缩）重跑；压缩口径下 SA 与 BlobDB 同档，
   写吞吐跌幅落在预估区间内。
+  ✅ 六口径已跑（多一组 `--fast=3`），SA `0.88×` 优于 BlobDB；写跌幅 `-46%~-71%`，
+  `-1` 档略低于预估下沿，已归因（4 KB 小块 frame 固定开销），见 §7。
 
 ## 6. 风险与不做的项
 
