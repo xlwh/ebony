@@ -14,7 +14,9 @@ use crate::io::{IoBackend, MappedBytes, OpenOpts, UnifiedFile};
 use crate::lsm::cache::{BlockCache, CachedBlock};
 use crate::types::bloom::BloomFilter;
 use crate::types::sst_block::Block;
-use crate::types::sst_block::{strip_raw_block, BLOCK_TYPE_BLOOM, BLOCK_TYPE_META};
+use crate::types::sst_block::{
+    normalize_uncompressed, strip_raw_block, BLOCK_TYPE_BLOOM, BLOCK_TYPE_META,
+};
 use crate::types::sst_index::{parse_index, upper_bound};
 use crate::types::sst_meta::{BlockHandle, Footer, MetaBlock, FOOTER_SIZE};
 use crate::types::value_ref::ValueRef;
@@ -264,13 +266,31 @@ impl SstReader {
             if let Some(bytes) = m.slice(handle.offset as usize, handle.len as usize) {
                 if hot {
                     if let Some(c) = &self.cache {
-                        // 拷一次进缓存，后续同一块的读就完全不用碰映射页。
-                        let owned = Arc::new(bytes.to_vec());
-                        c.insert(
-                            self.sst_id,
-                            idx,
-                            Arc::new(CachedBlock::new(Arc::clone(&owned))),
-                        );
+                        // 拷一次进缓存：压缩块先归一化成无压缩块（一次性解压 + 重算
+                        // CRC），之后每次命中都零解压、零分配。
+                        if !verified {
+                            Block::verify(bytes)?;
+                            self.mark_verified(idx);
+                        }
+                        match normalize_uncompressed(bytes)? {
+                            Some(plain) => {
+                                let owned = Arc::new(plain);
+                                c.insert(
+                                    self.sst_id,
+                                    idx,
+                                    Arc::new(CachedBlock::new(Arc::clone(&owned))),
+                                );
+                                return Ok((RawBlock::Owned(owned), true));
+                            }
+                            None => {
+                                let owned = Arc::new(bytes.to_vec());
+                                c.insert(
+                                    self.sst_id,
+                                    idx,
+                                    Arc::new(CachedBlock::new(Arc::clone(&owned))),
+                                );
+                            }
+                        }
                     }
                 }
                 return Ok((
@@ -285,11 +305,22 @@ impl SstReader {
         let raw = Arc::new(read_block(&*self.file, handle)?);
         if hot {
             if let Some(c) = &self.cache {
+                if !verified {
+                    Block::verify(&raw)?;
+                    self.mark_verified(idx);
+                }
+                let (bytes, was_compressed) = match normalize_uncompressed(&raw)? {
+                    Some(plain) => (Arc::new(plain), true),
+                    None => (Arc::clone(&raw), false),
+                };
                 c.insert(
                     self.sst_id,
                     idx,
-                    Arc::new(CachedBlock::new(Arc::clone(&raw))),
+                    Arc::new(CachedBlock::new(Arc::clone(&bytes))),
                 );
+                if was_compressed {
+                    return Ok((RawBlock::Owned(bytes), true));
+                }
             }
         }
         Ok((RawBlock::Owned(raw), verified))

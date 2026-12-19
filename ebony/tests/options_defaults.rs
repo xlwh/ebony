@@ -22,6 +22,11 @@ fn defaults_match_design_table() {
     assert_eq!(o.max_batch_bytes, 64 * MB);
     assert_eq!(o.write_buffer_bytes, 256 * MB as usize);
     assert!(o.sync_writes, "sync_writes 默认 true（DD-008）");
+    assert!(o.flush_sync, "flush_sync 默认 true");
+    assert!(
+        o.compaction_sync,
+        "compaction_sync 默认 true：manifest 立即提交，输出 SST 必须先落盘"
+    );
 
     // 2.2 层级
     let l = &o.levels;

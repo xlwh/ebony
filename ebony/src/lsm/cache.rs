@@ -44,6 +44,11 @@ pub struct BlockKey {
 ///
 /// 存的是**解压后、未解析**的块字节：读路径每次 `Block::parse` 成视图（零拷贝），
 /// 语义与不走缓存时完全一致；同时省掉了 pread + 解压两笔开销。
+///
+/// 压缩块在**入缓存前**就被 `normalize_uncompressed` 洗成 `COMPRESSION_NONE`
+/// （recovery 后的 CRC 也一并重算），所以缓存命中路径不再付 zstd 解压
+/// （见 `sst/reader.rs::raw_block`）。入缓存必须先 `Block::verify`，否则会
+/// 把损坏数据"洗"成一条合法 CRC。
 #[derive(Debug)]
 pub struct CachedBlock {
     pub raw: Arc<Vec<u8>>,

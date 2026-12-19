@@ -143,14 +143,7 @@ impl StallController {
     pub fn event(&self, v: &Version, immutable_count: usize) -> StallEvent {
         let level = self.evaluate(v, immutable_count);
         let l0 = v.level_file_count(0);
-        let delay = match level {
-            StallLevel::None | StallLevel::Soft | StallLevel::Stop => Duration::ZERO,
-            StallLevel::Slow => {
-                let over = l0.saturating_sub(self.levels.l0_slow_files);
-                let d = self.slow_delay_step.saturating_mul(over.max(1) as u32);
-                d.min(MAX_SLOW_DELAY)
-            }
-        };
+        let delay = self.delay_for(level, l0);
         let mut level_bytes = Vec::with_capacity(self.levels.max_level as usize + 1);
         for lv in 0..=self.levels.max_level {
             level_bytes.push(v.level_bytes(lv));
@@ -162,6 +155,28 @@ impl StallController {
             immutable_count,
             delay,
         }
+    }
+
+    /// `Slow` 水位的延迟：每多 1 个 L0 文件加一档，封顶 [`MAX_SLOW_DELAY`]。
+    fn delay_for(&self, level: StallLevel, l0: usize) -> Duration {
+        match level {
+            StallLevel::Slow => {
+                let over = l0.saturating_sub(self.levels.l0_slow_files);
+                let d = self.slow_delay_step.saturating_mul(over.max(1) as u32);
+                d.min(MAX_SLOW_DELAY)
+            }
+            _ => Duration::ZERO,
+        }
+    }
+
+    /// 写路径每次都要问"现在该睡多久"：只算延迟，**不采集现场**（`event` 会按层
+    /// 分配 `level_bytes`，不能压到每次写上）。
+    ///
+    /// 旧实现只把延迟写进 `StallEvent.delay` 供观察，`Slow` 水位实际上**没有
+    /// 任何背压**——L0 从 20 涨到 35 期间写的速度一点没降。
+    pub fn slow_delay(&self, v: &Version, immutable_count: usize) -> Duration {
+        let level = self.evaluate(v, immutable_count);
+        self.delay_for(level, v.level_file_count(0))
     }
 
     /// 是否应该阻塞写入（`Stop`）。
@@ -301,6 +316,29 @@ mod tests {
         assert_eq!(e.level_bytes[0], 21 * 1000);
         assert_eq!(e.level_bytes[1], 5000);
         assert_eq!(e.level_bytes[2], 7000);
+    }
+
+    #[test]
+    fn slow_delay_matches_event_delay() {
+        let c = StallController::default();
+        // 默认 slow=20，每多 1 个文件 50us，封顶 1ms
+        assert_eq!(c.slow_delay(&version_with_l0(19), 0), Duration::ZERO);
+        assert_eq!(
+            c.slow_delay(&version_with_l0(20), 0),
+            Duration::from_micros(50)
+        );
+        assert_eq!(
+            c.slow_delay(&version_with_l0(24), 0),
+            Duration::from_micros(200)
+        );
+        // 35 是 Stop 之前的最高 Slow 档：15 × 50us
+        assert_eq!(
+            c.slow_delay(&version_with_l0(35), 0),
+            Duration::from_micros(750)
+        );
+        // 与 event 里的 delay 必须一致（背压与观测口径不能分叉）
+        let e = c.event(&version_with_l0(24), 0);
+        assert_eq!(e.delay, Duration::from_micros(200));
     }
 
     #[test]

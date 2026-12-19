@@ -559,6 +559,43 @@ pub struct Block<'a> {
     compression: u8,
 }
 
+/// 把一块**已通过 CRC 校验**的块转成"无压缩块"字节（trailer 压缩位清零、重算 CRC）。
+///
+/// block cache 存的是归一化之后的字节：缓存命中时 `Block::parse_assuming_valid`
+/// 直接零拷贝借用，不再每次解压（默认 L2+ 是 zstd，否则每次命中点查都要解压 16KB）。
+///
+/// 已是无压缩块时返回 `Ok(None)`，调用方无需替换。
+/// **调用方必须先 [`Block::verify`]**：否则损坏的压缩数据会被重新算出合法 CRC。
+pub fn normalize_uncompressed(raw: &[u8]) -> Result<Option<Vec<u8>>, DecodeError> {
+    if raw.len() < BLOCK_TRAILER_SIZE {
+        return Err(DecodeError::Truncated {
+            need: BLOCK_TRAILER_SIZE,
+            have: raw.len(),
+        });
+    }
+    let compression = get_u8(raw, raw.len() - 9)?;
+    if compression == COMPRESSION_NONE {
+        return Ok(None);
+    }
+    if compression != COMPRESSION_ZSTD {
+        return Err(DecodeError::BadTag(compression));
+    }
+    let n_restarts = get_u32(raw, raw.len() - BLOCK_TRAILER_SIZE)?;
+    let block_type = get_u8(raw, raw.len() - 10)?;
+    let uncompressed_len = get_u32(raw, raw.len() - 8)? as usize;
+    let payload = decompress_block(&raw[..raw.len() - BLOCK_TRAILER_SIZE], uncompressed_len)?;
+
+    let mut out = Vec::with_capacity(payload.len() + BLOCK_TRAILER_SIZE);
+    out.extend_from_slice(&payload);
+    out.extend_from_slice(&n_restarts.to_le_bytes());
+    out.push(block_type);
+    out.push(COMPRESSION_NONE);
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    let crc = crc32c(&out);
+    out.extend_from_slice(&crc.to_le_bytes());
+    Ok(Some(out))
+}
+
 impl<'a> Block<'a> {
     /// 只校验 CRC（不解析 restarts）。
     ///
@@ -582,10 +619,33 @@ impl<'a> Block<'a> {
         Ok(())
     }
 
-    /// 解析 block 并校验 CRC。
+    /// 解析 block 并校验 CRC + restart 表。
+    ///
+    /// 读路径**不**走这里（它按块只读一次，见 [`parse_assuming_valid`]）；
+    /// 全量校验（`ebony verify`、测试）走这里，restart 表的完整校验只在此时付。
     pub fn parse(raw: &'a [u8]) -> Result<Self, DecodeError> {
         Self::verify(raw)?;
-        Self::parse_assuming_valid(raw)
+        let blk = Self::parse_assuming_valid(raw)?;
+        blk.validate_restarts()?;
+        Ok(blk)
+    }
+
+    /// 逐项校验 restart 偏移都落在 entries 区内。
+    ///
+    /// O(n_restarts)，属于全量校验动作；点查热路径不做（`locate_in_table`
+    /// 里每次取偏移都是越界检查的，损坏的偏移会以错误形式浮出，不会读越界）。
+    fn validate_restarts(&self) -> Result<(), DecodeError> {
+        let entries_len = self.entries_end - self.entries_start;
+        for i in 0..self.restart_count() {
+            let off = get_u32(&self.payload, self.entries_end + i * 4)?;
+            if off as usize >= entries_len {
+                return Err(DecodeError::LengthMismatch {
+                    declared: u64::from(off),
+                    actual: entries_len as u64,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// 解析 block，**假定 CRC 已校验过**（调用方必须已经 [`verify`](Self::verify)
@@ -640,20 +700,9 @@ impl<'a> Block<'a> {
         } else {
             (0, 0)
         };
-        let entries_len = entries_end - entries_start;
         // restart 表不物化成 `Vec<u32>`：它在 payload 尾部，按需读 4 字节即可。
-        // 这里只做越界校验 —— 点查每次都会 parse 一次块，省掉这 n 次 push 后
-        // 每次命中读少一次堆分配（S2）。
-        for i in 0..n_restarts {
-            let off = get_u32(&payload, entries_end + i * 4)?;
-            // restart offset 相对 entries 区起点，必须指向区内某条 entry 的起点。
-            if off as usize >= entries_len {
-                return Err(DecodeError::LengthMismatch {
-                    declared: u64::from(off),
-                    actual: entries_len as u64,
-                });
-            }
-        }
+        // 这里也不再逐项校验（每块 25 次左右的越界检查会落进每次命中点查）——
+        // 完整校验留给 `Block::parse`（verify 命令行/测试）。
         Ok(Block {
             payload,
             entries_end,

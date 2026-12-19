@@ -30,6 +30,37 @@ fn push_down(db: &mut DB) {
     db.compact_range(b"", b"\xff\xff").unwrap();
 }
 
+/// 压缩块进 block cache 时会被归一化成无压缩块（一次性解压 + 重算 CRC），
+/// 之后每次命中都走 `parse_assuming_valid` 零拷贝借用。这里连读多轮，
+/// 保证"首次入缓存"和"缓存命中"两条路径都返回原始值。
+#[test]
+fn compressed_blocks_read_back_after_cache_normalization() {
+    let d = TempDir::new("zstd-cache");
+    let mut o = opts(d.path());
+    o.level_compression = vec![3; 8]; // 全层 zstd，确保读的是压缩块
+    let mut db = DB::open(o).unwrap();
+
+    let val = vec![0xA5u8; 300];
+    for i in 0..600u32 {
+        db.put(format!("k{i:04}").as_bytes(), &val).unwrap();
+    }
+    db.flush().unwrap();
+    push_down(&mut db);
+
+    for round in 0..3 {
+        for i in 0..600u32 {
+            let k = format!("k{i:04}");
+            let got = db.get(k.as_bytes()).unwrap();
+            assert_eq!(got.as_deref(), Some(val.as_slice()), "第 {round} 轮 {k} 值不一致");
+        }
+    }
+
+    // 扫描路径同样要拿到原值（迭代器不吃 hot 缓存，但块解析共用同一条链路）
+    let rows = db.scan_range(b"k0000", b"k0600").unwrap();
+    assert_eq!(rows.len(), 600);
+    assert!(rows.iter().all(|kv| kv.1 == val));
+}
+
 #[test]
 fn newest_version_wins_across_memtable_l0_l1() {
     let d = TempDir::new("3layers");

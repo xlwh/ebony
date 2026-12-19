@@ -598,6 +598,19 @@ impl SkipList {
         }
     }
 
+    /// 从第一个 user_key `>= user_key` 的记录开始迭代。
+    ///
+    /// 与 `iter_from(lookup_key(user_key))` 等价，但不构造 probe key：
+    /// 点查（`MemTable::get_at`）每个 memtable 都走一次，省一次堆分配。
+    pub fn iter_user_key_from(&self, user_key: &[u8]) -> SkipIter<'_> {
+        SkipIter {
+            list: self,
+            cur: self
+                .find_ge_by(|nk| cmp_lookup_probe(nk, user_key))
+                .unwrap_or(NULL),
+        }
+    }
+
     /// 返回最后一个 `internal_key < target` 的记录（反向迭代用，M3）。
     pub fn seek_lt(&self, target: &[u8]) -> Option<Entry<'_>> {
         let node = self.find_lt(target)?;

@@ -11,7 +11,10 @@
 //! # 为什么用 tick 驱动而不是内部 sleep
 //!
 //! 限速器只回答"现在能不能拿 `bytes` 额度"，**不阻塞**。等待由调用方决定
-//! （`try_acquire` 失败 → 睡 1ms → `tick(1ms)` → 重试）。
+//! （`try_acquire` 失败 → 睡 1ms → 重试）。
+//!
+//! `try_acquire` 自己会按真实流逝时间补桶（后台 compaction 只走这条路径），
+//! `tick(elapsed)` 保留给需要"手动推进时间"的测试与阻塞等待。
 //!
 //! 这样做的两个好处：
 //!
@@ -20,7 +23,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// IO 类别。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +74,25 @@ struct Bucket {
     tokens: f64,
     /// 当前 tick 周期内 compaction 已用额度。
     compactor_used: f64,
+    /// 上次补桶时刻：`try_acquire` 也会按真实流逝时间补桶（见该方法的注释）。
+    last_refill: Instant,
+    /// 距离上次"compaction 份额周期"重置过了多久（周期 1 秒）。
+    period_elapsed: Duration,
+}
+
+impl Bucket {
+    fn refill(&mut self, cfg: RateLimitConfig, elapsed: Duration) {
+        let add = cfg.bytes_per_sec as f64 * elapsed.as_secs_f64();
+        let burst = cfg.burst_bytes.max(cfg.bytes_per_sec) as f64;
+        self.tokens = (self.tokens + add).min(burst);
+        // compaction 份额按 1 秒周期重置。旧实现以"桶补满"为周期边界，
+        // 持续 compaction 时桶永远补不满，份额会一路累积到永久拒绝。
+        self.period_elapsed += elapsed;
+        if self.period_elapsed >= Duration::from_secs(1) {
+            self.compactor_used = 0.0;
+            self.period_elapsed = Duration::ZERO;
+        }
+    }
 }
 
 /// 带宽闸门。
@@ -97,6 +119,8 @@ impl IoRateLimiter {
             bucket: Mutex::new(Bucket {
                 tokens: burst,
                 compactor_used: 0.0,
+                last_refill: Instant::now(),
+                period_elapsed: Duration::ZERO,
             }),
             throttled: AtomicU64::new(0),
             granted_gc: AtomicU64::new(0),
@@ -112,20 +136,15 @@ impl IoRateLimiter {
         self.cfg.bytes_per_sec > 0
     }
 
-    /// 补充额度（调用方按流逝时间推进）。
+    /// 补充额度（测试/调用方按流逝时间手动推进）。
     pub fn tick(&self, elapsed: Duration) {
         if !self.is_enabled() {
             return;
         }
-        let add = self.cfg.bytes_per_sec as f64 * elapsed.as_secs_f64();
-        let burst = self.cfg.burst_bytes.max(self.cfg.bytes_per_sec) as f64;
         // LOCK-ORDER: L7 rate-limit
         let mut b = self.bucket.lock().expect("rate limiter 锁中毒");
-        b.tokens = (b.tokens + add).min(burst);
-        // 每个 tick 周期重置 compaction 的配额占用（简化：以"桶满"为周期边界）
-        if b.tokens >= burst {
-            b.compactor_used = 0.0;
-        }
+        b.refill(self.cfg, elapsed);
+        b.last_refill = Instant::now();
     }
 
     /// 尝试获取 `bytes` 额度。返回 `true` 表示可以立即执行。
@@ -148,6 +167,14 @@ impl IoRateLimiter {
         }
         // LOCK-ORDER: L7 rate-limit
         let mut b = self.bucket.lock().expect("rate limiter 锁中毒");
+        // 按真实流逝时间补桶。旧实现只有 `acquire_blocking` 里 `tick(step)` 会补，
+        // 后台 compaction 只调 `try_acquire`，桶被吃空后就再也不会回血。
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(b.last_refill);
+        if !elapsed.is_zero() {
+            b.refill(self.cfg, elapsed);
+            b.last_refill = now;
+        }
         let need = bytes as f64;
         let burst = self.cfg.burst_bytes.max(self.cfg.bytes_per_sec) as f64;
         let cap = self.cfg.bytes_per_sec as f64 * self.cfg.compactor_share;
@@ -295,6 +322,32 @@ mod tests {
     }
 
     #[test]
+    fn try_acquire_refills_by_elapsed_time() {
+        // 后台 compaction 只调 try_acquire，没人替它 tick，桶必须自己能回血。
+        let l = limiter(1_000_000);
+        assert!(l.try_acquire(1_000_000, IoClass::Gc), "初始满桶");
+        assert!(!l.try_acquire(1, IoClass::Gc), "抽干后立刻再要应被拒");
+        std::thread::sleep(Duration::from_millis(50)); // 按 1MB/s 补约 50KB
+        assert!(
+            l.try_acquire(10_000, IoClass::Gc),
+            "try_acquire 应按真实流逝时间补桶"
+        );
+    }
+
+    #[test]
+    fn compaction_share_resets_every_second() {
+        let l = limiter(1000); // compaction 份额 0.5 → 每秒 500
+        assert!(l.try_acquire(500, IoClass::Compaction));
+        assert!(!l.try_acquire(1, IoClass::Compaction), "本周期份额已用完");
+        // 持续 compaction 时桶补不满，份额也必须按周期重置（旧实现会永久饿死）。
+        l.tick(Duration::from_secs(1));
+        assert!(
+            l.try_acquire(500, IoClass::Compaction),
+            "过了一个周期，compaction 份额应重置"
+        );
+    }
+
+    #[test]
     fn blocking_acquire_escapes_after_max_wait() {
         let l = limiter(1000);
         assert!(l.try_acquire(1000, IoClass::Gc));
@@ -340,16 +393,20 @@ mod tests {
             l.try_acquire(2000, IoClass::Compaction),
             "超过份额上限的单次 compaction 必须放行"
         );
-        // 补 1.5s：tokens 回到 500（未满桶，compactor_used 不被重置）
+        // 补 1.5s：tokens 回到 500，且跨过 1 秒周期 → 份额重置
         l.tick(Duration::from_millis(1500));
-        // 额度够 400，但本周期 compaction 份额已记满 → 仍被挡
         assert!(
-            !l.try_acquire(400, IoClass::Compaction),
+            l.try_acquire(400, IoClass::Compaction),
+            "新周期份额应恢复可用"
+        );
+        // 同一周期内份额又记满（400/500）→ 再要 200 被挡
+        assert!(
+            !l.try_acquire(200, IoClass::Compaction),
             "本周期份额应已记满"
         );
         // GC 不受份额约束，额度够就能用（G2）
-        assert!(l.try_acquire(400, IoClass::Gc));
-        assert_eq!(l.granted().1, 2000);
+        assert!(l.try_acquire(90, IoClass::Gc));
+        assert_eq!(l.granted().1, 2400);
     }
 
     #[test]

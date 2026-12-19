@@ -335,6 +335,14 @@ pub struct Options {
     /// 即使 `sync_writes=true`，`flush_sync=false` 也只能保证"已 ack 写不丢"，
     /// 不能保证"已经 flush 进 SST 的数据不丢" —— 后者要等 checkpoint。
     pub flush_sync: bool,
+    /// compaction 输出的 SST 是否 `fsync`（默认 `true`）。
+    ///
+    /// compaction 提交 manifest 是立即的，而 manifest 里指向的 SST 若还在页缓存，
+    /// 掉电后 manifest 会指向损坏文件 —— 所以默认必须同步落盘。
+    ///
+    /// 置 `false` 只在"数据可以整库重建"的批量导入场景有意义：写循环变快，
+    /// 代价是掉电后 manifest 可能指向上次未落盘的 SST，需要从头重建。
+    pub compaction_sync: bool,
     /// 后台 flush（S5，**默认 `false`**）：memtable 到水位后由引擎自己的
     /// `ebony-flush` worker 把 SST 写盘，触发它的那次 `put` 不再为落盘时长买单。
     ///
@@ -560,6 +568,7 @@ impl Options {
             sync_writes: true,
             group_commit: true,
             flush_sync: true,
+            compaction_sync: true,
             // 默认关：保持"put 返回时 SST 已落地"的历史语义（S5 的开关先给
             // 调用方 A/B，改默认值需要同步更新依赖该确定性的测试与文档）。
             background_flush: false,
@@ -2616,13 +2625,24 @@ impl Core {
                 return Ok((found, probed));
             }
         }
-        // ③ L1..Ln：层内文件按 smallest_key 升序，命中即返回（层序即新鲜度）
+        // ③ L1..Ln：层内文件按 smallest_key 升序且互不重叠（l_invariants），
+        // 先二分定位"最后一个 smallest_key <= key"的文件，只查它；未命中直接去下一层。
+        // 旧实现是整层线性扫 + 两次 slice 比较/file，miss 路径每层白跑一遍文件表。
         for level in 1..=self.opts.levels.max_level {
+            let idxs = self.version.level_idx(level);
+            if idxs.is_empty() {
+                continue;
+            }
+            // 契约外（区间重叠）时的兜底：从候选位置向前多查几个，命中语义不变。
+            let mut pos = idxs.partition_point(|&i| {
+                self.version.file_at(i).smallest_key.as_slice() <= key
+            });
             let mut touched = false;
-            for &i in self.version.level_idx(level) {
-                let f = self.version.file_at(i);
-                if key < f.smallest_key.as_slice() || key > f.largest_key.as_slice() {
-                    continue;
+            while pos > 0 {
+                pos -= 1;
+                let f = self.version.file_at(idxs[pos]);
+                if key > f.largest_key.as_slice() {
+                    break; // 该文件结束于 key 之前，更早的文件同样不可能命中
                 }
                 if !touched {
                     touched = true;
@@ -3902,8 +3922,9 @@ impl Core {
             level: plan.output_level,
             compression: comp,
             compression_level: comp_level,
-            // compaction 提交 manifest 是**立即**的，输出文件必须自己先落盘。
-            sync: true,
+            // compaction 提交 manifest 是**立即**的，输出文件必须自己先落盘
+            // （`Options::compaction_sync=false` 时由调用方承担重建代价）。
+            sync: self.opts.compaction_sync,
         };
         let floor = self.min_retained_seqno();
         // 只要这次 compaction 真的会动文件，就把回收下界推到当前保留水位：
@@ -4083,7 +4104,7 @@ impl Core {
                     compression: comp,
                     compression_level: comp_level,
                     // 同 compact_prepare：manifest 立即提交，输出必须先落盘。
-                    sync: true,
+                    sync: self.opts.compaction_sync,
                 }
             },
             self.opts.target_file_bytes,
@@ -5387,6 +5408,18 @@ impl DB {
     where
         F: FnOnce(&mut Core) -> Result<T, Error>,
     {
+        // 0) `Slow` 水位的真实背压（04 篇 §8）：在**拿写锁之前**睡一小段。
+        //
+        // 必须放在 `write_mu` 之前：拿到写锁再睡会把所有写者串成一条队，
+        // N 个写者各睡 1ms 就变成 N ms 的串行停顿（RocksDB 同样在取写互斥前 delay）。
+        // 延迟只读一次 core（短读锁），不采集 stall 现场、不分配。
+        let delay = {
+            let core = self.r();
+            core.stall.slow_delay(&core.version, core.imm.len())
+        };
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
         // LOCK-ORDER: L1 db-write-mu → L3 db-core（L3 只在短临界区内取）
         let writer = self.write_mu.lock().unwrap_or_else(|e| e.into_inner());
         // 1) 写前泄压：WAL 逼近上限 / memtable 超限 / L0 到 Stop 时先做 staged 维护。

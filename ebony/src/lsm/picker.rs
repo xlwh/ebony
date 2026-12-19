@@ -501,9 +501,39 @@ fn build_compaction(
         .position(|f| f.largest_key.as_slice() > pointer)
         .unwrap_or(0);
     let chosen = files[idx].clone();
-    let inputs = vec![chosen.clone()];
+    let mut inputs = vec![chosen];
     let (mut lo, mut hi) = range_of(&inputs);
     let overlaps = overlapping(v, output_level, &lo, &hi);
+    // `max_compaction_bytes`：种子文件与下层有重叠（即这轮已经要真重写）时，
+    // 把本层相邻文件并进同一轮（RocksDB 的 input expansion）——同一段下层数据
+    // 只被重写一次，write amp 更低。输入总量用 `max_compaction_bytes` 封顶：
+    // 单次 compaction 过长会拖慢 L0 排空、把写者推到 Stop 水位。
+    //
+    // 种子文件无论多大都要压（否则这一层永远压不下去）；trivial move 不扩张，
+    // 免得把那条款路径变成真实重写。
+    if !overlaps.is_empty() && opts.max_compaction_bytes > 0 {
+        let mut total: u64 = inputs.iter().map(|f| f.file_size).sum();
+        let mut next = idx + 1;
+        while next < files.len() {
+            let add = files[next].file_size;
+            if total.saturating_add(add) > opts.max_compaction_bytes {
+                break;
+            }
+            total += add;
+            inputs.push(files[next].clone());
+            next += 1;
+        }
+        if inputs.len() > 1 {
+            let (nlo, nhi) = range_of(&inputs);
+            lo = nlo;
+            hi = nhi;
+        }
+    }
+    let overlaps = if inputs.len() > 1 {
+        overlapping(v, output_level, &lo, &hi)
+    } else {
+        overlaps
+    };
     // 同 L0 分支：输出区间 = inputs ∪ overlaps，判定必须用完整区间。
     absorb(&overlaps, &mut lo, &mut hi);
     let grandparents = overlapping(v, output_level.saturating_add(1), &lo, &hi);
@@ -800,6 +830,45 @@ mod tests {
             !c.is_trivial_move,
             "trivial_move=false 时必须真重写，不能零字节下推"
         );
+    }
+
+    #[test]
+    fn max_compaction_bytes_caps_input_expansion() {
+        // L1 三个文件各 100B，L2 有重叠 ⇒ 触发真重写，允许把相邻文件一起并进来
+        let v = version_with(vec![
+            meta(1, 1, "a", "c", 100, 1),
+            meta(2, 1, "d", "f", 100, 2),
+            meta(3, 1, "g", "i", 100, 3),
+            meta(4, 2, "b", "h", 100, 4),
+        ]);
+        // 默认 4GB 上限 ⇒ 三个文件并成一轮
+        let o = LevelOptions {
+            base_level_bytes: 100,
+            ..LevelOptions::default()
+        };
+        let c = pick(&v, &o).unwrap();
+        assert_eq!(c.inputs.len(), 3, "上限足够大时应把相邻文件并进同一轮");
+        assert_eq!(c.overlaps.len(), 1);
+
+        // 上限 250 ⇒ 只能并进第二个文件（100+100 ≤ 250 < 300）
+        let capped = LevelOptions {
+            base_level_bytes: 100,
+            max_compaction_bytes: 250,
+            ..LevelOptions::default()
+        };
+        let c2 = pick(&v, &capped).unwrap();
+        assert_eq!(c2.inputs.len(), 2, "输入总量应被 max_compaction_bytes 封顶");
+        assert_eq!(c2.inputs[0].sst_id, 1);
+        assert_eq!(c2.inputs[1].sst_id, 2);
+
+        // 种子文件本身超过上限也必须压（否则这一层永远压不下去）
+        let tiny = LevelOptions {
+            base_level_bytes: 100,
+            max_compaction_bytes: 1,
+            ..LevelOptions::default()
+        };
+        let c3 = pick(&v, &tiny).unwrap();
+        assert_eq!(c3.inputs.len(), 1, "种子文件不受上限约束");
     }
 
     #[test]

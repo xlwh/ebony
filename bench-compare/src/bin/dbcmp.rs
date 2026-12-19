@@ -42,6 +42,8 @@ struct Args {
     sync: bool,
     /// `Options::flush_sync`：flush 是否同步落盘（默认 1，与历史行为一致）。
     flush_sync: bool,
+    /// `Options::compaction_sync`：compaction 输出 SST 是否 fsync（默认 1）。
+    compaction_sync: bool,
     /// 后台压缩（DD-127）开关：用于量化「同步压缩 vs 后台压缩」的写吞吐差异。
     bg_compaction: bool,
     /// 后台 flush（S5）开关：用于量化「写线程落 SST vs 后台 worker 落 SST」的
@@ -51,6 +53,9 @@ struct Args {
     gc_auto: bool,
     /// compaction 归并并行度（S5）。1 = 单线程（默认）。
     compaction_threads: usize,
+    /// `Options::io_rate_limit_bytes_per_sec`：0 = 不限速（默认）。
+    /// 用于验证「后台 compaction 只调 try_acquire」时的补桶行为（B1）。
+    io_rate_limit: u64,
     /// 已验证集合容量（DD-088）：>0 时跳过已校验 entry 的 CRC。默认 0=关闭。
     vlog_verify: usize,
     /// mmap 预读建议（S3）：willneed（默认）/ random / none。
@@ -86,10 +91,12 @@ impl Default for Args {
             async_group: 32,
             sync: false,
             flush_sync: true,
+            compaction_sync: true,
             bg_compaction: true,
             bg_flush: false,
             gc_auto: false,
             compaction_threads: 1,
+            io_rate_limit: 0,
         }
     }
 }
@@ -117,6 +124,8 @@ fn parse_args() -> Args {
             "--compression" => a.compression = v().parse().unwrap_or(a.compression),
             "--sync" => a.sync = v().parse::<u8>().unwrap_or(1) != 0,
             "--flush_sync" => a.flush_sync = v().parse::<u8>().unwrap_or(1) != 0,
+            "--compaction_sync" => a.compaction_sync = v().parse::<u8>().unwrap_or(1) != 0,
+            "--io_rate_limit" => a.io_rate_limit = v().parse().unwrap_or(0),
             "--vlog_verify" => a.vlog_verify = v().parse().unwrap_or(a.vlog_verify),
             "--mmap_advice" => {
                 let raw = v();
@@ -200,11 +209,12 @@ fn opts(a: &Args) -> Options {
     o.sync_writes = a.sync;
     o.group_commit = a.group_commit;
     o.flush_sync = a.flush_sync;
+    o.compaction_sync = a.compaction_sync;
     o.target_file_bytes = a.target_file_size;
     o.vlog_segment_bytes = a.vlog_segment;
     o.vlog_gc_threshold = a.gc_threshold;
     o.vlog_gc_min_bytes = 8 * 1024 * 1024;
-    o.io_rate_limit_bytes_per_sec = 0;
+    o.io_rate_limit_bytes_per_sec = a.io_rate_limit;
     // 与 RocksDB 的 `--compression_type=none` 配平
     o.level_compression = vec![a.compression; 8];
     o.vlog_verify_entries = a.vlog_verify;
