@@ -36,13 +36,23 @@ BLOCK=16384
 TARGET_FILE=$((16*1024*1024))
 WRITE_BUF=$((64*1024*1024))
 BLOOM=10
+# 值内容口径（P0，见 docs/plans/2026-12-19-vlog-compression-plan.md §0）：
+# 压缩类 KPI 只有在两侧数据可压缩性一致时才可比。`mixed` 逐字节复刻 db_bench 的
+# 生成器；`z` 仅为对齐历史数据，不可用于压缩比结论。
+VPAT=${VPAT:-mixed}
+# 压缩口径（两侧同一个 codec）：0/none = 不压；1/zstd = SST/blob 块压缩。
+# 注意 ebony 的 `level_compression` 只作用于 SST 块，vLog 不压（见
+# docs/plans/2026-12-19-vlog-compression-plan.md），所以该口径下空间放大基本不受压缩影响。
+COMP=${COMP:-0}
+RCOMP=${RCOMP:-none}
 
 EBN_COMMON=(--num "$NUM" --value_size "$VSIZE" --inline_max "$MIN_BLOB"
   --block_size "$BLOCK" --target_file_size "$TARGET_FILE" --write_buffer "$WRITE_BUF"
-  --bloom_bits "$BLOOM" --vlog_segment "$BLOB_FILE" --gc_threshold 0.2 --compression 0)
+  --bloom_bits "$BLOOM" --vlog_segment "$BLOB_FILE" --gc_threshold 0.2
+  --compression "$COMP" --value_pattern "$VPAT")
 DBB_COMMON=(--num="$NUM" --value_size="$VSIZE" --enable_blob_files=1
   --min_blob_size="$MIN_BLOB" --blob_file_size="$BLOB_FILE"
-  --compression_type=none --blob_compression_type=none
+  --compression_type="$RCOMP" --blob_compression_type="$RCOMP"
   --block_size="$BLOCK" --target_file_size_base="$TARGET_FILE"
   --write_buffer_size="$WRITE_BUF" --bloom_bits="$BLOOM"
   --threads="$THREADS" --sync=0 --disable_wal=0)
@@ -64,7 +74,15 @@ fi
   echo "loadavg=$(cat /proc/loadavg)"
   echo "num=$NUM vsize=$VSIZE reads=$READS seek=$SEEK seek_reads=$SEEK_READS"
   echo "taskset_cpu=${TASKSET_CPU:-none} repeat=$REPEAT threads=$THREADS"
-  echo "match: min_blob=$MIN_BLOB blob_file=$BLOB_FILE block=$BLOCK target=$TARGET_FILE wbuf=$WRITE_BUF bloom=$BLOOM compression=none sync=off"
+  echo "value_pattern=$VPAT（rocksdb 侧为 db_bench 内置生成器，两者可压缩性一致）"
+  # 口径自证：dbcmp 启动时会打印该口径下值的实测 zstd -1 压缩比，落进 env.txt，
+  # 免得以后又出现"两侧数据不同却直接比压缩口径指标"。
+  probe=$(mktemp -d)
+  vratio=$("$EBN" --db "$probe/db" --benchmarks fillseq --num 1 --value_size "$VSIZE" \
+    --value_pattern "$VPAT" 2>&1 | sed -n 's/.*value_zstd_ratio \([0-9.]*\).*/\1/p')
+  rm -rf -- "$probe"
+  echo "value_zstd_ratio=${vratio:-unknown}（dbcmp 侧实测，zstd -1）"
+  echo "match: min_blob=$MIN_BLOB blob_file=$BLOB_FILE block=$BLOCK target=$TARGET_FILE wbuf=$WRITE_BUF bloom=$BLOOM compression=ebony:$COMP/rocks:$RCOMP sync=off"
   echo "ebony=$(sha256sum "$EBN" 2>/dev/null | cut -d' ' -f1)"
   echo "rocksdb_db_bench=$(sha256sum "$DBB" 2>/dev/null | cut -d' ' -f1)"
 } > "$OUT/env.txt"
@@ -154,8 +172,8 @@ measure() {
   rm -f "$opsf" "$p50f" "$p99f" "$wf" "$dbf"
 }
 
-echo "=== 配置：num=$NUM value=$VSIZE reads=$READS seek=$SEEK seek_reads=$SEEK_READS threads=$THREADS repeat=$REPEAT taskset=${TASKSET_CPU:-none} drop_cache=${DROP_CACHE:-1} ==="
-echo "=== 配平：min_blob=$MIN_BLOB blob_file=$BLOB_FILE block=$BLOCK target=$TARGET_FILE wbuf=$WRITE_BUF bloom=$BLOOM 压缩=none sync=off ==="
+echo "=== 配置：num=$NUM value=$VSIZE reads=$READS seek=$SEEK seek_reads=$SEEK_READS threads=$THREADS repeat=$REPEAT taskset=${TASKSET_CPU:-none} drop_cache=${DROP_CACHE:-1} value_pattern=$VPAT comp=ebony:$COMP/rocks:$RCOMP ==="
+echo "=== 配平：min_blob=$MIN_BLOB blob_file=$BLOB_FILE block=$BLOCK target=$TARGET_FILE wbuf=$WRITE_BUF bloom=$BLOOM 压缩=ebony:$COMP/rocks:$RCOMP sync=off ==="
 echo "=== 环境：$(cat /proc/loadavg) ==="
 
 echo; echo "--- W1 写吞吐 ---"

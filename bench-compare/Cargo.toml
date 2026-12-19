@@ -14,6 +14,8 @@ workspace = true
 # 合并为单 crate 后，harness 只依赖 `ebony`；`fault-inject` 提供 `io::FaultyFs`
 # 用于**独立于引擎内部计数**的 IO 字节对账（10 篇 224）。
 ebony = { path = "../ebony", features = ["fault-inject"] }
+# `--value_pattern` 口径自证：实测值内容的 zstd 压缩比（与引擎侧压缩无关）。
+zstd = "0.13"
 
 # M5 后续：与纯 Rust LevelDB（rusty-leveldb）对比的基准二进制 ldb 用。
 [dependencies.rusty-leveldb]

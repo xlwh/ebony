@@ -22,12 +22,48 @@ use ebony::{Options, WriteBatch, DB};
 use std::path::PathBuf;
 use std::time::Instant;
 
+/// 值内容生成口径（见 docs/plans/2026-12-19-vlog-compression-plan.md §0）。
+///
+/// 压缩类 KPI（空间放大、压缩比）只有在**两侧数据可压缩性一致**时才可比：
+/// 历史上 `dbcmp` 用全 `0x5A`（≈300× 可压），而 db_bench 用内置伪随机（≈2.1×），
+/// 于是「压缩口径空间放大 1.85×」里混进了数据差异。故新增本选项：
+///
+/// - `z`：全 `0x5A`，仅为与历史数据对齐，**不可用于压缩比结论**；
+/// - `random`：单条不可压（64 块轮转，避免整库重复带来的跨条收益）；
+/// - `mixed`（默认）：逐字节复刻 db_bench 的 `RandomGenerator`，可压缩性与 db_bench 一致。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ValuePattern {
+    Z,
+    Random,
+    Mixed,
+}
+
+impl ValuePattern {
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "z" => Some(Self::Z),
+            "random" => Some(Self::Random),
+            "mixed" => Some(Self::Mixed),
+            _ => None,
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Self::Z => "z",
+            Self::Random => "random",
+            Self::Mixed => "mixed",
+        }
+    }
+}
+
 struct Args {
     db: PathBuf,
     benchmarks: String,
     num: u64,
     reads: u64,
     value_size: usize,
+    /// 值内容口径。默认 `mixed`：与 db_bench 同可压缩性。
+    value_pattern: ValuePattern,
     seek_nexts: u64,
     use_existing_db: bool,
     // 与 RocksDB 侧配平的引擎参数
@@ -75,6 +111,7 @@ impl Default for Args {
             num: 1_000_000,
             reads: 100_000,
             value_size: 4096,
+            value_pattern: ValuePattern::Mixed,
             seek_nexts: 256,
             use_existing_db: false,
             inline_max: 512,
@@ -112,6 +149,16 @@ fn parse_args() -> Args {
             "--num" => a.num = v().parse().unwrap_or(a.num),
             "--reads" => a.reads = v().parse().unwrap_or(a.reads),
             "--value_size" => a.value_size = v().parse().unwrap_or(a.value_size),
+            "--value_pattern" => {
+                let raw = v();
+                match ValuePattern::parse(&raw) {
+                    Some(p) => a.value_pattern = p,
+                    None => {
+                        eprintln!("--value_pattern 只接受 z|random|mixed，得到 {raw}");
+                        std::process::exit(2);
+                    }
+                }
+            }
             "--seek_nexts" => a.seek_nexts = v().parse().unwrap_or(a.seek_nexts),
             "--use_existing_db" => a.use_existing_db = v().parse::<u8>().unwrap_or(1) != 0,
             "--inline_max" => a.inline_max = v().parse().unwrap_or(a.inline_max),
@@ -155,6 +202,96 @@ fn parse_args() -> Args {
 /// 与 db_bench 相同的 16 字节 key（`%016d`）。
 fn key_of(i: u64) -> Vec<u8> {
     format!("{i:016}").into_bytes()
+}
+
+/// 复刻 RocksDB `Random`（`util/random.h`，MINSTD：M = 2^31-1、A = 16807）。
+/// `mixed` 口径要与 db_bench 逐字节一致，所以随机数必须同源。
+struct RocksRandom(u32);
+
+impl RocksRandom {
+    fn new(seed: u32) -> Self {
+        let s = seed & 0x7FFF_FFFF;
+        Self(if s != 0 { s } else { 1 })
+    }
+    fn next(&mut self) -> u32 {
+        const M: u64 = 2_147_483_647;
+        let product = self.0 as u64 * 16807;
+        let mut s = ((product >> 31) + (product & M)) as u32;
+        if s as u64 > M {
+            s -= M as u32;
+        }
+        self.0 = s;
+        s
+    }
+    fn uniform(&mut self, n: u32) -> u32 {
+        self.next() % n
+    }
+}
+
+/// 按口径产出值字节；`next_value` 与 db_bench `RandomGenerator::Generate()` 同语义：
+/// 顺序取值，装不下一条时回到缓冲起点。
+struct ValueGen {
+    buf: Vec<u8>,
+    vsize: usize,
+    pos: usize,
+}
+
+impl ValueGen {
+    fn new(pattern: ValuePattern, vsize: usize) -> Self {
+        let vsize = vsize.max(1);
+        let buf = match pattern {
+            ValuePattern::Z => vec![0x5Au8; vsize],
+            // 64 块轮转：单条完全随机（压缩比 = 1.0）；跨条重复只为省内存，
+            // **不得**据此推断段级压缩收益。
+            ValuePattern::Random => {
+                let mut r = RocksRandom::new(0x1234_5678);
+                let mut b = vec![0u8; vsize * 64];
+                for x in b.iter_mut() {
+                    *x = r.uniform(256) as u8;
+                }
+                b
+            }
+            // 逐字节复刻 db_bench：`Random rnd(301)`，每段 100 B =
+            // `CompressibleString(rnd, 0.5, 100)` = 50 B 随机重复两遍；
+            // 池子按 db_bench 的 `max(1048576, value_size)` 补齐。
+            ValuePattern::Mixed => {
+                let mut r = RocksRandom::new(301);
+                let mut buf = Vec::with_capacity(1_048_576 + 100);
+                while buf.len() < 1_048_576usize.max(vsize) {
+                    let mut raw = [0u8; 50];
+                    for x in raw.iter_mut() {
+                        *x = r.uniform(127) as u8;
+                    }
+                    buf.extend_from_slice(&raw);
+                    buf.extend_from_slice(&raw);
+                }
+                buf
+            }
+        };
+        Self { buf, vsize, pos: 0 }
+    }
+
+    fn next_value(&mut self) -> &[u8] {
+        if self.pos + self.vsize > self.buf.len() {
+            self.pos = 0;
+        }
+        self.pos += self.vsize;
+        &self.buf[self.pos - self.vsize..self.pos]
+    }
+}
+
+/// 实测该口径下值的 zstd -1 压缩比（采样 8 条取均值），写进结果行自证口径。
+fn value_zstd_ratio(pattern: ValuePattern, vsize: usize) -> f64 {
+    let mut g = ValueGen::new(pattern, vsize);
+    let mut sum = 0.0;
+    for _ in 0..8 {
+        let v = g.next_value();
+        match zstd::bulk::compress(v, 1) {
+            Ok(c) => sum += v.len() as f64 / c.len().max(1) as f64,
+            Err(_) => return 0.0,
+        }
+    }
+    sum / 8.0
 }
 
 /// 确定性伪随机（xorshift64*），保证可复现。
@@ -229,7 +366,13 @@ fn opts(a: &Args) -> Options {
 
 fn main() {
     let a = parse_args();
-    let value = vec![0x5Au8; a.value_size];
+    let mut vgen = ValueGen::new(a.value_pattern, a.value_size);
+    eprintln!(
+        "# value_pattern {} value_size {} value_zstd_ratio {:.2} (zstd -1, n=8)",
+        a.value_pattern.name(),
+        a.value_size,
+        value_zstd_ratio(a.value_pattern, a.value_size)
+    );
 
     let w0 = proc_io("write_bytes");
     let r0 = proc_io("read_bytes");
@@ -248,7 +391,8 @@ fn main() {
             for i in 0..a.num {
                 let k = key_of(i);
                 let s = Instant::now();
-                db.put(&k, &value).expect("put 失败");
+                let v = vgen.next_value();
+                db.put(&k, v).expect("put 失败");
                 lat.push(s.elapsed().as_nanos() as u64);
             }
             let t = Instant::now();
@@ -274,7 +418,8 @@ fn main() {
             for _ in 0..a.num {
                 let k = key_of(rng.below(a.num));
                 let s = Instant::now();
-                db.put(&k, &value).expect("put 失败");
+                let v = vgen.next_value();
+                db.put(&k, v).expect("put 失败");
                 lat.push(s.elapsed().as_nanos() as u64);
             }
             let t = Instant::now();
@@ -305,7 +450,7 @@ fn main() {
             for i in 0..a.num {
                 let k = key_of(i);
                 let mut b = WriteBatch::new();
-                b.put(&k, &value);
+                b.put(&k, vgen.next_value());
                 let s = Instant::now();
                 let h = db.write_async(&b).expect("write_async 失败");
                 lat.push(s.elapsed().as_nanos() as u64);
