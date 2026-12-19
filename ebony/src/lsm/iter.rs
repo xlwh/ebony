@@ -24,7 +24,7 @@
 use crate::lsm::memtable::{Entry, SkipIter, SkipIterRev};
 use crate::lsm::sst::reader::RawBlock;
 use crate::lsm::sst::{SstError, SstReader, SstValue};
-use crate::types::sst_block::{decode_entry, locate_in_payload, Block, COMPRESSION_NONE};
+use crate::types::sst_block::{decode_entry, locate_in_table, Block, COMPRESSION_NONE};
 use crate::types::value_ref::{ValueRef, EXPIRY_PREFIX};
 use std::sync::Arc;
 
@@ -174,8 +174,8 @@ struct SstCursor {
     /// 下一个要加载的块下标。
     next_block: usize,
     src: BlockSrc,
-    /// 当前块 restart 表（跨块复用同一个 `Vec`）。
-    restarts: Vec<u32>,
+    /// 当前块 restart 表（裸字节，跨块复用同一个 `Vec`）。
+    restarts: Vec<u8>,
     /// 当前块 entries 区长度（payload 内偏移）。
     entries_end: usize,
     /// 下一个待解码条目在 payload 内的偏移。
@@ -335,7 +335,7 @@ impl SstCursor {
         };
         // 块内二分：先按 restart 表跳到最近的锚点，再线性推进到 `>= target`。
         let mut scratch = std::mem::take(key);
-        let start = locate_in_payload(data, restarts, target, &mut scratch)?;
+        let start = locate_in_table(data, restarts, target, &mut scratch)?;
         *key = scratch;
         *cur = start;
         Ok(())

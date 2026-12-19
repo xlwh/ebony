@@ -30,7 +30,7 @@ use crate::vlog::{RawEntry, VlogError};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 /// 已验证 entry 集合的默认条目上限（约 1MB 内存）。
 ///
@@ -53,7 +53,10 @@ pub struct VlogReader {
     ///
     /// 只缓存 `Some`：后端不支持 mmap（`FaultyFs`/`io_uring`）或文件为空时
     /// 不缓存，下次读再试 —— 这样活跃段刚创建时不会把"空文件"永久钉在缓存里。
-    maps: Mutex<HashMap<u32, Arc<dyn MappedBytes>>>,
+    ///
+    /// 用 `RwLock` 而不是 `Mutex`：点查命中的快路径只做 `get` + `Arc::clone`，
+    /// 多读线程并发时不该互相串行（写入只发生在段首次被映射 / 被删除时）。
+    maps: RwLock<HashMap<u32, Arc<dyn MappedBytes>>>,
     /// **已验证 entry 集合**（方案 1 的正确形态，见 DD-088）。
     verified: VerifiedSet,
 }
@@ -79,7 +82,7 @@ impl VlogReader {
             cache: Mutex::new(HashMap::new()),
             reads: AtomicU64::new(0),
             read_bytes: AtomicU64::new(0),
-            maps: Mutex::new(HashMap::new()),
+            maps: RwLock::new(HashMap::new()),
             verified: VerifiedSet::new(VERIFIED_CAPACITY),
         }
     }
@@ -374,7 +377,7 @@ impl VlogReader {
         // 若留着旧段的映射，下一个同 id 的新段会读到**旧文件的内容** ——
         // 实测表现为 `ValueRef.len 与 entry vlen 不一致`（读到垃圾 vlen）。
         // LOCK-ORDER: L6 vlog-read
-        if let Ok(mut maps) = self.maps.lock() {
+        if let Ok(mut maps) = self.maps.write() {
             maps.remove(&seg_id);
         }
         // 段 id 会被复用 ⇒ 已验证记录也必须清，否则新段的内容会被误认为已校验。
@@ -399,7 +402,7 @@ impl VlogReader {
     fn map_of(&self, seg_id: u32) -> Option<Arc<dyn MappedBytes>> {
         {
             // LOCK-ORDER: L6 vlog-read
-            let maps = self.maps.lock().expect("vlog maps 锁中毒");
+            let maps = self.maps.read().expect("vlog maps 锁中毒");
             if let Some(m) = maps.get(&seg_id) {
                 return Some(Arc::clone(m));
             }
@@ -407,7 +410,7 @@ impl VlogReader {
         let file = self.open_segment(seg_id).ok()?;
         let m = file.map_readonly().ok().flatten()?;
         // LOCK-ORDER: L6 vlog-read
-        let mut maps = self.maps.lock().expect("vlog maps 锁中毒");
+        let mut maps = self.maps.write().expect("vlog maps 锁中毒");
         // 并发下可能已被别人插入，复用先到的那个。
         let entry = maps.entry(seg_id).or_insert_with(|| Arc::clone(&m));
         Some(Arc::clone(entry))

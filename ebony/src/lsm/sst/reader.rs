@@ -323,10 +323,9 @@ impl SstReader {
             self.mark_verified(idx); // 一块只校验一次
             Block::parse_assuming_valid(raw.as_slice())?
         };
-        Ok(block.get(user_key)?.map(|e| SstValue {
-            value_ref: e.value_ref,
-            inline: e.inline,
-        }))
+        Ok(block
+            .get_value(user_key)?
+            .map(|(value_ref, inline)| SstValue { value_ref, inline }))
     }
 
     /// 顺序读取某个 data block 的全部条目（compaction/verify 用）。

@@ -184,6 +184,22 @@ pub fn lookup_key(user_key: &[u8]) -> Vec<u8> {
     encode(user_key, u64::MAX, ValueKind::Value)
 }
 
+/// 与 [`lookup_key`] 等价的比较，但**不构造 probe key**（点查热路径用）。
+///
+/// `lookup_key` 的 tag 是 `(seqno=MAX, kind=Value)`，即同一 user_key 下最小的 tag
+/// （seqno 降序 → 最大 seqno 的 tag 最小）。所以对任意 `ikey`：
+/// - user_key 相等 ⇒ `ikey >= probe`（tag 恒 ≥ 最小值），返回 `Greater` 让
+///   "第一条 >= probe" 的查找停在该 user_key 的第一条上；
+/// - 其余按 user_key 决定。
+#[inline]
+pub fn cmp_lookup_probe(ikey: &[u8], user_key: &[u8]) -> Ordering {
+    let (ik, _) = split(ikey);
+    match ik.cmp(user_key) {
+        Ordering::Equal => Ordering::Greater,
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

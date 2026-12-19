@@ -304,7 +304,6 @@ pub struct Block<'a> {
     payload: std::borrow::Cow<'a, [u8]>,
     /// entries 区长度（payload 去掉 restart 表后的部分）。
     entries_end: usize,
-    restarts: Vec<u32>,
     block_type: u8,
     compression: u8,
 }
@@ -372,7 +371,9 @@ impl<'a> Block<'a> {
             });
         }
         let entries_end = payload.len() - table_len;
-        let mut restarts = Vec::with_capacity(n_restarts);
+        // restart 表不物化成 `Vec<u32>`：它在 payload 尾部，按需读 4 字节即可。
+        // 这里只做越界校验 —— 点查每次都会 parse 一次块，省掉这 n 次 push 后
+        // 每次命中读少一次堆分配（S2）。
         for i in 0..n_restarts {
             let off = get_u32(&payload, entries_end + i * 4)?;
             // restart offset 必须指向 entries 区内某条 entry 的起点。
@@ -382,12 +383,10 @@ impl<'a> Block<'a> {
                     actual: entries_end as u64,
                 });
             }
-            restarts.push(off);
         }
         Ok(Block {
             payload,
             entries_end,
-            restarts,
             block_type,
             compression,
         })
@@ -405,7 +404,14 @@ impl<'a> Block<'a> {
 
     #[inline]
     pub fn restart_count(&self) -> usize {
-        self.restarts.len()
+        // payload = entries + n × u32
+        (self.payload.len() - self.entries_end) / 4
+    }
+
+    /// restart 偏移表的裸字节（每个元素 4B 小端）。
+    #[inline]
+    fn restart_table(&self) -> &[u8] {
+        &self.payload[self.entries_end..]
     }
 
     #[inline]
@@ -431,10 +437,10 @@ impl<'a> Block<'a> {
         self.payload.into_owned()
     }
 
-    /// restart 偏移表。
+    /// restart 偏移表（裸字节，每元素 4B 小端）。
     #[inline]
-    pub fn restarts(&self) -> &[u32] {
-        &self.restarts
+    pub fn restarts(&self) -> &[u8] {
+        self.restart_table()
     }
 
     /// 顺序迭代。
@@ -488,19 +494,30 @@ impl<'a> Block<'a> {
     /// 路径下 key 存在迭代器内部的重建缓冲里，无法同时满足 `&self` 与 `target`
     /// 两个独立生命周期，故此处拷出（inline value ≤ `inline_max_bytes`，代价可忽略）。
     pub fn get(&self, target: &[u8]) -> Result<Option<OwnedBlockEntry>, DecodeError> {
+        Ok(self
+            .get_value(target)?
+            .map(|(value_ref, inline)| OwnedBlockEntry {
+                key: target.to_vec(),
+                value_ref,
+                inline,
+            }))
+    }
+
+    /// 点查只取值：命中时不再复制 key（SST 的 key 恒等于 `target`）。
+    pub fn get_value(
+        &self,
+        target: &[u8],
+    ) -> Result<Option<(ValueRef, Option<Vec<u8>>)>, DecodeError> {
         if self.entries_end == 0 {
             return Ok(None);
         }
-        let mut off = self.locate(target)?;
+        // 同一个缓冲先给 restart 二分当 scratch，再给块内线性扫描重建 key。
         let mut key = Vec::with_capacity(64);
+        let mut off = locate_in_table(self.data(), self.restart_table(), target, &mut key)?;
         while off < self.entries_end {
             let (r, inl, next) = decode_entry(self.data(), off, &mut key)?;
             if key.as_slice() == target {
-                return Ok(Some(OwnedBlockEntry {
-                    key,
-                    value_ref: r,
-                    inline: inl.map(|v| v.to_vec()),
-                }));
+                return Ok(Some((r, inl.map(|v| v.to_vec()))));
             }
             if key.as_slice() > target {
                 return Ok(None);
@@ -513,29 +530,29 @@ impl<'a> Block<'a> {
     /// 二分 restart 表，返回线性扫描的起点偏移（最后一个 restart_key <= target 的 entry）。
     fn locate(&self, target: &[u8]) -> Result<usize, DecodeError> {
         let mut scratch = Vec::with_capacity(64);
-        locate_in_payload(self.data(), &self.restarts, target, &mut scratch)
+        locate_in_table(self.data(), self.restart_table(), target, &mut scratch)
     }
 }
 
 /// 在**裸 payload**（entries + restart 表）上做 restart 二分。
 ///
-/// 与 [`Block::locate`] 算法完全一致，但不需要 trailer：零拷贝游标手里只有 payload，
-/// 若每次定位都先 `Block::parse` 一遍就会反复分配 restart 数组。
-/// `scratch` 是 key 重建缓冲，由调用方复用。
-pub(crate) fn locate_in_payload(
+/// 与 [`Block::locate`] 算法完全一致，但不需要 trailer：零拷贝游标手里只有 payload。
+/// `table` 是 restart 表的裸字节（每元素 4B 小端），`scratch` 是 key 重建缓冲，由调用方复用。
+pub(crate) fn locate_in_table(
     data: &[u8],
-    restarts: &[u32],
+    table: &[u8],
     target: &[u8],
     scratch: &mut Vec<u8>,
 ) -> Result<usize, DecodeError> {
-    if restarts.is_empty() {
+    let n = table.len() / 4;
+    if n == 0 {
         return Ok(0);
     }
     let mut lo = 0usize;
-    let mut hi = restarts.len();
+    let mut hi = n;
     while lo < hi {
         let mid = (lo + hi) / 2;
-        let off = restarts[mid] as usize;
+        let off = get_u32(table, mid * 4)? as usize;
         // restart 点的 entry 必然 `shared=0`，原位解码等价于整条重建。
         decode_entry(data, off, scratch)?;
         if scratch.as_slice() <= target {
@@ -545,7 +562,7 @@ pub(crate) fn locate_in_payload(
         }
     }
     let start_idx = lo.saturating_sub(1);
-    Ok(restarts[start_idx] as usize)
+    Ok(get_u32(table, start_idx * 4)? as usize)
 }
 
 /// block 顺序迭代器。

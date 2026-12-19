@@ -25,7 +25,9 @@
 //! 上层看不到裸指针。
 
 use super::arena::Arena;
-use crate::types::internal_key::{compare, user_key_of, ValueKind, INTERNAL_TAG_SIZE};
+use crate::types::internal_key::{
+    cmp_lookup_probe, compare, user_key_of, ValueKind, INTERNAL_TAG_SIZE,
+};
 use crate::types::value_ref::{ValueRef, VALUE_REF_SIZE};
 use std::cell::UnsafeCell;
 use std::ptr::{self, NonNull};
@@ -568,9 +570,14 @@ impl SkipList {
     }
 
     /// 返回第一个 user_key >= `user_key` 的记录（任意 seqno）。
+    ///
+    /// 不构造 probe key：直接按 user_key 比较（见
+    /// [`cmp_lookup_probe`](crate::types::internal_key::cmp_lookup_probe)），
+    /// 每次点查省一次 key 分配。
     pub fn seek_user_key_ge(&self, user_key: &[u8]) -> Option<Entry<'_>> {
-        let probe = crate::types::internal_key::lookup_key(user_key);
-        self.seek_ge(&probe)
+        let node = self.find_ge_by(|nk| cmp_lookup_probe(nk, user_key))?;
+        // SAFETY: `find_ge_by` 返回的必是已发布且非空的节点。
+        Some(unsafe { self.entry_of(node) })
     }
 
     /// 顺序迭代器（从最小 key 开始）。
@@ -663,6 +670,15 @@ impl SkipList {
     }
 
     fn find_ge(&self, target: &[u8]) -> Option<*mut u8> {
+        self.find_ge_by(|nk| compare(nk, target))
+    }
+
+    /// 通用版 `find_ge`：用 `cmp` 判断节点 key 与目标的关系（`Less` 表示继续向前）。
+    #[inline]
+    fn find_ge_by<F>(&self, cmp: F) -> Option<*mut u8>
+    where
+        F: Fn(&[u8]) -> std::cmp::Ordering,
+    {
         let mut x = self.head.as_ptr();
         let height = self.height();
         let mut level = height - 1;
@@ -672,7 +688,7 @@ impl SkipList {
             while !next.is_null() {
                 // SAFETY: `next` 非空且已发布（Acquire 读到的指针）。
                 let nk = unsafe { n_key(next) };
-                if compare(nk, target) == std::cmp::Ordering::Less {
+                if cmp(nk) == std::cmp::Ordering::Less {
                     x = next;
                     // SAFETY: 同上。
                     next = unsafe { n_load_next(x, level) };
