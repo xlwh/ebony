@@ -21,13 +21,18 @@
 > 窗口内 + 本机持续写带宽会掉到 ~100 MB/s"。详见
 > [`../bench/2026-12-19-flush-sync-ab.md`](../bench/2026-12-19-flush-sync-ab.md) 与 §2.6。
 
+> **S2 实测后的修正（2026-12-19）**：第二行的"分配占 22.7%"在本轮口径下不成立 ——
+> 四点去分配改完，`readrandom` 20k 口径 339k → 337k（噪声内），只有边际成本
+> 1.735 → 1.704 µs（−1.8%）；关掉 CRC 反而慢 4.4%，采样里的 26% 是 4 KB 访存停顿。
+> 20k 读口径另有 ~6.5 ms 固定成本（打开 + 首次映射缺页）。见 §3.2。
+
 ## 1. 范围
 
 | 片 | 条目 | 类型 |
 |---|---|---|
 | S1 | `Options::flush_sync` 持久化开关（含 WAL 保留与 checkpoint 语义） | 性能（最大单项） |
 | S2 | 命中读去分配：restarts 借用、memtable probe 栈缓冲、inline `to_vec`、vLog 读取 | 性能（低风险） |
-| S3 | 冷读读放大：`MADV_WILLNEED` 策略 A/B、首访拷贝延后 | 性能（需 A/B） |
+| S3 | 冷读读放大：`MADV_WILLNEED` 策略 A/B、首访拷贝延后；外加 S2 暴露的固定成本（打开 + 映射首访） | 性能（需 A/B） |
 | S4 | 运维/健壮性：zstd 缺 feature 不再 panic、C ABI `compact_range` / `recount_vlog`、Go 同步 | 功能（低成本） |
 | S5 | 规模化：flush 移出写线程、并行 compaction、vLog GC bitmap + 自动触发 | 性能（大库才显现） |
 | S6 | 地基：格式 v2（逐条 seqno）/时间点快照 + group commit 设计定稿 | 功能（设计先行） |
@@ -128,19 +133,62 @@ SST、fsync 占 1.1%，瓶颈是 vLog 顺序追加被内核按设备速率限流
   （候选：vLog 追加攒批到 1 MB 再 pwrite、`fadvise` 提示、SLC 缓存状态的基线归一化），
   需要单独一轮设计，不塞进本迭代。
 
-## 3. S2：命中读去分配
+## 3. S2：命中读去分配（已实现，2026-12-19，目标未达成）
 
-| # | 位置 | 改法 | 预估 |
+### 3.1 改动清单（与原计划的偏差）
+
+| # | 位置 | 改法 | 与原计划偏差 |
 |---|---|---|---|
-| 1 | [`internal_key.rs:183`](../ebony/src/types/internal_key.rs) | probe key 用 `SmallVec`/栈缓冲，避免每次 `encode` 成 `Vec` | 每次 get 省 1~N 次分配 |
-| 2 | [`sst_block.rs:375`](../ebony/src/types/sst_block.rs) | `restarts` 不再每次重建，按 payload 借用/缓存到 `CachedBlock` | 缓存命中省 1 次分配 + O(n) push |
-| 3 | [`db.rs:2091`](../ebony/src/db.rs) | inline 值 `to_vec` 改为按需拷贝（`resolve_found` 直接借用） | 小 value 省 1 次 |
-| 4 | [`vlog/reader.rs:402`](../ebony/src/vlog/reader.rs) | `maps` 的 `Mutex` 换 `RwLock` 或段表快照 | 多读线程才显现 |
+| 1 | [`internal_key.rs`](../ebony/src/types/internal_key.rs) | 新增 `cmp_lookup_probe`；[`skiplist.rs`](../ebony/src/lsm/memtable/skiplist.rs) 的 `seek_user_key_ge` 改按 user_key 直接比较（`find_ge_by`），不再每次 `encode` probe key | 用比较函数替代栈缓冲，省掉分配且不动 key 编码 |
+| 2 | [`sst_block.rs`](../ebony/src/types/sst_block.rs) | `Block` 不再持有 `restarts: Vec<u32>`，改为按 payload 尾部裸字节现算；`locate_in_table` 用 64 B 栈缓冲做二分 scratch | 不做 `CachedBlock` 缓存，直接不物化 |
+| 3 | [`sst/reader.rs`](../ebony/src/lsm/sst/reader.rs) | 点查走新 `Block::get_value`（返回 `ValueRef` + 可选 inline），不再复制 key | `db.rs` 侧经查已是 move（`resolve_found`），无改动 |
+| 4 | [`vlog/reader.rs`](../ebony/src/vlog/reader.rs) | `maps` 的 `Mutex` → `RwLock`，命中路径只读锁 | 同计划 |
 
-**不动**：P4 零拷贝已否决（M1 结论），不改 value 放置结构。
+**不动**：P4 零拷贝维持否决（M1 结论），不改 value 放置结构。
 
-验收：`.93` tmpfs `readrandom` 332,837 → **≥380,000**（0.63× → ≥0.72×）、
-`readmissing` 不退化、P99 不恶化；CV<5%；同二进制 A/B（`--bg_compaction` 不参与）。
+### 3.2 验收：同二进制 A/B（.93 tmpfs，5 轮交替，nice -20 + taskset 18）
+
+数据集 200k × 4 KB（`fillseq` 预热后 `fillrandom` 重建，与 12-18 口径 A 同序），
+两侧读同一份数据；`base` = 提交 `69e14cd`，`new` = S2 改动，sha256 分别
+`99ba6f76…` / `b30874f7…`。
+
+| 指标（5 轮中位数） | base | new | 变化 |
+|---|---|---|---|
+| readrandom（20k 读） | 339,111 op/s | 337,306 op/s | −0.5% |
+| readmissing（20k 读） | 5,788,729 op/s | 5,924,402 op/s | +2.3% |
+| seekrandom（1k 读） | 3,123 op/s | 3,139 op/s | +0.5% |
+
+固定成本摊薄后（同数据集，`readrandom` 读量 2k / 20k / 100k 三档，3 轮）：
+
+| 读量 | base 墙面 | new 墙面 | 边际成本/读 |
+|---|---|---|---|
+| 2,000 | 0.010 s | 0.010 s | — |
+| 20,000 | 0.058 s | 0.058 s | — |
+| 100,000 | 0.180 s | 0.177 s | 1.735 µs → **1.704 µs（−1.8%）** |
+
+**结论**：四点改动**确实把每次命中读的分配去掉了**（去分配在斜率和 readmissing
+上可见，−1.8% 边际成本），但**原定 `readrandom` ≥380,000 未达到**（20k 口径
+337k，与基线在噪声内）。计划的隐含假设"分配是命中读瓶颈"被推翻：
+
+- `perf record` 采样（40 万读）：`parse_entry_impl` 34.7%（其中 `_mm_crc32_u64`
+  26%）、`sst_block::decode_entry` 11.0%、`__memmove_avx512` 7.3%、page fault 5.5%。
+- 但把 CRC 真关掉反而**更慢**：`--vlog_verify 400000`（容量 ≥ 条目数）5 轮交替
+  563k → 538k（**−4.4%**，全部轮次同向）。说明采样里那 26% 是"读 4 KB value
+  的访存停顿"记在 CRC 指令头上，不是 CRC 指令本身的成本；而 `VerifiedSet`
+  的锁 + 哈希比它要替代的 CRC 更贵。
+- 20k 读口径里还有约 **6.5 ms 固定成本**（打开 50 个 SST + 首次映射缺页），
+  摊在 2 万次读上就吃掉 11% 的时间 —— 与 RocksDB 的差距有一部分不是"每次读"。
+
+按计划不放宽语义：S2 记为**改动保留、目标未达成**，读路径剩下的抓手
+（映射首访缺页、打开固定成本）移到 §4 S3 一并度量，`readrandom` 目标待 S3
+完成后按新证据重估。
+
+### 3.3 验收记录
+
+- 本地：`cargo test -p ebony --features fault-inject` 全绿（359 + 各集成套件）；
+  `cargo fmt --all -- --check`、`clippy --all-targets`、`check-module-deps.sh` 干净。
+- `.93` 原始输出：`/root/bench/results-s2.txt`（A/B）、`/root/bench/perf-s2.data`
+  （perf 采样）、`/root/bench/ab-s2.sh`（复现脚本）。
 
 ## 4. S3：冷读读放大
 
@@ -150,6 +198,10 @@ SST、fsync 占 1.1%，瓶颈是 vLog 顺序追加被内核按设备速率限流
    到第二次访问再入缓存（需给 `CachedBlock` 加"借用一次"路径）。
 3. 可选：`block_bytes` 按层配置（L0 4 KB、L1+ 16 KB），但 **seekrandom 5.16× 依赖
    16 KB 顺序块**，必须同轮验证不回退。
+4. **S2 暴露的固定成本（2026-12-19 追加）**：20k 读口径里有约 6.5 ms 与读次数无关
+   （打开 50 个 SST + vLog 映射首次触页），`perf` 里 page fault 合计 5.5%。先量清楚
+   这 6.5 ms 的构成（索引加载 / bloom 读取 / 映射预读），再决定是否把打开路径也纳入
+   本片；`readrandom` 的 380k 目标在该项落地后按新证据重估。
 
 验收：冷读每次命中盘读 **≤20 KB**、`readrandom` ≥14,000 op/s、`seekrandom` 不退化；
 任一项回退则只保留第 2 条（首访拷贝延后）。
@@ -214,3 +266,5 @@ S6（设计）与 S1~S5 并行，评审通过后另开迭代实现。
 | 日期 | 变更 |
 |---|---|
 | 2026-12-19 | 初版：按 12-18 三口径结论排定 S1~S6，S1 采用"WAL 保留 + checkpoint"方案 |
+| 2026-12-19 | S1 收尾：回写实测（目标未达成，根因改写），新增 §2.6 遗留项 |
+| 2026-12-19 | S2 收尾：四点改动保留；实测目标 380k 未达成、分配假设被推翻，读路径目标移入 §4 重估 |
