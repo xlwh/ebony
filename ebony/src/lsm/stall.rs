@@ -24,7 +24,9 @@
 
 use crate::lsm::picker::{LevelOptions, StallLevel};
 use crate::lsm::version::Version;
+use crate::runtime::RuntimeTunables;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// 单次 slow-down 的延迟上限（04 篇 §8）。
@@ -79,6 +81,8 @@ pub struct StallController {
     pub levels: LevelOptions,
     pub max_immutable: usize,
     pub slow_delay_step: Duration,
+    /// 运行时热调的水位与步进（[`crate::runtime`]）；`None` 时读 `levels` 的静态值。
+    rt: Option<Arc<RuntimeTunables>>,
     /// 上一次评估出的等级（滞回状态，02 篇「3 进、≤2 出」）。
     last_level: AtomicU8,
 }
@@ -89,6 +93,7 @@ impl Clone for StallController {
             levels: self.levels.clone(),
             max_immutable: self.max_immutable,
             slow_delay_step: self.slow_delay_step,
+            rt: self.rt.clone(),
             // 复制当前滞回状态（而不是归零）：clone 出来的控制器接着用同一段历史。
             last_level: AtomicU8::new(self.last_level.load(Ordering::Acquire)),
         }
@@ -102,6 +107,7 @@ impl Default for StallController {
             max_immutable: MAX_IMMUTABLE,
             // 每多 1 个文件加 50us，封顶 1ms
             slow_delay_step: Duration::from_micros(50),
+            rt: None,
             last_level: AtomicU8::new(0),
         }
     }
@@ -115,10 +121,75 @@ impl StallController {
         }
     }
 
+    /// 带运行时热调参数的构造：水位与 Slow 步进在每次评估时从 `rt` 读。
+    pub fn with_runtime(levels: LevelOptions, rt: Arc<RuntimeTunables>) -> Self {
+        StallController {
+            slow_delay_step: rt.slow_delay(),
+            levels,
+            rt: Some(rt),
+            ..StallController::default()
+        }
+    }
+
+    #[inline]
+    fn l0_soft(&self) -> usize {
+        match &self.rt {
+            Some(rt) => rt.l0_soft(),
+            None => self.levels.l0_soft_files,
+        }
+    }
+
+    #[inline]
+    fn l0_slow(&self) -> usize {
+        match &self.rt {
+            Some(rt) => rt.l0_slow(),
+            None => self.levels.l0_slow_files,
+        }
+    }
+
+    #[inline]
+    fn l0_stop(&self) -> usize {
+        match &self.rt {
+            Some(rt) => rt.l0_stop(),
+            None => self.levels.l0_stop_files,
+        }
+    }
+
+    #[inline]
+    fn slow_step(&self) -> Duration {
+        match &self.rt {
+            Some(rt) => rt.slow_delay(),
+            None => self.slow_delay_step,
+        }
+    }
+
+    /// 当前水位下的原始等级（不含滞回）。
+    fn raw_level(&self, l0: usize) -> StallLevel {
+        if l0 >= self.l0_stop() {
+            StallLevel::Stop
+        } else if l0 >= self.l0_slow() {
+            StallLevel::Slow
+        } else if l0 >= self.l0_soft() {
+            StallLevel::Soft
+        } else {
+            StallLevel::None
+        }
+    }
+
+    /// 某等级进入水位（用于滞回：降级要跌破当前等级的进入水位）。
+    fn entry_of(&self, level: StallLevel) -> usize {
+        match level {
+            StallLevel::Soft => self.l0_soft(),
+            StallLevel::Slow => self.l0_slow(),
+            StallLevel::Stop => self.l0_stop(),
+            StallLevel::None => 0,
+        }
+    }
+
     /// 评估当前应处的停顿等级。
     pub fn evaluate(&self, v: &Version, immutable_count: usize) -> StallLevel {
         let l0 = v.level_file_count(0);
-        let mut raw = self.levels.stall_level(l0);
+        let mut raw = self.raw_level(l0);
         // immutable 堆积与 L0 同级看待：达到上限即 Stop
         if immutable_count >= self.max_immutable {
             raw = StallLevel::Stop;
@@ -130,7 +201,7 @@ impl StallController {
         // 一轮 compaction），吞吐呈现锯齿。02 篇要求"3 进、≤2 出"即滞回带 = 1 个文件。
         let prev = StallLevel::from_u8(self.last_level.load(Ordering::Acquire));
         // 升级（raw >= prev）立即生效；降级只在跌破当前等级的进入水位时生效。
-        let next = if raw >= prev || l0 < prev.entry_threshold(&self.levels) {
+        let next = if raw >= prev || l0 < self.entry_of(prev) {
             raw
         } else {
             prev
@@ -161,8 +232,8 @@ impl StallController {
     fn delay_for(&self, level: StallLevel, l0: usize) -> Duration {
         match level {
             StallLevel::Slow => {
-                let over = l0.saturating_sub(self.levels.l0_slow_files);
-                let d = self.slow_delay_step.saturating_mul(over.max(1) as u32);
+                let over = l0.saturating_sub(self.l0_slow());
+                let d = self.slow_step().saturating_mul(over.max(1) as u32);
                 d.min(MAX_SLOW_DELAY)
             }
             _ => Duration::ZERO,
@@ -354,5 +425,32 @@ mod tests {
         assert_eq!(c.evaluate(&version_with_l0(2), 0), StallLevel::Soft);
         assert_eq!(c.evaluate(&version_with_l0(3), 0), StallLevel::Slow);
         assert_eq!(c.evaluate(&version_with_l0(4), 0), StallLevel::Stop);
+    }
+
+    #[test]
+    fn runtime_tunables_take_effect_without_reopen() {
+        let rt = RuntimeTunables::from_options(&crate::Options::new(
+            std::env::temp_dir().join("ebony-stall"),
+        ));
+        let c = StallController::with_runtime(LevelOptions::default(), rt.clone());
+        // 打开时 = 默认水位
+        assert_eq!(c.evaluate(&version_with_l0(8), 0), StallLevel::Soft);
+        // 热调：soft=4 / slow=6 / stop=10，且 Slow 步进 200us
+        rt.apply(&[
+            ("l0_soft_files", 4),
+            ("l0_slow_files", 6),
+            ("l0_stop_files", 10),
+            ("slow_delay_us", 200),
+        ])
+        .unwrap();
+        // 降级需要跌破进入水位：8 个文件仍在 Slow 带（>=6），换成新控制器看纯水位
+        let c2 = StallController::with_runtime(LevelOptions::default(), rt.clone());
+        assert_eq!(c2.evaluate(&version_with_l0(3), 0), StallLevel::None);
+        assert_eq!(c2.evaluate(&version_with_l0(4), 0), StallLevel::Soft);
+        assert_eq!(
+            c2.slow_delay(&version_with_l0(7), 0),
+            Duration::from_micros(200)
+        );
+        assert_eq!(c2.evaluate(&version_with_l0(10), 0), StallLevel::Stop);
     }
 }

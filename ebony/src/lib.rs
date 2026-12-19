@@ -39,6 +39,8 @@ pub mod metrics;
 pub mod migrate;
 pub mod namespace;
 pub mod options;
+pub mod perf;
+pub mod runtime;
 pub mod verify;
 pub mod watch;
 mod watermark;

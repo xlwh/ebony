@@ -22,8 +22,10 @@
 //! 2. **可退出**：调用方可以在等待循环里检查 cancel flag（P4 的后台线程软停）。
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use crate::runtime::RuntimeTunables;
 
 /// IO 类别。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +101,11 @@ impl Bucket {
 #[derive(Debug)]
 pub struct IoRateLimiter {
     cfg: RateLimitConfig,
+    /// 运行时热调的带宽（[`crate::runtime`]）；`None` 时只用 `cfg`。
+    ///
+    /// 为什么不让 `cfg` 自己变：`cfg` 是构造时的快照，多处持有 `Copy` 副本；
+    /// 把带宽放到共享原子量里，`DB::set_options` 改一次就对所有后台调用生效。
+    rt: Option<Arc<RuntimeTunables>>,
     bucket: Mutex<Bucket>,
     /// 因限速而"拒绝"的次数（指标 `ebony_io_throttle_timeouts_total` 的近亲）。
     throttled: AtomicU64,
@@ -116,6 +123,7 @@ impl IoRateLimiter {
         };
         IoRateLimiter {
             cfg,
+            rt: None,
             bucket: Mutex::new(Bucket {
                 tokens: burst,
                 compactor_used: 0.0,
@@ -128,22 +136,40 @@ impl IoRateLimiter {
         }
     }
 
+    /// 带运行时热调带宽的构造：`bytes_per_sec` 每次取额度时从 `rt` 读。
+    pub fn with_runtime(mut cfg: RateLimitConfig, rt: Arc<RuntimeTunables>) -> Self {
+        cfg.bytes_per_sec = rt.rate_bytes_per_sec();
+        let mut l = IoRateLimiter::new(cfg);
+        l.rt = Some(rt);
+        l
+    }
+
+    /// 当前生效的参数（带宽可能已被 [`DB::set_options`](crate::DB::set_options) 热调）。
+    fn cfg_now(&self) -> RateLimitConfig {
+        let mut c = self.cfg;
+        if let Some(rt) = &self.rt {
+            c.bytes_per_sec = rt.rate_bytes_per_sec();
+        }
+        c
+    }
+
     pub fn config(&self) -> RateLimitConfig {
-        self.cfg
+        self.cfg_now()
     }
 
     pub fn is_enabled(&self) -> bool {
-        self.cfg.bytes_per_sec > 0
+        self.cfg_now().bytes_per_sec > 0
     }
 
     /// 补充额度（测试/调用方按流逝时间手动推进）。
     pub fn tick(&self, elapsed: Duration) {
-        if !self.is_enabled() {
+        let cfg = self.cfg_now();
+        if cfg.bytes_per_sec == 0 {
             return;
         }
         // LOCK-ORDER: L7 rate-limit
         let mut b = self.bucket.lock().expect("rate limiter 锁中毒");
-        b.refill(self.cfg, elapsed);
+        b.refill(cfg, elapsed);
         b.last_refill = Instant::now();
     }
 
@@ -161,8 +187,9 @@ impl IoRateLimiter {
     /// 并把代价记成"欠账"——`tokens` 允许变负（后续 tick 慢慢补回）、本 tick
     /// 周期的 compaction 份额直接记满。这样既不卡死，也不会让限速失效。
     pub fn try_acquire(&self, bytes: u64, class: IoClass) -> bool {
+        let cfg = self.cfg_now();
         // I5：前台永不被限速
-        if class == IoClass::Foreground || !self.is_enabled() {
+        if class == IoClass::Foreground || cfg.bytes_per_sec == 0 {
             return true;
         }
         // LOCK-ORDER: L7 rate-limit
@@ -172,12 +199,12 @@ impl IoRateLimiter {
         let now = Instant::now();
         let elapsed = now.saturating_duration_since(b.last_refill);
         if !elapsed.is_zero() {
-            b.refill(self.cfg, elapsed);
+            b.refill(cfg, elapsed);
             b.last_refill = now;
         }
         let need = bytes as f64;
-        let burst = self.cfg.burst_bytes.max(self.cfg.bytes_per_sec) as f64;
-        let cap = self.cfg.bytes_per_sec as f64 * self.cfg.compactor_share;
+        let burst = cfg.burst_bytes.max(cfg.bytes_per_sec) as f64;
+        let cap = cfg.bytes_per_sec as f64 * cfg.compactor_share;
         let oversized = need > burst || (class == IoClass::Compaction && need > cap);
         if !oversized && b.tokens < need {
             drop(b);

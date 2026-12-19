@@ -170,6 +170,14 @@ pub fn validate(o: &Options) -> Result<(), OptionsError> {
             ),
         });
     }
+    // 12（新增）：Slow 拖慢的步进上限。1s 已经是"几乎等于 Stop"，再大就等于
+    // 用 sleep 冒充背压，还会把写路径的尾延迟拖成秒级。
+    if o.slow_delay_us > 1_000_000 {
+        return Err(OptionsError::Invalid {
+            field: "slow_delay_us",
+            reason: format!("<= 1000000（1s），当前 {}", o.slow_delay_us),
+        });
+    }
     // 11（新增）：按层压缩级别的合法区间
     for (level, lvl) in o.level_compression.iter().enumerate() {
         if *lvl < 0 || *lvl > 22 {
@@ -394,6 +402,12 @@ impl OptionsBuilder {
 
     pub fn io_rate_limit_bytes_per_sec(mut self, v: u64) -> Self {
         self.opts.io_rate_limit_bytes_per_sec = v;
+        self
+    }
+
+    /// Slow 水位下每多 1 个 L0 文件的写延迟（微秒）。
+    pub fn slow_delay_us(mut self, v: u64) -> Self {
+        self.opts.slow_delay_us = v;
         self
     }
 

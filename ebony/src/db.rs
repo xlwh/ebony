@@ -54,6 +54,7 @@ use crate::lsm::version::Version;
 use crate::lsm::wal::{self, WalError, WalWriter};
 use crate::lsm::CompactionOutcome;
 use crate::metrics::{Counters, MetricsSnapshot};
+use crate::perf::{self, PerfCounters};
 use crate::types::value_ref::{RefKind, ValueRef, EXPIRY_PREFIX};
 use crate::types::version_edit::{FileMeta, SegmentMeta, SegmentState, VersionEdit};
 use crate::types::wal_record::{WalOp, WalValue, WriteBatch as WalBatch};
@@ -449,6 +450,12 @@ pub struct Options {
     pub compaction_threads: usize,
     /// 后台 IO 带宽上限（字节/秒）；0 = 关闭限速（08 篇 §6）。
     pub io_rate_limit_bytes_per_sec: u64,
+    /// Slow 水位下**每多 1 个 L0 文件**追加的写延迟（微秒），封顶 1ms。
+    ///
+    /// 这是"用延迟换泄压时间"的旋钮：值越大，写者让出的 CPU/IO 越多，
+    /// compaction 越快追上；0 = Slow 只记账不拖慢。默认 50us。
+    /// 与 [`LevelOptions`] 的水位一样支持运行时 [`DB::set_options`] 热调。
+    pub slow_delay_us: u64,
     /// 每层的 zstd 级别（下标 = 层号，0 = 不压缩）。缺省 L0/L1 不压、L2+ 用 3。
     ///
     /// **未启用 `zstd` 特性**的构建默认是空表（一律不压缩）；此时给任何一层配 > 0
@@ -594,6 +601,8 @@ impl Options {
             // 默认单线程归并：并行分片是显式开启的优化（S5）。
             compaction_threads: 1,
             io_rate_limit_bytes_per_sec: 256 * 1024 * 1024,
+            // 每多 1 个 L0 文件加 50us，封顶 1ms（与 StallController 历史默认一致）。
+            slow_delay_us: 50,
             // 09 篇：flush 层不压（延迟敏感），深层压（空间敏感）。
             // 未启用 `zstd` 特性的构建没有编码器，默认回退为"一律不压缩"（空表），
             // 由 `Options::validate` 拒绝显式配置的 zstd 级别 —— 而不是拖到深层
@@ -1047,6 +1056,8 @@ struct Core {
     last_auto_gc_bytes: u64,
     /// 后台 IO 带宽闸门（前台豁免，GC 优先于 compaction）。
     limiter: IoRateLimiter,
+    /// 运行时热调参数（[`DB::set_options`]）；stall 与 limiter 共享同一份。
+    rt: Arc<crate::runtime::RuntimeTunables>,
     /// 指标计数器（10 篇 §4）。
     counters: Counters,
     stall: StallController,
@@ -1381,11 +1392,15 @@ impl Core {
         )
         .with_block_cache(Arc::clone(&block_cache))
         .with_mmap_advice(opts.mmap_advice);
-        let limiter = IoRateLimiter::new(RateLimitConfig {
-            bytes_per_sec: opts.io_rate_limit_bytes_per_sec,
-            ..RateLimitConfig::default()
-        });
-        let stall = StallController::new(opts.levels.clone());
+        let rt = crate::runtime::RuntimeTunables::from_options(&opts);
+        let limiter = IoRateLimiter::with_runtime(
+            RateLimitConfig {
+                bytes_per_sec: opts.io_rate_limit_bytes_per_sec,
+                ..RateLimitConfig::default()
+            },
+            Arc::clone(&rt),
+        );
+        let stall = StallController::with_runtime(opts.levels.clone(), Arc::clone(&rt));
         // vLog：从 manifest 的段元数据重建计量，段号取 max+1
         let mut vlog_stats = VlogStats::rebuild(&version.segments);
         // 崩溃可能把段登记成 `committed_len = 0`（段刚创建就崩，还没等到 flush 的
@@ -1468,6 +1483,7 @@ impl Core {
             // 自动 GC 的增长阀门从当前 vLog 总量起跳（S5）。
             last_auto_gc_bytes: vlog_total0,
             limiter,
+            rt,
             counters: Counters::default(),
             stall,
             last_stall: None,
@@ -2426,10 +2442,10 @@ impl Core {
     /// 换句话说：`Ok(None)` 是权威的"没有"，`Err` 是"不知道"。
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
         Counters::inc(&self.counters.gets);
-        match self.lookup(key)? {
+        perf::total(|| match self.lookup(key)? {
             None => Ok(None),
             Some(found) => self.resolve_found(found),
-        }
+        })
     }
 
     /// 点查并**追加**进 `out`（不 `clear`，由调用方决定落点）；`true` 表示存在。
@@ -2439,10 +2455,10 @@ impl Core {
     /// 语义与 `get` 一致：`false` 权威表示"不存在"（含已删除、TTL 过期）。
     pub fn get_into(&self, key: &[u8], out: &mut Vec<u8>) -> Result<bool, Error> {
         Counters::inc(&self.counters.gets);
-        match self.lookup(key)? {
+        perf::total(|| match self.lookup(key)? {
             None => Ok(false),
             Some(found) => self.resolve_found_into(found, out),
-        }
+        })
     }
 
     /// 在给定快照上点查（DD-130）:与 [`Self::get`] 同语义，只是可见性上界是
@@ -2452,14 +2468,16 @@ impl Core {
     /// [`crate::Error::SnapshotTooOld`]；返回"更新的值"是最坏的失败模式，所以宁可报错。
     pub fn get_at(&self, snapshot: &ScanSnapshot, key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
         Counters::inc(&self.counters.gets);
-        self.check_snapshot_age(snapshot)?;
-        let (found, _) = self.lookup_inner_via(key, snapshot.read_seq, &|id, lv| {
-            Ok(self.tables.get(id, lv)?)
-        })?;
-        match found {
-            None => Ok(None),
-            Some(found) => self.resolve_found(found),
-        }
+        perf::total(|| {
+            self.check_snapshot_age(snapshot)?;
+            let (found, _) = self.lookup_inner_via(key, snapshot.read_seq, &|id, lv| {
+                Ok(self.tables.get(id, lv)?)
+            })?;
+            match found {
+                None => Ok(None),
+                Some(found) => self.resolve_found(found),
+            }
+        })
     }
 
     /// 该 key 当前最新版本的引用（GC 判活用，不解析 value 实体）。
@@ -2573,6 +2591,9 @@ impl Core {
     {
         // ① memtable：只认 `seqno <= read_seq` 的版本。
         if let Some(e) = self.mem.get_at(key, read_seq) {
+            if perf::enabled() {
+                perf::add(|p| p.memtable_hits += 1);
+            }
             let found = if e.is_deletion() {
                 None
             } else {
@@ -2586,6 +2607,9 @@ impl Core {
         // ①' 已冻结的 memtable（DD-125）：比 L0 新、比 `mem` 旧，按冻结顺序（新→旧）找。
         for m in &self.imm {
             if let Some(e) = m.get_at(key, read_seq) {
+                if perf::enabled() {
+                    perf::add(|p| p.imm_hits += 1);
+                }
                 let found = if e.is_deletion() {
                     None
                 } else {
@@ -2611,6 +2635,9 @@ impl Core {
             if !touched_l0 {
                 touched_l0 = true;
                 probed += 1;
+            }
+            if perf::enabled() {
+                perf::add(|p| p.l0_files_probed += 1);
             }
             let r = resolve(f.sst_id, f.level)?;
             if let Some(v) = r.get_at(key, read_seq)? {
@@ -2647,6 +2674,9 @@ impl Core {
                 if !touched {
                     touched = true;
                     probed += 1;
+                }
+                if perf::enabled() {
+                    perf::add(|p| p.level_files_probed += 1);
                 }
                 let r = resolve(f.sst_id, f.level)?;
                 if let Some(v) = r.get_at(key, read_seq)? {
@@ -5872,6 +5902,81 @@ impl DB {
 
     pub fn stats(&self) -> DbStats {
         self.r().stats()
+    }
+
+    /// 运行时热调参数（对齐 RocksDB `DB::SetOptions`），**只接受不用重写数据的子集**。
+    ///
+    /// 支持键（其余键直接报 [`Error::InvalidOptions`]，不做静默忽略）：
+    ///
+    /// | 键 | 含义 |
+    /// |---|---|
+    /// | `l0_soft_files` | 触发 compaction 的 L0 文件数 |
+    /// | `l0_slow_files` | 开始拖慢写入的 L0 文件数 |
+    /// | `l0_stop_files` | 写入等到泄压的 L0 文件数 |
+    /// | `slow_delay_us` | Slow 每多 1 个文件的延迟（微秒，<= 1000000） |
+    /// | `io_rate_limit_bytes_per_sec` | 后台 IO 限速（0 = 不限） |
+    ///
+    /// 三项水位要求 `soft <= slow < stop`：不满足则**整批不改**（现网一个笔误
+    /// 就能让写入永久卡在 Stop，所以宁可让调用方拿到错误）。
+    ///
+    /// ```no_run
+    /// # use ebony::{Options, DB};
+    /// # let db = DB::open(Options::new("/tmp/x")).unwrap();
+    /// db.set_options(&[("l0_stop_files", 48), ("io_rate_limit_bytes_per_sec", 64 << 20)])
+    ///     .unwrap();
+    /// ```
+    pub fn set_options(&self, kv: &[(&str, u64)]) -> Result<(), Error> {
+        self.r().rt.apply(kv)
+    }
+
+    /// 当前生效的运行时参数（排障/告警阈值复核用）。
+    pub fn runtime_options(&self) -> Vec<(&'static str, u64)> {
+        let rt = &self.r().rt;
+        vec![
+            ("l0_soft_files", rt.l0_soft() as u64),
+            ("l0_slow_files", rt.l0_slow() as u64),
+            ("l0_stop_files", rt.l0_stop() as u64),
+            ("slow_delay_us", rt.slow_delay_us.load(std::sync::atomic::Ordering::Relaxed)),
+            ("io_rate_limit_bytes_per_sec", rt.rate_bytes_per_sec()),
+        ]
+    }
+
+    /// 打开**当前线程**的逐操作性能上下文（对齐 RocksDB
+    /// `set_perf_context_level` / `get_perf_context`）。
+    ///
+    /// 关闭时读路径埋点只读一次线程局部布尔（1~2ns），打开后按线程累计
+    /// "命中在哪一层、开了几个文件、bloom 挡掉多少、解压花了多久"。排障用法：
+    ///
+    /// ```no_run
+    /// # use ebony::{Options, DB};
+    /// # let db = DB::open(Options::new("/tmp/x")).unwrap();
+    /// db.perf_enable();
+    /// for k in [b"a".as_slice(), b"b".as_slice()] {
+    ///     let _ = db.get(k).unwrap();
+    /// }
+    /// let p = db.perf_context(); // 取快照并清零
+    /// eprintln!("{} 次读共 {}ns，L1+ 打开 {} 个文件",
+    ///     p.gets, p.get_total_ns, p.level_files_probed);
+    /// ```
+    ///
+    /// 注意 PerfContext 是**线程局部**的：多线程各自开关、各自取数。
+    pub fn perf_enable(&self) {
+        perf::set_enabled(true);
+    }
+
+    /// 关闭当前线程的 PerfContext（已有计数保留，可继续用 `perf_context()` 取）。
+    pub fn perf_disable(&self) {
+        perf::set_enabled(false);
+    }
+
+    /// 清零当前线程的计数（不改变开关状态）。
+    pub fn perf_reset(&self) {
+        perf::reset();
+    }
+
+    /// 取当前线程的 PerfContext 快照**并清零**。
+    pub fn perf_context(&self) -> PerfCounters {
+        perf::take()
     }
 
     /// 流式迭代器（F4）：拿一次快照后**不再按批重定位**。

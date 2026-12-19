@@ -12,12 +12,14 @@
 use super::SstError;
 use crate::io::{IoBackend, MappedBytes, OpenOpts, UnifiedFile};
 use crate::lsm::cache::{BlockCache, CachedBlock};
+use crate::perf;
 use crate::types::bloom::BloomFilter;
 use crate::types::sst_block::Block;
 use crate::types::sst_block::{
     normalize_uncompressed, strip_raw_block, BLOCK_TYPE_BLOOM, BLOCK_TYPE_META,
 };
 use crate::types::sst_index::{parse_index, upper_bound};
+use crate::types::DecodeError;
 use crate::types::sst_meta::{BlockHandle, Footer, MetaBlock, FOOTER_SIZE};
 use crate::types::value_ref::ValueRef;
 use std::path::{Path, PathBuf};
@@ -94,6 +96,26 @@ impl std::fmt::Debug for SstReader {
             .finish()
     }
 }
+
+/// 解压 + 归一化，带 PerfContext 计时（关闭时零开销：只读一次开关）。
+fn normalize_timed(raw: &[u8]) -> Result<Option<Vec<u8>>, DecodeError> {
+    if !perf::enabled() {
+        return normalize_uncompressed(raw);
+    }
+    let t = std::time::Instant::now();
+    let r = normalize_uncompressed(raw);
+    let ns = t.elapsed().as_nanos() as u64;
+    // 只有真解压了（`Some`）才计块数；未压缩块只计时间（≈0）。
+    let compressed = matches!(r, Ok(Some(_)));
+    perf::add(|p| {
+        p.decompress_ns += ns;
+        if compressed {
+            p.blocks_decompressed += 1;
+        }
+    });
+    r
+}
+
 
 impl SstReader {
     /// 打开并校验。
@@ -259,8 +281,14 @@ impl SstReader {
             .unwrap_or(false);
         if let Some(c) = &self.cache {
             if let Some(b) = c.get(self.sst_id, idx) {
+                if perf::enabled() {
+                    perf::add(|p| p.block_cache_hits += 1);
+                }
                 return Ok((RawBlock::Owned(Arc::clone(&b.raw)), verified));
             }
+        }
+        if perf::enabled() {
+            perf::add(|p| p.block_cache_misses += 1);
         }
         if let Some(m) = &self.map {
             if let Some(bytes) = m.slice(handle.offset as usize, handle.len as usize) {
@@ -272,7 +300,7 @@ impl SstReader {
                             Block::verify(bytes)?;
                             self.mark_verified(idx);
                         }
-                        match normalize_uncompressed(bytes)? {
+                        match normalize_timed(bytes)? {
                             Some(plain) => {
                                 let owned = Arc::new(plain);
                                 c.insert(
@@ -309,7 +337,7 @@ impl SstReader {
                     Block::verify(&raw)?;
                     self.mark_verified(idx);
                 }
-                let (bytes, was_compressed) = match normalize_uncompressed(&raw)? {
+                let (bytes, was_compressed) = match normalize_timed(&raw)? {
                     Some(plain) => (Arc::new(plain), true),
                     None => (Arc::clone(&raw), false),
                 };
@@ -389,14 +417,23 @@ impl SstReader {
 
     /// bloom 判定。`false` 表示**一定不存在**。
     pub fn may_contain(&self, user_key: &[u8]) -> bool {
-        match BloomFilter::parse(&self.bloom_raw) {
+        let hit = match BloomFilter::parse(&self.bloom_raw) {
             Ok(f) => f.may_contain(user_key),
             // bloom 损坏时不能据此判否（会漏数据），退化为"可能存在"。
             Err(_) => true,
+        };
+        if !hit && perf::enabled() {
+            perf::add(|p| {
+                p.bloom_checks += 1;
+                p.bloom_rejects += 1;
+            });
+        } else if perf::enabled() {
+            perf::add(|p| p.bloom_checks += 1);
         }
+        hit
     }
 
-    /// 点查。
+/// 点查。
     pub fn get(&self, user_key: &[u8]) -> Result<Option<SstValue>, SstError> {
         if !self.may_contain(user_key) {
             return Ok(None);
