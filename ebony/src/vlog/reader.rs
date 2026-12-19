@@ -62,6 +62,8 @@ pub struct VlogReader {
     map_advice: crate::io::MapAdvice,
     /// **已验证 entry 集合**（方案 1 的正确形态，见 DD-088）。
     verified: VerifiedSet,
+    /// 解压失败次数（`vlog_decompress_errors` 指标）。
+    decompress_errors: AtomicU64,
 }
 
 impl std::fmt::Debug for VlogReader {
@@ -88,6 +90,7 @@ impl VlogReader {
             maps: RwLock::new(HashMap::new()),
             map_advice: crate::io::MapAdvice::WillNeed,
             verified: VerifiedSet::new(VERIFIED_CAPACITY),
+            decompress_errors: AtomicU64::new(0),
         }
     }
 
@@ -171,7 +174,10 @@ impl VlogReader {
         self.reads.fetch_add(1, Ordering::Relaxed);
         self.read_bytes.fetch_add(total as u64, Ordering::Relaxed);
         // 压缩条目在这里解压回逻辑值（未压缩时只是 memcpy）。
-        decode_value_into(&parsed, out)?;
+        if let Err(e) = decode_value_into(&parsed, out) {
+            self.note_decode_err(&e);
+            return Err(e.into());
+        }
         if !already {
             self.verified.insert(seg_id, offset);
         }
@@ -193,6 +199,22 @@ impl VlogReader {
             return Ok((parse_entry_verified(entry, 0)?, true));
         }
         Ok((parse_entry(entry, 0)?, false))
+    }
+
+    /// 解压失败次数（`vlog_decompress_errors`）。
+    pub fn decompress_errors(&self) -> u64 {
+        self.decompress_errors.load(Ordering::Relaxed)
+    }
+
+    /// 记一次"能过 CRC 但解不开"：这不是 CRC 错，而是载荷/构建裁剪问题。
+    fn note_decode_err(&self, e: &crate::types::DecodeError) {
+        if matches!(
+            e,
+            crate::types::DecodeError::DecompressFailed { .. }
+                | crate::types::DecodeError::CompressionUnavailable { .. }
+        ) {
+            self.decompress_errors.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// 设置已验证集合的容量（0 = 关闭）。必须在开始读之前调用。
@@ -245,7 +267,10 @@ impl VlogReader {
         let (parsed, already) = self.parse_entry_cached(entry, seg_id, offset, len)?;
         self.reads.fetch_add(1, Ordering::Relaxed);
         self.read_bytes.fetch_add(total as u64, Ordering::Relaxed);
-        decode_value_into(&parsed, out)?;
+        if let Err(e) = decode_value_into(&parsed, out) {
+            self.note_decode_err(&e);
+            return Err(e.into());
+        }
         if !already {
             self.verified.insert(seg_id, offset);
         }
@@ -301,10 +326,17 @@ impl VlogReader {
             match parse_entry(&buf, 0) {
                 Ok(e) => {
                     let mut value = Vec::new();
-                    if decode_value_into(&e, &mut value).is_err() {
+                    if let Err(err) = decode_value_into(&e, &mut value) {
+                        self.note_decode_err(&err);
                         break; // 解压失败：与 CRC 错同样处理，后续不可信
                     }
-                    out.push((off, e.key.to_vec(), value));
+                    out.push(RawEntry {
+                        offset: off,
+                        total_len: e.total_len,
+                        vlen: e.value.len() as u32,
+                        key: e.key.to_vec(),
+                        value,
+                    });
                     off += total;
                 }
                 Err(_) => break, // CRC 错：后续不可信
@@ -321,6 +353,10 @@ impl VlogReader {
     /// = 单条 entry 大小。
     ///
     /// 返回扫描到的条目数。遇到 CRC 错或尾部不完整即停止（与 `scan_segment` 一致）。
+    ///
+    /// 回调参数：`(段内偏移, 整条物理字节数, 值区物理字节数, key, 逻辑值)`。
+    /// GC 判活必须用**物理** `vlen` 构造 `ValueRef`：压缩条目的逻辑值比落盘
+    /// 值区更大，拿它算出来的 ref 与 SST 里记的对不上，会把活条目当垃圾删掉。
     pub fn scan_segment_streaming<F>(
         &self,
         seg_id: u32,
@@ -328,7 +364,7 @@ impl VlogReader {
         mut f: F,
     ) -> Result<u64, VlogError>
     where
-        F: FnMut(u64, &[u8], &[u8]) -> Result<(), VlogError>,
+        F: FnMut(u64, usize, u32, &[u8], &[u8]) -> Result<(), VlogError>,
     {
         let file = self.open_segment(seg_id)?;
         let mut count = 0u64;
@@ -353,12 +389,13 @@ impl VlogReader {
             match parse_entry(&buf, 0) {
                 Ok(e) => {
                     value.clear();
-                    if decode_value_into(&e, &mut value).is_err() {
+                    if let Err(err) = decode_value_into(&e, &mut value) {
+                        self.note_decode_err(&err);
                         break; // 解压失败：与 CRC 错同样处理，后续不可信
                     }
-                    f(off, e.key, &value)?;
+                    f(off, e.total_len, e.value.len() as u32, e.key, &value)?;
                     count += 1;
-                    off += total;
+                    off += e.total_len as u64;
                 }
                 Err(_) => break, // CRC 错：后续不可信
             }
@@ -388,6 +425,30 @@ impl VlogReader {
         let mut value = Vec::new();
         decode_value_into(&e, &mut value)?;
         Ok((e.key.to_vec(), value))
+    }
+
+    /// 按已知长度读回单条 entry 的**原始字节**（含 11B 头与压缩载荷，不解压）。
+    ///
+    /// GC 原样搬运用（P3）：只校验 CRC 与长度，把字节直接交给
+    /// `VlogWriter::append_raw`，省掉「解压 → 重新压缩」这一来一回。
+    pub fn read_entry_bytes(
+        &self,
+        seg_id: u32,
+        off: u64,
+        total: usize,
+    ) -> Result<Vec<u8>, VlogError> {
+        let file = self.open_segment(seg_id)?;
+        let buf = file.pread(off, total).map_err(VlogError::Io)?;
+        if buf.len() != total {
+            return Err(VlogError::Corrupt(format!(
+                "段 {seg_id} 偏移 {off} 读回 {} 字节，期望 {total}",
+                buf.len()
+            )));
+        }
+        // 只为校验：解析会验 CRC、长度、vlen 边界。损坏的条目宁可留在原地
+        // 报错，也不能原样搬进新段把损坏扩散开。
+        parse_entry(&buf, 0)?;
+        Ok(buf)
     }
 
     /// 丢掉某个段的缓存句柄（段被删除后调用）。
@@ -562,11 +623,12 @@ mod tests {
         // 顺序扫描
         let all = r.scan_segment(7, total).unwrap();
         assert_eq!(all.len(), 2);
-        assert_eq!(all[1].2, value);
+        assert_eq!(all[1].value, value);
         // 流式扫描
         let mut seen = Vec::new();
+        let total_snapshot = total;
         let n = r
-            .scan_segment_streaming(7, total, |_off, _k, v| {
+            .scan_segment_streaming(7, total_snapshot, |_off, _total, _vlen, _k, v| {
                 seen.push(v.to_vec());
                 Ok(())
             })

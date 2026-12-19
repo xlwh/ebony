@@ -22,6 +22,7 @@
 //! | 8 | `vlog_segment_bytes >= 16 × target_file_bytes` | 段太碎，GC 频繁 |
 //! | 9 | `io_rate_limit_bytes_per_sec` 为 0 或 `>= 8MB/s` | 限速过严导致后台完全饿死 |
 //! | 10 | `vlog_gc_threshold ∈ (0, 1)` | 阈值非法导致 GC 永不触发或过于激进 |
+//! | 15 | `vlog_compression ∈ {0,1}`、`level ∈ [-7,19]`、`min_len ≤ 64KB` | 非法档位/阈值静默失效 |
 
 use crate::db::Options;
 use std::fmt;
@@ -263,6 +264,36 @@ pub fn validate(o: &Options) -> Result<(), OptionsError> {
             reason: format!("必须在 (0, 1) 开区间（当前 {}）", o.vlog_gc_threshold),
         });
     }
+    // 15（P2）：vLog 逐条压缩
+    if o.vlog_compression > 1 {
+        return Err(OptionsError::Invalid {
+            field: "vlog_compression",
+            reason: format!("只支持 0（关）/ 1（zstd），当前 {}", o.vlog_compression),
+        });
+    }
+    if o.vlog_compression_level < -7 || o.vlog_compression_level > 19 {
+        return Err(OptionsError::Invalid {
+            field: "vlog_compression_level",
+            reason: format!(
+                "必须在 [-7, 19]（负数 = zstd fast 档），当前 {}",
+                o.vlog_compression_level
+            ),
+        });
+    }
+    if o.vlog_compression_min_len as u64 > 64 * 1024 {
+        return Err(OptionsError::Invalid {
+            field: "vlog_compression_min_len",
+            reason: format!("不应超过 64KB（当前 {}）", o.vlog_compression_min_len),
+        });
+    }
+    // 15b：无 zstd 的构建里请求 vLog 压缩，同样在打开时显式失败
+    if !cfg!(feature = "zstd") && o.vlog_compression != 0 {
+        return Err(OptionsError::Invalid {
+            field: "vlog_compression",
+            reason: "本二进制未启用 `zstd` 特性，无法压缩 vLog；请设为 0 或换用带 `zstd` 的构建"
+                .to_string(),
+        });
+    }
     Ok(())
 }
 
@@ -341,6 +372,24 @@ impl OptionsBuilder {
 
     pub fn vlog_gc_min_bytes(mut self, v: u64) -> Self {
         self.opts.vlog_gc_min_bytes = v;
+        self
+    }
+
+    /// vLog 逐条压缩：0 = 关（默认），1 = zstd（P2，方案 §2.6）。
+    pub fn vlog_compression(mut self, v: u8) -> Self {
+        self.opts.vlog_compression = v;
+        self
+    }
+
+    /// 压缩级别；负数走 zstd `--fast=N` 档。
+    pub fn vlog_compression_level(mut self, v: i32) -> Self {
+        self.opts.vlog_compression_level = v;
+        self
+    }
+
+    /// 小于该长度的值不压缩（默认 1KB）。
+    pub fn vlog_compression_min_len(mut self, v: u32) -> Self {
+        self.opts.vlog_compression_min_len = v;
         self
     }
 

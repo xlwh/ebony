@@ -352,3 +352,83 @@ fn mixed_workload_matches_model_with_vlog() {
     assert_eq!(rows.len(), expect.len(), "条目数不一致");
     assert_eq!(rows, expect, "最终全量不一致");
 }
+
+/// P2：逐条压缩开启后，覆盖写产生的垃圾仍能被 GC 正确回收，存活数据不丢。
+///
+/// 这里专门盯「判活 / 计量用物理长度」这条不变式：压缩条目的 `ValueRef.len`
+/// 是压缩后的物理长度，若 GC 用逻辑长度比 ref 会把存活条目判成垃圾。
+#[test]
+fn compressed_vlog_survives_gc_and_reopen() {
+    let d = TempDir::new("comp_gc");
+    let mut o = vlog_opts(d.path());
+    o.vlog_compression = 1;
+    o.vlog_compression_min_len = 256;
+
+    // 一半随机 + 一半重复：可压缩但只有 ~2x，保证物理字节足以滚段。
+    fn mixed_value(seed: u64, len: usize) -> Vec<u8> {
+        let mut s = (seed as u32) | 1;
+        let mut v: Vec<u8> = (0..len)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 17;
+                s ^= s << 5;
+                (s >> 24) as u8
+            })
+            .collect();
+        v[len / 2..].fill((seed % 251) as u8);
+        v
+    }
+
+    let db = DB::open(o.clone()).unwrap();
+    // 同一批 key 反复覆盖 → 大量垃圾
+    let rounds = 10u64;
+    for round in 0..rounds {
+        for i in 0..10u64 {
+            db.put(
+                format!("k{i:03}").as_bytes(),
+                &mixed_value(round * 100 + i, 4096),
+            )
+            .unwrap();
+        }
+    }
+    let mut expect = BTreeMap::new();
+    for i in 0..10u64 {
+        expect.insert(
+            format!("k{i:03}").into_bytes(),
+            mixed_value((rounds - 1) * 100 + i, 4096),
+        );
+    }
+    let st = db.stats();
+    assert!(
+        st.vlog_compressed_bytes > 0,
+        "应观察到压缩条目：{:?}",
+        st.vlog_compression_ratio
+    );
+    assert!(
+        st.vlog_uncompressed_bytes > st.vlog_compressed_bytes,
+        "重复字节应压小：{} → {}",
+        st.vlog_uncompressed_bytes,
+        st.vlog_compressed_bytes
+    );
+
+    let out = db.gc_once().unwrap().expect("有垃圾应能选到候选段");
+    assert!(out.dead);
+    for (k, v) in &expect {
+        assert_eq!(
+            db.get(k).unwrap().as_deref(),
+            Some(v.as_slice()),
+            "GC 后读错"
+        );
+    }
+
+    // 重开：段元数据里的 `vlog_format` 必须让读路径继续解压
+    drop(db);
+    let db = DB::open(o).unwrap();
+    for (k, v) in &expect {
+        assert_eq!(
+            db.get(k).unwrap().as_deref(),
+            Some(v.as_slice()),
+            "重开后读错"
+        );
+    }
+}

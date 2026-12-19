@@ -75,6 +75,12 @@ struct Args {
     vlog_segment: u64,
     gc_threshold: f64,
     compression: i32,
+    /// vLog 逐条压缩（P2）：0 = 关，1 = zstd。与 `--compression`（SST 块压缩）独立。
+    vlog_compression: u8,
+    /// vLog 压缩级别（负数 = zstd fast 档）。
+    vlog_compression_level: i32,
+    /// 小于该长度的值不压缩。
+    vlog_compression_min_len: u32,
     sync: bool,
     /// `Options::flush_sync`：flush 是否同步落盘（默认 1，与历史行为一致）。
     flush_sync: bool,
@@ -122,6 +128,9 @@ impl Default for Args {
             vlog_segment: 256 * 1024 * 1024,
             gc_threshold: 0.20,
             compression: 0,
+            vlog_compression: 0,
+            vlog_compression_level: 1,
+            vlog_compression_min_len: 1024,
             vlog_verify: 0,
             mmap_advice: ebony::options::MapAdvice::WillNeed,
             group_commit: true,
@@ -169,6 +178,13 @@ fn parse_args() -> Args {
             "--vlog_segment" => a.vlog_segment = v().parse().unwrap_or(a.vlog_segment),
             "--gc_threshold" => a.gc_threshold = v().parse().unwrap_or(a.gc_threshold),
             "--compression" => a.compression = v().parse().unwrap_or(a.compression),
+            "--vlog_compression" => a.vlog_compression = v().parse().unwrap_or(a.vlog_compression),
+            "--vlog_compression_level" => {
+                a.vlog_compression_level = v().parse().unwrap_or(a.vlog_compression_level)
+            }
+            "--vlog_compression_min_len" => {
+                a.vlog_compression_min_len = v().parse().unwrap_or(a.vlog_compression_min_len)
+            }
             "--sync" => a.sync = v().parse::<u8>().unwrap_or(1) != 0,
             "--flush_sync" => a.flush_sync = v().parse::<u8>().unwrap_or(1) != 0,
             "--compaction_sync" => a.compaction_sync = v().parse::<u8>().unwrap_or(1) != 0,
@@ -336,6 +352,23 @@ fn percentile(mut xs: Vec<u64>, p: f64) -> f64 {
     xs[i] as f64
 }
 
+/// 打印 vLog 逐条压缩的实测指标（P2）。
+///
+/// 只有在实测到压缩条目时才打，未开压缩的轮次输出与历史一致。
+fn report_vlog_stats(db: &DB) {
+    let st = db.stats();
+    if st.vlog_compressed_bytes == 0 {
+        return;
+    }
+    eprintln!(
+        "# vlog_compression ratio {:.3} compressed {} uncompressed {} decompress_errors {}",
+        st.vlog_compression_ratio,
+        st.vlog_compressed_bytes,
+        st.vlog_uncompressed_bytes,
+        st.vlog_decompress_errors
+    );
+}
+
 fn opts(a: &Args) -> Options {
     let mut o = Options::new(&a.db);
     o.write_buffer_bytes = a.write_buffer;
@@ -354,6 +387,10 @@ fn opts(a: &Args) -> Options {
     o.io_rate_limit_bytes_per_sec = a.io_rate_limit;
     // 与 RocksDB 的 `--compression_type=none` 配平
     o.level_compression = vec![a.compression; 8];
+    // vLog 逐条压缩（P2）：与 SST 块压缩分开，便于四口径里单独开/关。
+    o.vlog_compression = a.vlog_compression;
+    o.vlog_compression_level = a.vlog_compression_level;
+    o.vlog_compression_min_len = a.vlog_compression_min_len;
     o.vlog_verify_entries = a.vlog_verify;
     o.mmap_advice = a.mmap_advice;
     o.background_compaction = a.bg_compaction;
@@ -398,6 +435,7 @@ fn main() {
             let t = Instant::now();
             db.flush().expect("flush 失败");
             let flush_secs = t.elapsed().as_secs_f64();
+            report_vlog_stats(&db);
             // close() 会再 flush + fsync（DD-064）：让 /proc/self/io 的 write_bytes
             // 包含真正落盘的量，才能和 db_bench（退出时关库）的 WA 口径对齐。
             let t = Instant::now();
@@ -425,6 +463,7 @@ fn main() {
             let t = Instant::now();
             db.flush().expect("flush 失败");
             let flush_secs = t.elapsed().as_secs_f64();
+            report_vlog_stats(&db);
             // close() 会再 flush + fsync（DD-064）：让 /proc/self/io 的 write_bytes
             // 包含真正落盘的量，才能和 db_bench（退出时关库）的 WA 口径对齐。
             let t = Instant::now();

@@ -308,3 +308,54 @@ fn backup_on_read_only_db_is_rejected() {
     let err = db.backup_to(&backups).unwrap_err();
     assert!(matches!(err, Error::ReadOnly(_)), "实际 {err:?}");
 }
+
+/// P3 验证清单：开启 vLog 逐条压缩后，备份 → 只读打开备份 → 恢复到新目录，
+/// 三步都要能读到原值（压缩条目跟着段文件一起被物理拷贝）。
+#[test]
+fn dir_backup_and_restore_roundtrip_with_compressed_vlog() {
+    let src_td = TempDir::new("comp-src");
+    let src = src_td.path().to_path_buf();
+    let backups_td = TempDir::new("comp-backups");
+    let backups = backups_td.path().to_path_buf();
+    let restored_td = TempDir::new("comp-restored");
+    let restored = restored_td.path().to_path_buf();
+    let n = 4_000;
+
+    {
+        let mut o = opts(&src);
+        o.vlog_compression = 1;
+        o.vlog_compression_min_len = 64;
+        let db = DB::open(o).unwrap();
+        fill(&db, n);
+        let st = db.stats();
+        assert!(st.vlog_compressed_bytes > 0, "应产生压缩条目");
+        assert!(
+            st.vlog_uncompressed_bytes > st.vlog_compressed_bytes,
+            "重复字节应压小：{} → {}",
+            st.vlog_uncompressed_bytes,
+            st.vlog_compressed_bytes
+        );
+        db.backup_to(&backups).unwrap();
+    }
+
+    let backup_db = {
+        let name = std::fs::read_dir(&backups)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .find(|n| n.starts_with("ebony-"))
+            .expect("备份目录不存在");
+        backups.join(name)
+    };
+    {
+        let mut o = Options::new(&backup_db);
+        o.read_only = true;
+        let db = DB::open(o).unwrap();
+        verify_all(&db, n);
+    }
+
+    DB::restore_from_dir(&backup_db, &restored).unwrap();
+    let db = DB::open(Options::new(&restored)).unwrap();
+    verify_all(&db, n);
+    db.close().unwrap();
+}

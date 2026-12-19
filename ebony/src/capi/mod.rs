@@ -1709,6 +1709,12 @@ pub const EBONY_OPT_ARENA_LIMIT_BYTES: i32 = 28;
 pub const EBONY_OPT_DROP_RANGE_MAX_BYTES: i32 = 29;
 /// 纯内存模式（M6）：数据只在进程内存里，不落盘、不抢 LOCK。
 pub const EBONY_OPT_IN_MEMORY: i32 = 30;
+/// vLog 逐条压缩（P2）：0 = 关，1 = zstd。
+pub const EBONY_OPT_VLOG_COMPRESSION: i32 = 31;
+/// vLog 压缩级别（负数 = zstd fast 档）；用 `ebony_options_set_i32`。
+pub const EBONY_OPT_VLOG_COMPRESSION_LEVEL: i32 = 32;
+/// 小于该长度的值不压缩（字节）。
+pub const EBONY_OPT_VLOG_COMPRESSION_MIN_LEN: i32 = 33;
 /// 只有 `ebony_options_set_f64` 接受它（`vlog_gc_threshold` 是 `(0,1)` 的浮点）。
 pub const EBONY_OPT_VLOG_GC_THRESHOLD: i32 = 100;
 
@@ -1739,6 +1745,10 @@ fn as_usize(name: &'static str, v: u64) -> Result<usize, Error> {
 
 fn as_u8(name: &'static str, v: u64) -> Result<u8, Error> {
     u8::try_from(v).map_err(|_| Error::InvalidOptions(format!("参数 {name} 必须在 [0,255]：{v}")))
+}
+
+fn as_u32(name: &'static str, v: u64) -> Result<u32, Error> {
+    u32::try_from(v).map_err(|_| Error::InvalidOptions(format!("参数 {name} 超出 u32 范围：{v}")))
 }
 
 /// 写一个 u64 字段。未知编号 / 类型不匹配一律 `INVALID_OPTIONS`。
@@ -1790,6 +1800,10 @@ fn set_u64_field(o: &mut Options, field: i32, v: u64) -> Result<(), Error> {
         }
         EBONY_OPT_DROP_RANGE_MAX_BYTES => o.drop_range_max_bytes = v,
         EBONY_OPT_IN_MEMORY => o.in_memory = v != 0,
+        EBONY_OPT_VLOG_COMPRESSION => o.vlog_compression = as_u8("vlog_compression", v)?,
+        EBONY_OPT_VLOG_COMPRESSION_MIN_LEN => {
+            o.vlog_compression_min_len = as_u32("vlog_compression_min_len", v)?
+        }
         EBONY_OPT_VLOG_GC_THRESHOLD => {
             return Err(Error::InvalidOptions(
                 "参数 vlog_gc_threshold 是浮点，请用 ebony_options_set_f64".into(),
@@ -1801,6 +1815,11 @@ fn set_u64_field(o: &mut Options, field: i32, v: u64) -> Result<(), Error> {
 }
 
 fn set_i32_field(o: &mut Options, field: i32, v: i32) -> Result<(), Error> {
+    // 压缩级别是唯一允许负数的 i32 字段（负数 = zstd `--fast=N`）。
+    if field == EBONY_OPT_VLOG_COMPRESSION_LEVEL {
+        o.vlog_compression_level = v;
+        return Ok(());
+    }
     let u = u64::try_from(v)
         .map_err(|_| Error::InvalidOptions(format!("字段 {field} 不接受负数：{v}")))?;
     set_u64_field(o, field, u)
@@ -1894,7 +1913,7 @@ pub unsafe extern "C" fn ebony_options_set_f64(
                 h.opts.vlog_gc_threshold = v;
                 Ok(())
             }
-            f if (1..=28).contains(&f) => Err(Error::InvalidOptions(format!(
+            f if (1..=33).contains(&f) => Err(Error::InvalidOptions(format!(
                 "字段 {f} 是整数，请用 ebony_options_set_u64/set_i32"
             ))),
             _ => Err(unknown_field(field)),

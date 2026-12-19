@@ -187,6 +187,14 @@ pub struct DbStats {
     pub vlog_live_bytes: u64,
     pub vlog_garbage_bytes: u64,
     pub vlog_segments: usize,
+    /// 压缩条目的**物理**值字节数（P2）。
+    pub vlog_compressed_bytes: u64,
+    /// 压缩条目的**逻辑**值字节数（P2）；两者之比即实测压缩比。
+    pub vlog_uncompressed_bytes: u64,
+    /// 实测压缩比（逻辑 / 物理）；没有压缩条目时为 1.0。
+    pub vlog_compression_ratio: f64,
+    /// 解压失败次数（“能过 CRC 但解不开”）。
+    pub vlog_decompress_errors: u64,
     pub open_tables: usize,
     pub block_cache: BlockCacheStats,
     /// 已提交的最大 seqno。
@@ -419,6 +427,17 @@ pub struct Options {
     pub vlog_gc_threshold: f64,
     /// GC 触发的全局垃圾量底线。
     pub vlog_gc_min_bytes: u64,
+    /// vLog **逐条压缩**（方案 `2026-12-19-vlog-compression-plan.md` §2.6）：
+    /// 0 = 关（默认），1 = zstd。
+    ///
+    /// 这是"拿写吞吐换空间"的交易：4KB 值 zstd-1 约省一半空间，代价是每 op
+    /// 多 ~2.5µs 压缩、命中多 1~3µs 解压。不可压数据在写入时自动回退原样存，
+    /// 所以打开它不会让随机数据变大。
+    pub vlog_compression: u8,
+    /// vLog 压缩级别；负数走 zstd 的 `--fast=N` 档（快、但压得少）。
+    pub vlog_compression_level: i32,
+    /// 小于该长度的值不压缩（每帧 zstd 头 9~13B，小值越压越大）。
+    pub vlog_compression_min_len: u32,
     /// 自动 vLog GC（S5）：后台 worker 在**空闲窗口**里自己跑一轮 GC。
     ///
     /// 触发条件：开关打开 + 只读库除外 + 距最近一次写入 ≥
@@ -593,6 +612,10 @@ impl Options {
             vlog_segment_bytes: 512 * 1024 * 1024,
             vlog_gc_threshold: 0.20,
             vlog_gc_min_bytes: 512 * 1024 * 1024,
+            // 默认关：写路径是 ebony 的强项，空间换吞吐应由调用方按场景选（方案 §2.7）。
+            vlog_compression: 0,
+            vlog_compression_level: 1,
+            vlog_compression_min_len: 1024,
             // 默认关：自动回收会改变磁盘状态，先给开关做 A/B（S5）。
             vlog_gc_auto: false,
             vlog_gc_idle_ms: 3000,
@@ -1425,12 +1448,20 @@ impl Core {
             .map(|s| s.seg_id.saturating_add(1))
             .max()
             .unwrap_or(1);
-        let vlog_writer = VlogWriter::create(
+        let mut vlog_writer = VlogWriter::create(
             Arc::clone(&io),
             &opts.dir,
             opts.vlog_segment_bytes,
             next_seg_id,
         );
+        // 逐条目压缩（P2）：默认关；打开后不可压值仍按原样存。
+        if opts.vlog_compression != 0 {
+            vlog_writer.set_compression(crate::vlog::VlogCompression {
+                enabled: true,
+                level: opts.vlog_compression_level,
+                min_len: opts.vlog_compression_min_len as usize,
+            });
+        }
         let mut vlog_reader = VlogReader::new(Arc::clone(&io), &opts.dir);
         vlog_reader.set_verified_capacity(opts.vlog_verify_entries);
         vlog_reader.set_map_advice(opts.mmap_advice);
@@ -2401,6 +2432,10 @@ impl Core {
                 .global_total()
                 .saturating_sub(self.vlog_stats.global_live()),
             vlog_segments: self.version.segments.len(),
+            vlog_compressed_bytes: self.vlog_writer.compressed_bytes(),
+            vlog_uncompressed_bytes: self.vlog_writer.uncompressed_bytes(),
+            vlog_compression_ratio: self.vlog_writer.compression_ratio(),
+            vlog_decompress_errors: self.vlog_reader.decompress_errors(),
             open_tables: self.tables.open_count(),
             block_cache: self.block_cache.stats(),
             seqno: self.seqno,
@@ -4232,14 +4267,12 @@ impl Core {
     ///
     /// 拷贝与回写分成两个阶段（05 篇 §6 的阶段③/④），是为了让崩溃点 C9
     /// （"拷贝完、ref 未回写"）有明确的落点：此时原段仍然被引用，绝不能删。
-    fn copy_batch(&mut self, batch: &[(u64, Vec<u8>, Vec<u8>)]) -> Result<(GcNewRefs, u64), Error> {
+    fn copy_batch(&mut self, batch: &[(Vec<u8>, Vec<u8>)]) -> Result<(GcNewRefs, u64), Error> {
         if batch.is_empty() {
             return Ok((Vec::new(), 0));
         }
-        let bytes: u64 = batch
-            .iter()
-            .map(|(_, k, v)| (k.len() + v.len()) as u64)
-            .sum();
+        // 带宽按**物理**字节申请：压缩条目搬的就是落盘的那几十字节/几 KB。
+        let bytes: u64 = batch.iter().map(|(_, raw)| raw.len() as u64).sum();
         // 按 GC 类别申请带宽：拿不到就跳过这一批（逃逸优于卡死写路径）。
         if !self.limiter.acquire_blocking(
             bytes,
@@ -4249,11 +4282,16 @@ impl Core {
         ) {
             return Ok((Vec::new(), 0));
         }
-        let entries: Vec<(u64, Vec<u8>, Vec<u8>)> = batch.to_vec();
-        let new_refs = crate::vlog::gc::copy_live(&mut self.vlog_writer, &entries)?;
+        // P3：原样搬运整条 entry —— 不解压、不重新压缩，codec 与载荷逐字节不变。
+        let mut new_refs: GcNewRefs = Vec::with_capacity(batch.len());
+        for (key, raw) in batch {
+            let r = self.vlog_writer.append_raw(raw)?;
+            new_refs.push((key.clone(), r));
+        }
         // 新位置必须先落盘，才能回写指向它的 ref。
         self.vlog_writer.sync()?;
-        let moved_bytes: u64 = entries.iter().map(|(_, _, v)| v.len() as u64).sum();
+        // 搬迁量 = 新位置的物理值字节数（`ValueRef.len` 已是物理口径）。
+        let moved_bytes: u64 = new_refs.iter().map(|(_, r)| r.len() as u64).sum();
         Ok((new_refs, moved_bytes))
     }
 
@@ -4288,13 +4326,14 @@ impl Core {
             }
             let mut metas: Vec<GcEntryMeta> = Vec::new();
             // 流式扫描：峰值内存与段大小解耦（DD-043）
-            match self
-                .vlog_reader
-                .scan_segment_streaming(seg_id, committed, |off, key, value| {
-                    let total = crate::types::vlog_entry::encoded_len(key.len(), value.len());
-                    metas.push((off, total, key.to_vec(), value.len()));
+            match self.vlog_reader.scan_segment_streaming(
+                seg_id,
+                committed,
+                |off, total, vlen, key, _value| {
+                    metas.push((off, total, key.to_vec(), vlen as usize));
                     Ok(())
-                }) {
+                },
+            ) {
                 Ok(_) => {}
                 // 段文件已不在（GC 刚回收）：跳过而不是让整个重算失败
                 Err(_) => continue,
@@ -4410,12 +4449,14 @@ impl Core {
         for seg_id in candidates {
             let committed = self.vlog_stats.total_bytes(seg_id);
             let mut metas: Vec<GcEntryMeta> = Vec::new();
-            self.vlog_reader
-                .scan_segment_streaming(seg_id, committed, |off, key, value| {
-                    let total = crate::types::vlog_entry::encoded_len(key.len(), value.len());
-                    metas.push((off, total, key.to_vec(), value.len()));
+            self.vlog_reader.scan_segment_streaming(
+                seg_id,
+                committed,
+                |off, total, vlen, key, _value| {
+                    metas.push((off, total, key.to_vec(), vlen as usize));
                     Ok(())
-                })?;
+                },
+            )?;
             let scanned = metas.len() as u64;
             // 判活只做一遍：结果放进 `live` 位图，②③ 两遍共用（S5）。
             //
@@ -4471,15 +4512,16 @@ impl Core {
         // 存活判定直接用 ② 的位图，不再重探（S5）。
         let mut moved_bytes = 0u64;
         let mut new_refs: GcNewRefs = Vec::new();
-        let mut batch: Vec<(u64, Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut batch: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         let mut batch_bytes = 0usize;
-        for (i, (off, total, _key, _vlen)) in metas.iter().enumerate() {
+        for (i, (off, total, key, _vlen)) in metas.iter().enumerate() {
             if !live[i] {
                 continue; // 垃圾，跳过
             }
-            let (k, v) = self.vlog_reader.read_entry_raw(seg_id, *off, *total)?;
-            batch_bytes += k.len() + v.len();
-            batch.push((*off, k, v));
+            // P3：读**原始字节**而不是解压后的逻辑值，直接原样搬。
+            let raw = self.vlog_reader.read_entry_bytes(seg_id, *off, *total)?;
+            batch_bytes += raw.len();
+            batch.push((key.clone(), raw));
             if batch_bytes >= GC_COPY_BATCH {
                 let (mut refs, b) = self.copy_batch(&batch)?;
                 new_refs.append(&mut refs);

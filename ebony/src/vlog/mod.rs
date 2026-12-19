@@ -24,15 +24,37 @@ pub use self::gc::{gc_once, GcOptions, GcOutcome, RefSink};
 pub use self::reader::VlogReader;
 pub use self::segment::{segment_file_name, SegmentPolicy, SegmentSummary};
 pub use self::stats::VlogStats;
-pub use self::writer::VlogWriter;
+pub use self::writer::{VlogCompression, VlogWriter};
 
 use crate::io::IoError;
 use crate::types::DecodeError;
 
-/// 段内一条 entry 的原始视图：`(段内偏移, key, value)`。
+/// 段内一条 entry 的原始视图。
 ///
 /// GC 扫描与段遍历都用它，避免在多个签名里重复写复杂元组类型。
-pub type RawEntry = (u64, Vec<u8>, Vec<u8>);
+///
+/// **长度口径**：`total_len` 与 `vlen` 都是**物理**字节数（含 zstd 载荷），
+/// `value` 则是**解压后的逻辑值**。压缩条目的 `ValueRef.len` 必须用 `vlen`
+/// 构造 —— 用 `value.len()` 会让判活把压缩条目当成垃圾（P3 已修）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawEntry {
+    /// 段内偏移。
+    pub offset: u64,
+    /// 整条 entry 的物理字节数（11B 头 + key + 值区 + 填充）。
+    pub total_len: usize,
+    /// 值区物理字节数，等于落盘头里的 `vlen`。
+    pub vlen: u32,
+    pub key: Vec<u8>,
+    /// 逻辑值（压缩条目已解压）。
+    pub value: Vec<u8>,
+}
+
+impl RawEntry {
+    /// 旧位置对应的 `ValueRef`（GC 判活用，必须用物理 `vlen`）。
+    pub fn old_ref(&self, seg_id: u32) -> crate::types::ValueRef {
+        crate::types::ValueRef::vlog(seg_id, self.offset, self.vlen)
+    }
+}
 
 /// vLog 层错误。
 #[derive(Debug)]

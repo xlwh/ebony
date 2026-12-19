@@ -213,7 +213,7 @@ fn i6_roundtrip_is_byte_identical() {
 
     // 扫描路径也必须给出同样的字节
     let mut scanned: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-    r.scan_segment_streaming(seg_id, committed, |_off, k, v| {
+    r.scan_segment_streaming(seg_id, committed, |_off, _total, _vlen, k, v| {
         scanned.push((k.to_vec(), v.to_vec()));
         Ok(())
     })

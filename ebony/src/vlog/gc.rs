@@ -118,14 +118,15 @@ where
     let entries = reader.scan_segment(seg_id, committed_len)?;
     let mut live = Vec::new();
     let mut garbage_bytes = 0u64;
-    for (off, key, value) in entries {
-        let old = ValueRef::vlog(seg_id, off, value.len() as u32);
-        let alive =
-            is_live(&key, old).map_err(|e| VlogError::Corrupt(format!("GC 探测失败: {e}")))?;
+    for e in entries {
+        // 必须用物理 `vlen` 构造旧 ref：压缩条目的逻辑值比落盘值区大。
+        let old = e.old_ref(seg_id);
+        let alive = is_live(&e.key, old)
+            .map_err(|err| VlogError::Corrupt(format!("GC 探测失败: {err}")))?;
         if alive {
-            live.push((off, key, value));
+            live.push(e);
         } else {
-            garbage_bytes += (value.len() + key.len()) as u64;
+            garbage_bytes += e.total_len as u64;
         }
     }
     Ok((live, garbage_bytes))
@@ -137,9 +138,9 @@ pub fn copy_live(
     live: &[RawEntry],
 ) -> Result<Vec<(Vec<u8>, ValueRef)>, VlogError> {
     let mut out = Vec::with_capacity(live.len());
-    for (_off, key, value) in live {
-        let r = writer.append(key, value)?;
-        out.push((key.clone(), r));
+    for e in live {
+        let r = writer.append(&e.key, &e.value)?;
+        out.push((e.key.clone(), r));
     }
     Ok(out)
 }
@@ -186,7 +187,8 @@ pub fn gc_once(
     };
 
     let new_refs = copy_live(writer, &live)?;
-    let moved_bytes: u64 = live.iter().map(|(_, _, v)| v.len() as u64).sum();
+    // 搬迁量按**物理**字节统计：压缩条目重写后仍是压缩形态，用逻辑值会虚高。
+    let moved_bytes: u64 = live.iter().map(|e| e.total_len as u64).sum();
 
     // 新位置必须落盘后才能回写 ref（否则崩溃会得到"指向未落盘位置"的引用）
     writer.sync()?;

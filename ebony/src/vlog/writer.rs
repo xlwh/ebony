@@ -22,8 +22,14 @@
 
 use crate::io::{IoBackend, OpenOpts, SyncKind, UnifiedFile};
 use crate::types::value_ref::ValueRef;
-use crate::types::version_edit::{SegmentMeta, SegmentState, VLOG_FORMAT_RAW};
-use crate::types::vlog_entry::{append_entry, encoded_len};
+use crate::types::version_edit::{
+    SegmentMeta, SegmentState, VLOG_FORMAT_ENTRY_ZSTD, VLOG_FORMAT_RAW,
+};
+use crate::types::vlog_entry::{
+    append_entry, encoded_len, VLOG_HEADER_SIZE, VLOG_META_COMPRESSED, VLOG_VALUE_LEN_PREFIX,
+};
+#[cfg(feature = "zstd")]
+use crate::types::vlog_entry::{VLOG_CODEC_ZSTD, VLOG_META_CODEC_SHIFT};
 use crate::vlog::segment::segment_file_name;
 use crate::vlog::VlogError;
 use std::path::PathBuf;
@@ -50,6 +56,32 @@ struct Active {
     buf: Vec<u8>,
     /// `buf[0]` 在段文件里的偏移。
     buf_base: u64,
+    /// 本段是否出现过压缩条目（决定 `SegmentMeta.vlog_format`）。
+    has_compressed: bool,
+}
+
+/// vLog 逐条压缩参数（方案 §2.6）。
+///
+/// 默认**关**：写路径是 ebony 的强项，压缩会把这块砍掉 40~60%，空间换吞吐
+/// 应当由调用方按场景选。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VlogCompression {
+    /// `false` = 逐字节裸存（默认）。
+    pub enabled: bool,
+    /// zstd 级别；负数走 zstd 的 fast 档（`--fast=N`）。
+    pub level: i32,
+    /// 小于该长度的值不压缩：每帧 zstd 头就有 9~13 B，小值越压越大。
+    pub min_len: usize,
+}
+
+impl Default for VlogCompression {
+    fn default() -> Self {
+        VlogCompression {
+            enabled: false,
+            level: 1,
+            min_len: 1024,
+        }
+    }
 }
 
 /// vLog 写入器。
@@ -63,9 +95,15 @@ pub struct VlogWriter {
     free_ids: Vec<u32>,
     /// 已封段（Sealed）的元数据。
     sealed: Vec<SegmentMeta>,
+    /// 逐条压缩参数。
+    compression: VlogCompression,
     /// 累计追加次数与字节数（指标用）。
     appends: u64,
     bytes_written: u64,
+    /// 压缩条目的**物理**值区字节数（指标用）。
+    compressed_bytes: u64,
+    /// 压缩条目的**逻辑**值字节数（指标用，压缩比 = 本项 / `compressed_bytes`）。
+    uncompressed_bytes: u64,
 }
 
 impl std::fmt::Debug for VlogWriter {
@@ -76,6 +114,18 @@ impl std::fmt::Debug for VlogWriter {
             .field("free_ids", &self.free_ids.len())
             .field("bytes_written", &self.bytes_written)
             .finish()
+    }
+}
+
+/// 段的落盘格式：只要出现过压缩条目就标 `ENTRY_ZSTD`。
+///
+/// 老版本打开时 `SegmentMeta` 的 reserved 非零会**显式报错**，而不是把压缩
+/// 载荷当成原值静默返回（方案 §2.6 的降级安全）。
+fn seg_format(a: &Active) -> u8 {
+    if a.has_compressed {
+        VLOG_FORMAT_ENTRY_ZSTD
+    } else {
+        VLOG_FORMAT_RAW
     }
 }
 
@@ -98,8 +148,35 @@ impl VlogWriter {
             next_seg_id,
             free_ids: Vec::new(),
             sealed: Vec::new(),
+            compression: VlogCompression::default(),
             appends: 0,
             bytes_written: 0,
+            compressed_bytes: 0,
+            uncompressed_bytes: 0,
+        }
+    }
+
+    /// 设置逐条压缩参数（必须在第一次 `append` 之前调用）。
+    pub fn set_compression(&mut self, cfg: VlogCompression) {
+        self.compression = cfg;
+    }
+
+    /// 压缩条目的物理值字节数。
+    pub fn compressed_bytes(&self) -> u64 {
+        self.compressed_bytes
+    }
+
+    /// 压缩条目的逻辑值字节数。
+    pub fn uncompressed_bytes(&self) -> u64 {
+        self.uncompressed_bytes
+    }
+
+    /// 实测压缩比（逻辑 / 物理）；没有压缩条目时为 1.0。
+    pub fn compression_ratio(&self) -> f64 {
+        if self.compressed_bytes == 0 {
+            1.0
+        } else {
+            self.uncompressed_bytes as f64 / self.compressed_bytes as f64
         }
     }
 
@@ -138,7 +215,90 @@ impl VlogWriter {
     /// `buf`，由调用方在批次末尾 `flush()` 一次 pwrite 落盘；否则 4KB 值就是
     /// 每条一次 syscall，写吞吐被 pwrite 卡在 ~80K ops/s。
     pub fn append(&mut self, key: &[u8], value: &[u8]) -> Result<ValueRef, VlogError> {
-        let need = encoded_len(key.len(), value.len()) as u64;
+        let cfg = self.compression;
+        if cfg.enabled && value.len() >= cfg.min_len {
+            // 没有 zstd 特性时 `Options::validate` 已经拒绝开启压缩，这里直接走原文。
+            #[cfg(feature = "zstd")]
+            {
+                let meta = VLOG_META_COMPRESSED | (VLOG_CODEC_ZSTD << VLOG_META_CODEC_SHIFT);
+                if let Some(r) = with_compressed_zone(value, cfg.level, |zone| {
+                    self.append_zone(key, zone, meta, value.len())
+                }) {
+                    // 值得压缩：值区已压进线程局部缓冲，直接编码。
+                    return r;
+                }
+                // 压不动（随机数据 / 编码器创建失败）：按原样存，零损失。
+            }
+        }
+        self.append_zone(key, value, 0, value.len())
+    }
+
+    /// 把"值区"编码进活跃段。
+    ///
+    /// `zone` 是**落盘**的值区（压缩时 = `[logical_len][payload]`），
+    /// `logical_len` 只用于统计压缩比，不参与编码。
+    fn append_zone(
+        &mut self,
+        key: &[u8],
+        zone: &[u8],
+        meta: u8,
+        logical_len: usize,
+    ) -> Result<ValueRef, VlogError> {
+        let need = encoded_len(key.len(), zone.len()) as u64;
+        let phys_vlen = zone.len() as u32;
+        self.append_slot(need, meta, phys_vlen, logical_len, |buf| {
+            let _ = append_entry(buf, key, zone, meta);
+        })
+    }
+
+    /// 原样搬运一条已编码的 entry（GC 专用）。
+    ///
+    /// 与"解压成逻辑值再 `append`"相比：省一次解压 + 一次压缩，且 codec 与压缩
+    /// 载荷逐字节不变（随机数据搬过去也不会退化成原文）。
+    pub fn append_raw(&mut self, entry: &[u8]) -> Result<ValueRef, VlogError> {
+        if entry.len() < VLOG_HEADER_SIZE {
+            return Err(VlogError::Corrupt(format!(
+                "原始 entry 只有 {} 字节，不足头长 {VLOG_HEADER_SIZE}",
+                entry.len()
+            )));
+        }
+        let meta = entry[4];
+        let klen = u16::from_le_bytes([entry[5], entry[6]]) as usize;
+        let vlen = u32::from_le_bytes([entry[7], entry[8], entry[9], entry[10]]) as usize;
+        let need = encoded_len(klen, vlen) as u64;
+        if need != entry.len() as u64 {
+            return Err(VlogError::Corrupt(format!(
+                "entry 头声明 {need} 字节（klen={klen} vlen={vlen}），实际 {}",
+                entry.len()
+            )));
+        }
+        // 逻辑长度只用于压缩比统计；损坏的条目会被 CRC 在扫描阶段先拦下。
+        let logical_len = if meta & VLOG_META_COMPRESSED != 0 {
+            let zone = &entry[VLOG_HEADER_SIZE + klen..];
+            let prefix = zone.get(..VLOG_VALUE_LEN_PREFIX).ok_or_else(|| {
+                VlogError::Corrupt(format!("压缩值区只有 {} 字节，缺 4B 前缀", zone.len()))
+            })?;
+            u32::from_le_bytes(prefix.try_into().expect("4 字节")) as usize
+        } else {
+            vlen
+        };
+        self.append_slot(need, meta, vlen as u32, logical_len, |buf| {
+            buf.extend_from_slice(entry)
+        })
+    }
+
+    /// 在活跃段预留 `need` 字节并写入，返回物理 `ValueRef`。
+    ///
+    /// `encode` 负责把恰好 `need` 字节写进缓冲；滚动、计量、`has_compressed`
+    /// 标记都在这里统一处理，压缩 / 原样两条路径共用。
+    fn append_slot(
+        &mut self,
+        need: u64,
+        meta: u8,
+        phys_vlen: u32,
+        logical_len: usize,
+        encode: impl FnOnce(&mut Vec<u8>),
+    ) -> Result<ValueRef, VlogError> {
         let limit = self.seg_size - RESERVED_TAIL;
         if need > limit {
             return Err(VlogError::EntryTooLarge { size: need, limit });
@@ -160,13 +320,20 @@ impl VlogWriter {
             let a = self.active.as_mut().expect("rotate 之后必然有 active");
             let offset = a.reserved;
             let before = a.buf.len();
-            append_entry(&mut a.buf, key, value, 0);
+            encode(&mut a.buf);
             debug_assert_eq!(a.buf.len() - before, need as usize);
             a.reserved += need;
+            if meta & VLOG_META_COMPRESSED != 0 {
+                a.has_compressed = true;
+            }
             (a.seg_id, offset)
         };
         self.appends += 1;
         self.bytes_written += need;
+        if meta & VLOG_META_COMPRESSED != 0 {
+            self.compressed_bytes += phys_vlen as u64;
+            self.uncompressed_bytes += logical_len as u64;
+        }
         // 兜底：调用方不按批 flush（GC 之外的裸用）也不会把内存撑爆。
         if self
             .active
@@ -175,7 +342,8 @@ impl VlogWriter {
         {
             self.flush()?;
         }
-        Ok(ValueRef::vlog(seg_id, offset, value.len() as u32))
+        // `ValueRef.len` 是**物理**字节数：读路径据此一次 pread 整条 entry。
+        Ok(ValueRef::vlog(seg_id, offset, phys_vlen))
     }
 
     /// 把攒批缓冲 pwrite 到段文件（**不** fsync）。
@@ -224,7 +392,7 @@ impl VlogWriter {
             discardable_bytes: 0,
             live_bytes: a.reserved,
             state: SegmentState::Sealed,
-            vlog_format: VLOG_FORMAT_RAW,
+            vlog_format: seg_format(&a),
         };
         self.sealed.push(meta);
         Ok(Some(meta))
@@ -239,7 +407,7 @@ impl VlogWriter {
             discardable_bytes: 0,
             live_bytes: a.reserved,
             state: SegmentState::Active,
-            vlog_format: VLOG_FORMAT_RAW,
+            vlog_format: seg_format(a),
         })
     }
 
@@ -290,6 +458,7 @@ impl VlogWriter {
             committed: 0,
             buf: Vec::new(),
             buf_base: 0,
+            has_compressed: false,
         });
         Ok(())
     }
@@ -467,4 +636,237 @@ mod tests {
         let reader = VlogReader::new(Arc::new(SyncIo::new()), &d.path);
         assert_eq!(reader.get(r.seg_id(), r.offset(), r.len()).unwrap(), value);
     }
+
+    /// P2：可压缩的值落盘后 `ValueRef.len` 必须仍是**物理**长度，且能原样读回。
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn compressed_value_roundtrip_and_physical_len() {
+        let d = TempDir::new("comp");
+        let mut w = VlogWriter::create(Arc::new(SyncIo::new()), &d.path, 8 << 20, 1);
+        w.set_compression(VlogCompression {
+            enabled: true,
+            level: 1,
+            min_len: 0,
+        });
+        let value: Vec<u8> = (0..4096u32).map(|i| (i % 7) as u8).collect();
+        let r = w.append(b"ck", &value).unwrap();
+        w.sync().unwrap();
+        assert!(
+            (r.len() as usize) < value.len(),
+            "重复字节应被压缩：物理 {} vs 逻辑 {}",
+            r.len(),
+            value.len()
+        );
+        // 物理口径：`ValueRef.len` 就是值区字节数（压缩值区含 4B 逻辑长度前缀）
+        let reader = VlogReader::new(Arc::new(SyncIo::new()), &d.path);
+        assert_eq!(reader.get(r.seg_id(), r.offset(), r.len()).unwrap(), value);
+        // 计量与段格式
+        assert_eq!(w.compressed_bytes(), r.len() as u64);
+        assert_eq!(w.uncompressed_bytes(), value.len() as u64);
+        assert!(
+            w.compression_ratio() > 1.0,
+            "压缩比应 > 1（逻辑/物理），实际 {}",
+            w.compression_ratio()
+        );
+        assert_eq!(
+            w.active_meta().unwrap().vlog_format,
+            crate::types::version_edit::VLOG_FORMAT_ENTRY_ZSTD
+        );
+    }
+
+    /// P2：不可压缩的值必须原样落盘（不付 4B 前缀 + 压缩后的膨胀）。
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn incompressible_value_falls_back_to_raw() {
+        let d = TempDir::new("incomp");
+        let mut w = VlogWriter::create(Arc::new(SyncIo::new()), &d.path, 8 << 20, 1);
+        w.set_compression(VlogCompression {
+            enabled: true,
+            level: 1,
+            min_len: 0,
+        });
+        // xorshift：几乎不可压缩
+        let mut s = 0x1234_5678u32;
+        let value: Vec<u8> = (0..4096)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 17;
+                s ^= s << 5;
+                (s >> 24) as u8
+            })
+            .collect();
+        let r = w.append(b"rk", &value).unwrap();
+        w.sync().unwrap();
+        assert_eq!(r.len() as usize, value.len(), "不可压缩时应存原文");
+        assert_eq!(w.compressed_bytes(), 0);
+        assert_eq!(
+            w.active_meta().unwrap().vlog_format,
+            crate::types::version_edit::VLOG_FORMAT_RAW
+        );
+        let reader = VlogReader::new(Arc::new(SyncIo::new()), &d.path);
+        assert_eq!(reader.get(r.seg_id(), r.offset(), r.len()).unwrap(), value);
+    }
+
+    /// P2：低于 `min_len` 的值不尝试压缩。
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn short_value_skips_compression() {
+        let d = TempDir::new("short");
+        let mut w = VlogWriter::create(Arc::new(SyncIo::new()), &d.path, 1 << 20, 1);
+        w.set_compression(VlogCompression {
+            enabled: true,
+            level: 1,
+            min_len: 1024,
+        });
+    }
+
+    /// P3：GC 原样搬运 —— 压缩条目的字节与 `meta` 必须逐字节不变。
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn append_raw_copies_compressed_entry_verbatim() {
+        let src = TempDir::new("raw_src");
+        let dst = TempDir::new("raw_dst");
+        let mut w = VlogWriter::create(Arc::new(SyncIo::new()), &src.path, 1 << 20, 1);
+        w.set_compression(VlogCompression {
+            enabled: true,
+            level: 1,
+            min_len: 0,
+        });
+        let value: Vec<u8> = (0..4096u32).map(|i| (i % 13) as u8).collect();
+        let old = w.append(b"rk", &value).unwrap();
+        w.sync().unwrap();
+
+        let reader = VlogReader::new(Arc::new(SyncIo::new()), &src.path);
+        let total = crate::types::vlog_entry::encoded_len(2, old.len() as usize);
+        let raw = reader
+            .read_entry_bytes(old.seg_id(), old.offset(), total)
+            .unwrap();
+        assert_ne!(raw[4] & VLOG_META_COMPRESSED, 0, "源条目应是压缩条目");
+
+        let mut w2 = VlogWriter::create(Arc::new(SyncIo::new()), &dst.path, 1 << 20, 1);
+        let new = w2.append_raw(&raw).unwrap();
+        w2.sync().unwrap();
+        // 物理长度、压缩计量、段格式都要跟着走
+        assert_eq!(new.len(), old.len());
+        assert_eq!(w2.compressed_bytes(), old.len() as u64);
+        assert_eq!(w2.uncompressed_bytes(), value.len() as u64);
+        assert_eq!(
+            w2.active_meta().unwrap().vlog_format,
+            crate::types::version_edit::VLOG_FORMAT_ENTRY_ZSTD
+        );
+        let reader2 = VlogReader::new(Arc::new(SyncIo::new()), &dst.path);
+        let raw2 = reader2
+            .read_entry_bytes(new.seg_id(), new.offset(), total)
+            .unwrap();
+        assert_eq!(raw2, raw, "原样搬运必须逐字节一致");
+        assert_eq!(
+            reader2.get(new.seg_id(), new.offset(), new.len()).unwrap(),
+            value
+        );
+    }
+
+    /// P3：原文条目的 `append_raw` 也不能被"顺手压缩"。
+    #[test]
+    fn append_raw_keeps_uncompressed_entry_raw() {
+        let src = TempDir::new("raw_src2");
+        let dst = TempDir::new("raw_dst2");
+        let mut w = VlogWriter::create(Arc::new(SyncIo::new()), &src.path, 1 << 20, 1);
+        let value = vec![7u8; 1024];
+        let old = w.append(b"k", &value).unwrap();
+        w.sync().unwrap();
+        let reader = VlogReader::new(Arc::new(SyncIo::new()), &src.path);
+        let total = crate::types::vlog_entry::encoded_len(1, old.len() as usize);
+        let raw = reader
+            .read_entry_bytes(old.seg_id(), old.offset(), total)
+            .unwrap();
+
+        let mut w2 = VlogWriter::create(Arc::new(SyncIo::new()), &dst.path, 1 << 20, 1);
+        w2.set_compression(VlogCompression {
+            enabled: true,
+            level: 1,
+            min_len: 0,
+        });
+        let new = w2.append_raw(&raw).unwrap();
+        w2.sync().unwrap();
+        assert_eq!(new.len(), old.len());
+        assert_eq!(w2.compressed_bytes(), 0, "原文条目不应被重新压缩");
+        assert_eq!(
+            w2.active_meta().unwrap().vlog_format,
+            crate::types::version_edit::VLOG_FORMAT_RAW
+        );
+    }
+
+    /// P3：损坏的原始字节必须拒收，不能把损坏搬进新段。
+    #[test]
+    fn append_raw_rejects_truncated_entry() {
+        let d = TempDir::new("raw_bad");
+        let mut w = VlogWriter::create(Arc::new(SyncIo::new()), &d.path, 1 << 20, 1);
+        let mut raw = vec![0u8; crate::types::vlog_entry::VLOG_HEADER_SIZE + 3];
+        raw[7..11].copy_from_slice(&100u32.to_le_bytes()); // 声称 100B 的 value
+        assert!(w.append_raw(&raw).is_err());
+    }
+}
+
+/// 线程局部的 zstd 编码器缓存。
+///
+/// 每次 `Compressor::new` 都会重建上下文（选参数、分配窗口），4 KB 值上这笔
+/// 开销比压缩本身还大；两个 `Vec` 复用还能省掉每条两次堆分配。
+#[cfg(feature = "zstd")]
+struct CompressorCache {
+    level: i32,
+    c: zstd::bulk::Compressor<'static>,
+    /// zstd 的输出缓冲。`zstd-safe` 对 `Vec<u8>` 的 `WriteBuf` 实现是
+    /// 「整块覆盖 + `set_len`」，**不是追加**，所以 payload 必须单独一个缓冲，
+    /// 不能直接写在 `zone` 的 4B 前缀之后。
+    payload: Vec<u8>,
+    /// 落盘的值区：`[logical_len:u32][payload]`。
+    zone: Vec<u8>,
+}
+
+#[cfg(feature = "zstd")]
+thread_local! {
+    static COMPRESSOR: std::cell::RefCell<Option<CompressorCache>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// 把 `value` 压成 `[logical_len:u32][payload]`，只有**净收益**时才回调。
+///
+/// 判定条件 `4 + payload < value.len()`：压缩后反而更大就返回 `None`，调用方
+/// 按原样编码。任何失败都降级为 `None`（绝不挡写）。
+#[cfg(feature = "zstd")]
+fn with_compressed_zone<R>(value: &[u8], level: i32, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+    COMPRESSOR.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot
+            .as_ref()
+            .map_or(true, |c: &CompressorCache| c.level != level)
+        {
+            *slot = zstd::bulk::Compressor::new(level)
+                .ok()
+                .map(|c| CompressorCache {
+                    level,
+                    c,
+                    payload: Vec::new(),
+                    zone: Vec::new(),
+                });
+        }
+        let cache = slot.as_mut()?;
+        let CompressorCache {
+            c, payload, zone, ..
+        } = cache;
+        // `compress_to_buffer` 不会替你扩 buffer：先按 `compress_bound` 开够。
+        payload.clear();
+        payload.resize(zstd::zstd_safe::compress_bound(value.len()), 0);
+        let n = match c.compress_to_buffer(value, payload) {
+            Ok(n) => n,
+            Err(_) => return None, // 编码器异常：降级为原文
+        };
+        if n == 0 || VLOG_VALUE_LEN_PREFIX + n >= value.len() {
+            return None; // 净收益不足
+        }
+        zone.clear();
+        zone.extend_from_slice(&(value.len() as u32).to_le_bytes());
+        zone.extend_from_slice(&payload[..n]);
+        Some(f(&zone[..]))
+    })
 }

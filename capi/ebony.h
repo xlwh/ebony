@@ -207,7 +207,10 @@ enum {
     EBONY_OPT_LOCK_TIMEOUT_MS = 27,             /* 抢 LOCK 的等待毫秒数 */
     EBONY_OPT_ARENA_LIMIT_BYTES = 28,           /* 0 = 不限制（故障演练用） */
     EBONY_OPT_DROP_RANGE_MAX_BYTES = 29,        /* drop_range 单次重写上限，默认 8GB；0 = 不限 */
-    EBONY_OPT_IN_MEMORY = 30                    /* 0/1，默认 0；纯内存，不落盘、不抢 LOCK */
+    EBONY_OPT_IN_MEMORY = 30,                   /* 0/1，默认 0；纯内存，不落盘、不抢 LOCK */
+    EBONY_OPT_VLOG_COMPRESSION = 31,            /* 0 = 不压（默认），1 = zstd 逐条压缩 */
+    EBONY_OPT_VLOG_COMPRESSION_LEVEL = 32,      /* zstd 级别 -7~19，默认 1；负数走 fast 档 */
+    EBONY_OPT_VLOG_COMPRESSION_MIN_LEN = 33     /* 小于该字节数的值不压，默认 1024；上限 64KB */
 };
 
 /* 浮点字段（只接受 set_f64）。 */
@@ -228,7 +231,7 @@ void ebony_options_free(ebony_options_t *o);
 int32_t ebony_options_set_u64(ebony_options_t *o, int32_t field, uint64_t v,
                               ebony_error_t *err);
 
-/* 设置 i32 字段（禁止负数）。 */
+/* 设置 i32 字段（禁止负数；唯一例外是 EBONY_OPT_VLOG_COMPRESSION_LEVEL）。 */
 int32_t ebony_options_set_i32(ebony_options_t *o, int32_t field, int32_t v,
                               ebony_error_t *err);
 
