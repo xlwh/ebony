@@ -735,3 +735,107 @@ fn repeated_compaction_reaches_stable_state() {
     }
     assert!(found <= 1, "同一 key 在合并后的层里不应重复出现在多个文件");
 }
+
+/// S5：按 key 区间分片并行归并，**结果必须与单线程一致**。
+///
+/// 8 个 L0 文件各覆盖一段互不重叠的 key；再让同一个 `shared` key 在每个文件里
+/// 各有一版（最新的是最后一个文件），这样"同 key 取最新"的判定要跨分片边界
+/// 依然正确。并行跑一次、单线程跑一次，逐 key 比对内容，并检查产物之间 key
+/// 区间互不重叠（同一个 key 不能出现在两个输出文件里）。
+#[test]
+fn parallel_subcompaction_matches_single_thread() {
+    use ebony::lsm::compaction::run_compaction_parallel;
+
+    let d = TempDir::new("subcomp");
+    let io = SyncIo::new();
+    let mut files = Vec::new();
+    let mut id = 1u64;
+    for f in 0..8u32 {
+        // 每个文件 40 个独有 key + 一个跨文件共享 key（值带文件号，最后写入的最新）
+        let mut entries: Vec<(String, Option<String>)> = Vec::new();
+        for j in 0..40u32 {
+            entries.push((format!("k{f}:{j:04}"), Some(format!("v{f}-{j}"))));
+        }
+        entries.push(("shared".to_string(), Some(format!("s{f}"))));
+        let refs: Vec<(&str, Option<&str>)> = entries
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_deref()))
+            .collect();
+        // SST 内必须按 key 升序：`k{f}:*` 全部小于 `shared`？不成立 ⇒ 排序
+        let mut refs = refs;
+        refs.sort_by(|a, b| a.0.cmp(b.0));
+        files.push(make_sst(&io, d.path(), id, 0, &refs));
+        id += 1;
+    }
+    let v = version_of(&files);
+    let plan = pick(&v, &l0_first_opts()).expect("8 个 L0 文件应触发 compaction");
+    assert_eq!(plan.inputs.len(), 8);
+
+    let wopts = SstWriteOptions {
+        block_bytes: 4096,
+        bloom_bits_per_key: 10,
+        level: plan.output_level,
+        ..SstWriteOptions::default()
+    };
+    let ids_1 = std::sync::atomic::AtomicU64::new(1000);
+    let single = run_compaction_parallel(
+        &io,
+        d.path(),
+        &plan,
+        &ids_1,
+        wopts,
+        4096,
+        Default::default(),
+        1,
+    )
+    .unwrap();
+    let ids_4 = std::sync::atomic::AtomicU64::new(2000);
+    let par = run_compaction_parallel(
+        &io,
+        d.path(),
+        &plan,
+        &ids_4,
+        wopts,
+        4096,
+        Default::default(),
+        4,
+    )
+    .unwrap();
+
+    let read_all = |outs: &[ebony::lsm::sst::SstInfo]| -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+        let mut all = Vec::new();
+        for o in outs {
+            let r = SstReader::open_sequential(&io, &d.path().join(format!("{:08}.sst", o.sst_id)))
+                .unwrap();
+            for b in 0..r.block_count() {
+                all.extend(r.read_block_entries(b).unwrap());
+            }
+        }
+        let mut out: Vec<(Vec<u8>, Option<Vec<u8>>)> =
+            all.into_iter().map(|(k, val)| (k, val.inline)).collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    };
+    let a = read_all(&single.outputs);
+    let b = read_all(&par.outputs);
+    assert_eq!(a.len(), b.len(), "并行与单线程的条目数应一致");
+    assert_eq!(a, b, "并行与单线程的内容应逐 key 一致");
+    assert_eq!(single.dropped_entries, par.dropped_entries);
+
+    // 产物自身：key 区间按序不重叠（同一 key 不会落在两个文件里）
+    let mut w: Vec<&ebony::lsm::sst::SstInfo> = par.outputs.iter().collect();
+    w.sort_by(|x, y| x.smallest_key.cmp(&y.smallest_key));
+    for pair in w.windows(2) {
+        assert!(
+            pair[0].largest_key < pair[1].smallest_key,
+            "并行产物的 key 区间重叠：{:?} / {:?}",
+            pair[0].largest_key,
+            pair[1].smallest_key
+        );
+    }
+    // 共享 key 只留最新一版
+    let shared: Vec<&(Vec<u8>, Option<Vec<u8>>)> =
+        b.iter().filter(|(k, _)| k == b"shared").collect();
+    assert_eq!(shared.len(), 1, "共享 key 在合并后应只剩一版");
+    assert_eq!(shared[0].1.as_deref(), Some(b"s7".as_slice()));
+}

@@ -107,9 +107,12 @@ pub struct CompactionOutcome {
 /// **每个 key 的最新版本**上问一句"还留吗"。同 key 的旧版本已在归并阶段丢弃，
 /// 所以钩子返回"丢"就等于删掉该 key 的全部版本（DD-096 / DD-095）。
 /// 判断"该 key 还留吗"的钩子。
-pub type KeepHook<'a> = &'a dyn Fn(&[u8]) -> bool;
-/// 判断"该 key 的最新版本是否已过期"的钩子。
-pub type ExpiredHook<'a> = &'a dyn Fn(&[u8], ValueRef, Option<&[u8]>) -> bool;
+///
+/// 带 `Sync`：S5 的分片并行 compaction 会让多个分片**同时**问同一个钩子。
+/// 钩子必须是纯函数式读取（只读共享状态），不能有内部可变性。
+pub type KeepHook<'a> = &'a (dyn Fn(&[u8]) -> bool + Sync);
+/// 判断"该 key 的最新版本是否已过期"的钩子（`Sync` 原因同上）。
+pub type ExpiredHook<'a> = &'a (dyn Fn(&[u8], ValueRef, Option<&[u8]>) -> bool + Sync);
 
 #[derive(Clone, Copy, Default)]
 pub struct CompactHooks<'a> {
@@ -151,6 +154,9 @@ pub fn run_compaction(
 ///
 /// `ids` 是**共享**的 SST 号分配器（DD-127）：后台 compaction 与 flush 可以
 /// 并行，各自在取号时才 `fetch_add`，因此无论产出几个文件都不会撞号。
+///
+/// 本函数固定单分片（`merge_threads = 1`）；并行版本见
+/// [`run_compaction_parallel`]。
 pub fn run_compaction_filtered(
     io: &dyn IoBackend,
     dir: &Path,
@@ -159,6 +165,36 @@ pub fn run_compaction_filtered(
     sst_opts: SstWriteOptions,
     target_file_bytes: u64,
     hooks: CompactHooks<'_>,
+) -> Result<CompactionOutcome, CompactionError> {
+    run_compaction_parallel(io, dir, plan, ids, sst_opts, target_file_bytes, hooks, 1)
+}
+
+/// 执行一次 compaction，并把归并按 key 区间拆成最多 `merge_threads` 个分片并行。
+///
+/// # 为什么切 key 区间是安全的
+///
+/// 分片区间是**互不相交的半开区间** `[lo, hi)`：任一 user key 恰好落在一个分片里，
+/// 它的全部版本（L 层 + L+1 层）也都在同一分片内被归并。所以"同 key 取最新版本"
+/// 的新鲜度规则、墓碑只在最底层丢弃（DD-012）、输出切分点仍由该 key 的**完整**
+/// 版本集合决定 —— 并行与单线程的逻辑结果一致（输出文件的边界可能不同）。
+///
+/// 每个分片对本片的输入游标做一次 seek（`block_index_for`），只扫自己的区间：
+/// 跨分片边界的那一两个 L+1 文件会被相邻两片各读一段，重复量 ≈ 一个 block。
+///
+/// # 什么时候退化为单分片
+///
+/// - `merge_threads <= 1`；
+/// - 输入文件不足 2 个（没有并行度）；
+/// - `drop_inputs`（fifo 淘汰）/ `trivial_move`：只改 manifest，没有可并行的工作。
+pub fn run_compaction_parallel(
+    io: &dyn IoBackend,
+    dir: &Path,
+    plan: &Compaction,
+    ids: &AtomicU64,
+    sst_opts: SstWriteOptions,
+    target_file_bytes: u64,
+    hooks: CompactHooks<'_>,
+    merge_threads: usize,
 ) -> Result<CompactionOutcome, CompactionError> {
     let input_bytes = plan.input_bytes();
 
@@ -216,20 +252,202 @@ pub fn run_compaction_filtered(
         });
     }
 
-    // 1) 打开全部输入并按新鲜度排序（rank 越小越新）
-    let mut cursors: Vec<FileCursor> = Vec::with_capacity(plan.inputs.len() + plan.overlaps.len());
+    // 分片归并（单分片时就是原来的全量归并，不额外起线程）
+    let shards = plan_shards(plan, merge_threads);
+    let run = |sh: &Shard<'_>| -> Result<MergePart, CompactionError> {
+        merge_part(
+            io,
+            dir,
+            plan,
+            ids,
+            sst_opts,
+            target_file_bytes,
+            hooks,
+            &sh.files,
+            (sh.lo.as_deref(), sh.hi.as_deref()),
+        )
+    };
+    let parts: Vec<MergePart> = if shards.len() == 1 {
+        vec![run(&shards[0])?]
+    } else {
+        std::thread::scope(|s| -> Result<Vec<MergePart>, CompactionError> {
+            let handles: Vec<_> = shards.iter().map(|sh| s.spawn(move || run(sh))).collect();
+            let mut out = Vec::with_capacity(handles.len());
+            for h in handles {
+                // 分片内 panic 是 bug：照原样往上抛，别吞成 IO 错误
+                out.push(h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))?);
+            }
+            Ok(out)
+        })?
+    };
+
+    // 各分片各写各的文件：合并后按 key 重排（版本层要求 AddFile 有序）
+    let mut outputs: Vec<SstInfo> = Vec::new();
+    let mut dropped = 0u64;
+    let mut dropped_vlog: Vec<(u32, u64)> = Vec::new();
+    let mut written = 0u64;
+    let mut output_bytes = 0u64;
+    for p in parts {
+        outputs.extend(p.outputs);
+        dropped += p.dropped;
+        dropped_vlog.extend(p.dropped_vlog);
+        written += p.written;
+        output_bytes += p.output_bytes;
+    }
+    outputs.sort_by(|a, b| a.smallest_key.cmp(&b.smallest_key));
+
+    // C7：全部输出文件已写完、manifest 尚未提交 —— 崩溃后这些输出是孤儿
+    // （输入文件完好，重启后 compaction 重做）。
+    io.crash_point(CrashPoint::DuringCompaction)?;
+
+    // 组装 edit
+    let mut edits = Vec::with_capacity(outputs.len() + plan.inputs.len() + plan.overlaps.len() + 1);
     for f in &plan.inputs {
-        cursors.push(FileCursor::open(io, dir, f)?);
+        edits.push(VersionEdit::DelFile {
+            level: plan.level,
+            sst_id: f.sst_id,
+        });
     }
     for f in &plan.overlaps {
-        cursors.push(FileCursor::open(io, dir, f)?);
+        edits.push(VersionEdit::DelFile {
+            level: plan.output_level,
+            sst_id: f.sst_id,
+        });
+    }
+    for o in &outputs {
+        edits.push(VersionEdit::AddFile(o.to_file_meta()));
+    }
+    edits.push(pointer_edit(plan));
+
+    Ok(CompactionOutcome {
+        edits,
+        outputs,
+        dropped_entries: dropped,
+        dropped_vlog,
+        written_entries: written,
+        input_bytes,
+        output_bytes,
+    })
+}
+
+/// 一个归并分片：`[lo, hi)`（`None` = 该侧无界）+ 要打开的输入文件。
+struct Shard<'a> {
+    files: Vec<&'a FileMeta>,
+    lo: Option<Vec<u8>>,
+    hi: Option<Vec<u8>>,
+}
+
+/// 把一次 compaction 的 key 空间切成互不相交的分片。
+///
+/// 切点只取 **L 层文件边界**（`plan.inputs` 跳过第一个之后的每个 `smallest_key`）：
+/// L 层文件互不重叠且按 key 升序，切点天然合法，且每个 L 层文件必然整体落在
+/// 某一片里。L+1 层（`overlaps`）文件按区间相交分派，可能被相邻两片共同读取。
+fn plan_shards(plan: &Compaction, merge_threads: usize) -> Vec<Shard<'_>> {
+    let all: Vec<&FileMeta> = plan.inputs.iter().chain(plan.overlaps.iter()).collect();
+    let single = || {
+        vec![Shard {
+            files: all.clone(),
+            lo: None,
+            hi: None,
+        }]
+    };
+    if merge_threads <= 1 || all.len() < 2 {
+        return single();
+    }
+    let mut cuts: Vec<&[u8]> = plan
+        .inputs
+        .iter()
+        .skip(1)
+        .map(|f| f.smallest_key.as_slice())
+        .collect();
+    cuts.sort_unstable();
+    cuts.dedup();
+    if cuts.is_empty() {
+        return single();
+    }
+    // 按"文件数"均分（文件大小都≈target_file_bytes，所以≈按字节均分）
+    let n = merge_threads.min(cuts.len() + 1);
+    let mut bounds: Vec<Vec<u8>> = Vec::with_capacity(n - 1);
+    for k in 1..n {
+        let b = cuts[(cuts.len() * k / n).min(cuts.len() - 1)].to_vec();
+        if bounds.last().is_none_or(|p| p != &b) {
+            bounds.push(b);
+        }
+    }
+
+    let mut out: Vec<Shard<'_>> = Vec::with_capacity(bounds.len() + 1);
+    let mut lo: Option<Vec<u8>> = None;
+    for b in bounds {
+        out.push(Shard {
+            files: shard_files(&all, lo.as_deref(), Some(b.as_slice())),
+            lo: lo.clone(),
+            hi: Some(b.clone()),
+        });
+        lo = Some(b);
+    }
+    out.push(Shard {
+        files: shard_files(&all, lo.as_deref(), None),
+        lo,
+        hi: None,
+    });
+    out
+}
+
+/// 与 `[lo, hi)` 相交的输入文件（`None` 侧无界）。
+fn shard_files<'a>(
+    all: &[&'a FileMeta],
+    lo: Option<&[u8]>,
+    hi: Option<&[u8]>,
+) -> Vec<&'a FileMeta> {
+    all.iter()
+        .copied()
+        .filter(|f| {
+            lo.is_none_or(|lo| f.largest_key.as_slice() >= lo)
+                && hi.is_none_or(|hi| f.smallest_key.as_slice() < hi)
+        })
+        .collect()
+}
+
+/// 一个分片的归并产物（各分片并发产出，最后统一合并）。
+struct MergePart {
+    outputs: Vec<SstInfo>,
+    dropped: u64,
+    dropped_vlog: Vec<(u32, u64)>,
+    written: u64,
+    output_bytes: u64,
+}
+
+/// 在 `range` 内做一次 k 路归并并写出 SST。
+///
+/// `range = (None, None)` 表示整段 key 空间；`(Some(lo), Some(hi))` 表示只处理
+/// `lo <= key < hi` 的条目（游标先 seek 到 `lo`，越过 `hi` 立即收尾）。
+#[allow(clippy::too_many_arguments)]
+fn merge_part(
+    io: &dyn IoBackend,
+    dir: &Path,
+    plan: &Compaction,
+    ids: &AtomicU64,
+    sst_opts: SstWriteOptions,
+    target_file_bytes: u64,
+    hooks: CompactHooks<'_>,
+    files: &[&FileMeta],
+    range: (Option<&[u8]>, Option<&[u8]>),
+) -> Result<MergePart, CompactionError> {
+    // 1) 打开输入并按新鲜度排序（rank 越小越新）
+    let mut cursors: Vec<FileCursor> = Vec::with_capacity(files.len());
+    for f in files {
+        let mut c = FileCursor::open(io, dir, f)?;
+        if let Some(lo) = range.0 {
+            c.seek(lo);
+        }
+        cursors.push(c);
     }
     // 先按层（小层更新）再按 seqno_max 降序，得到 rank
     cursors.sort_by(|a, b| {
         a.level
             .cmp(&b.level)
             .then_with(|| b.seqno_max.cmp(&a.seqno_max))
-            .then_with(|| b.sst_id.cmp(&a.sst_id))
+            .then_with(|| a.sst_id.cmp(&b.sst_id))
     });
     for (rank, c) in cursors.iter_mut().enumerate() {
         c.rank = rank as u64;
@@ -261,10 +479,46 @@ pub fn run_compaction_filtered(
     // grandparent（L+2）重叠记账：把"将来压到 L+2 时要重读的字节量"限制在
     // `max_grandparent_overlap_bytes` 以内（04 篇 §6.2）。grandparents 已按
     // smallest_key 升序，键也是升序推进，所以单指针顺序扫即可。
+    //
+    // 分片时起点要跳过整段落在 `lo` 之前的 gp，并把"包含 lo 的那个 gp"整块计入，
+    // 否则会少算重叠、写出过大的文件。
     let mut gp_idx = 0usize;
     let mut gp_overlap_bytes = 0u64;
+    if let Some(lo) = range.0 {
+        while gp_idx < plan.grandparents.len()
+            && plan.grandparents[gp_idx].largest_key.as_slice() < lo
+        {
+            gp_idx += 1;
+        }
+        if let Some(gp) = plan.grandparents.get(gp_idx) {
+            if gp.smallest_key.as_slice() <= lo && lo <= gp.largest_key.as_slice() {
+                gp_overlap_bytes = gp.file_size;
+            }
+        }
+    }
 
     while let Some(item) = heap.pop() {
+        // 越过本分片右边界：堆里剩下的 key 都更大，直接收尾
+        if let Some(hi) = range.1 {
+            if item.key.as_slice() >= hi {
+                break;
+            }
+        }
+        // seek 落在 block 起点，block 里可能有比 `lo` 小的条目：跳过（不计数）
+        if let Some(lo) = range.0 {
+            if item.key.as_slice() < lo {
+                let next = cursors[item.source].next_entry()?;
+                if let Some((k, _)) = &next {
+                    heap.push(HeapItem {
+                        key: k.clone(),
+                        rank: cursors[item.source].rank,
+                        source: item.source,
+                    });
+                }
+                current[item.source] = next;
+                continue;
+            }
+        }
         // 取出"要保留的条目"的引用信息（inline 值需要拥有，避免与 &mut 冲突）
         let (value_ref, inline, max_seqno) = {
             let entry = current[item.source]
@@ -404,36 +658,11 @@ pub fn run_compaction_filtered(
         outputs.push(info);
     }
 
-    // C7：全部输出文件已写完、manifest 尚未提交 —— 崩溃后这些输出是孤儿
-    // （输入文件完好，重启后 compaction 重做）。
-    io.crash_point(CrashPoint::DuringCompaction)?;
-
-    // 3) 组装 edit
-    let mut edits = Vec::with_capacity(outputs.len() + plan.inputs.len() + plan.overlaps.len() + 1);
-    for f in &plan.inputs {
-        edits.push(VersionEdit::DelFile {
-            level: plan.level,
-            sst_id: f.sst_id,
-        });
-    }
-    for f in &plan.overlaps {
-        edits.push(VersionEdit::DelFile {
-            level: plan.output_level,
-            sst_id: f.sst_id,
-        });
-    }
-    for o in &outputs {
-        edits.push(VersionEdit::AddFile(o.to_file_meta()));
-    }
-    edits.push(pointer_edit(plan));
-
-    Ok(CompactionOutcome {
-        edits,
+    Ok(MergePart {
         outputs,
-        dropped_entries: dropped,
+        dropped,
         dropped_vlog,
-        written_entries: written,
-        input_bytes,
+        written,
         output_bytes,
     })
 }
@@ -472,6 +701,18 @@ impl FileCursor {
             block_idx: 0,
             block_iter: Vec::new().into_iter(),
         })
+    }
+
+    /// 跳到第一个可能包含 `key` 的 block（分片归并用）。
+    ///
+    /// 之后的 [`next_entry`](Self::next_entry) 从该 block 的第一个条目开始返回，
+    /// 可能吐出比 `key` 小的条目 —— 调用方按 `[lo, hi)` 自己判边界。
+    fn seek(&mut self, key: &[u8]) {
+        self.block_idx = self
+            .reader
+            .block_index_for(key)
+            .unwrap_or(self.reader.block_count());
+        self.block_iter = Vec::new().into_iter();
     }
 
     /// 取下一条 entry（按文件内 key 升序）；耗尽返回 `None`。

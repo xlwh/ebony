@@ -313,6 +313,14 @@ impl OptionsBuilder {
         self
     }
 
+    /// 后台 flush（默认 `false`）：开启后 memtable 落盘由 `ebony-flush`
+    /// worker 执行，写入不再为 SST 落盘时长买单（S5）。语义与代价见
+    /// [`crate::db::Options::background_flush`]。
+    pub fn background_flush(mut self, v: bool) -> Self {
+        self.opts.background_flush = v;
+        self
+    }
+
     pub fn vlog_segment_bytes(mut self, v: u64) -> Self {
         self.opts.vlog_segment_bytes = v;
         self
@@ -325,6 +333,24 @@ impl OptionsBuilder {
 
     pub fn vlog_gc_min_bytes(mut self, v: u64) -> Self {
         self.opts.vlog_gc_min_bytes = v;
+        self
+    }
+
+    /// 自动 vLog GC（S5）：空闲窗口里由后台 worker 自己回收垃圾段。
+    pub fn vlog_gc_auto(mut self, v: bool) -> Self {
+        self.opts.vlog_gc_auto = v;
+        self
+    }
+
+    /// 自动 GC 的空闲判据：距最近一次写入的毫秒数（S5）。
+    pub fn vlog_gc_idle_ms(mut self, v: u64) -> Self {
+        self.opts.vlog_gc_idle_ms = v;
+        self
+    }
+
+    /// compaction 归并并行度（S5，默认 1 = 单线程）。
+    pub fn compaction_threads(mut self, v: usize) -> Self {
+        self.opts.compaction_threads = v;
         self
     }
 

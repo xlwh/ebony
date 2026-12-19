@@ -267,17 +267,57 @@ Rust capi 单测、Go 一致性测试、`docs/user/multilang.md` §3.7 同步。
 - `mmap_advice` 未进 C ABI：默认值已是本机最优（S3 结论），多语言无需调这个专家开关；
   将来要暴露只需加一个 `EBONY_OPT_*` 枚举值（不破 ABI）。
 
-## 6. S5：规模化（大库才显现）
+## 6. S5：规模化（已实现，P99 目标未达成，2026-12-19）
 
-1. flush 移出写线程（immutable memtable + 后台 flush 队列）；风险在错误处理与
-   `Drop` 语义，需复用 DD-127 worker 的失败回滚路径。
-2. compaction 并行（每层单线程 → 多 worker，按 key range 分片）；`compact_mu`
-   需改为按层/按区间粒度。
-3. vLog GC：逐条探测 → per-segment live bitmap（05 篇 §143），并加自动触发
-   （垃圾率 + 空闲 IO 双阈值）。
+### 6.1 改动清单
 
-验收：≥2 GB 数据集、写压测 P99 停顿下降 ≥30%；GC 后空间放大 ≤1.05×；
-`du` 与 `/proc/io` 计量口径不变。
+1. **flush 移出写线程**：`Options::background_flush`（默认 `false`）+ memtable 转 immutable
+   后投递 flush worker；失败走 DD-127 的回滚路径（immutable 复位、WAL 保留、库可重开）。
+   `dbcmp --bg_flush 1` 可开关。
+2. **compaction 并行**：`Options::compaction_threads`（默认 1）。按**本层输入文件的 key 边界**
+   把区间切成互不相交的半开区间，各分片自己 `seek(lo)`、越过 `hi` 收尾；产物按
+   `smallest_key` 排序后一次生成 edit，`crash_point(DuringCompaction)` 仍只调一次。
+   grandparent 重叠记账按分片初始化（包含 `lo` 的 gp 整块计入）。
+   过滤钩子别名加 `+ Sync`（`drop_range`/TTL 也支持分片）。
+3. **vLog GC**：判活改成"一遍流式扫描 + `live` 位图"，②③ 两遍共用位图（旧实现两遍各探一次
+   `current_ref`）；实测垃圾量回写计量（`set_discardable`）用于纠偏 DD-009 的保守计数。
+   新增自动触发 `Options::vlog_gc_auto`（默认 `false`）+ `vlog_gc_idle_ms`（默认 3000）：
+   无写者、无读快照、空闲够久、且（总量增长 ≥ `vlog_gc_min_bytes` 或垃圾量 ≥ 同值）才跑，
+   失败只在 `ebony_gc_auto_errors_total` 记账，不打扰写者。
+4. 配套：`dbcmp --bg_flush/--gc_auto/--compaction_threads`、`dbcmp --benchmarks gc`
+   （单轮 GC 计时入口）、`docs/user/tuning.md` §2.8~§2.10、`metrics.rs` 表格补
+   `ebony_gc_auto_total` / `ebony_gc_auto_errors_total`。
+
+### 6.2 验收（≥2 GB 数据集，同二进制运行时开关）
+
+| 验收项 | 实测 | 判定 |
+|---|---|---|
+| 写压测 P99 停顿下降 ≥30% | 后台 flush：P99 4.3 → 5.5 µs（稳态口径）、4.1 → 6.3 µs（默认口径）；并行 compaction：P99 9.0 µs 两侧相同 | **未达成** |
+| GC 后空间放大 ≤1.05× | GC 跑到底（10 轮）：`du` 3947 → **1296 MB**，存活值 1237 MiB → **1.048×**，GC 后 500k 读无丢值 | **达成** |
+| `du` 与 `/proc/io` 口径不变 | 所有表格仍按 `du -sm` 与 `/proc/self/io` 采集 | **保持** |
+
+关键机制（为什么 P99 目标落空）：本机 2 GB 写入几乎全进脏页，写线程的等待发生在内核
+`balance_dirty_pages`，与"谁来调 flush/compaction"无关；`max` 停顿 1.2~3.4 s 来自回写，
+而 `put` 自身 P99 只有 3~9 µs。放弃强行凑指标，如实记录上限。
+
+并行 compaction 在 tmpfs 上隔离盘侧噪声后两侧完全重合（0.243 s vs 0.245 s，用户态 CPU
+均 0.20 s）；真实盘上出现的 0.4 s / 1.6 s 双峰经顺序交替验证与线程数无关（r=4 正好反过来）。
+GC 位图的收益是确定的一侧：单轮用户态 CPU 0.22/0.24/0.26 s → 0.11/0.14/0.15 s，
+且新旧实现 4 轮的 `scanned`/`moved`/`moved_bytes`/`freed` 逐项相同。
+
+详见 [`../bench/2026-12-19-s5-background-flush.md`](../bench/2026-12-19-s5-background-flush.md)
+与 [`../bench/2026-12-19-s5-gc-and-compaction.md`](../bench/2026-12-19-s5-gc-and-compaction.md)。
+
+### 6.3 结论与遗留
+
+- 三个开关默认值：`background_flush=false`、`compaction_threads=1`、`vlog_gc_auto=false`
+  —— 有收益/无收益都不进默认路径，除非有可复现的实测收益。
+- GC 位图是内部实现，默认就生效（无开关、无语义变化）。
+- 遗留：写路径尾延迟（P99/`max`）的根子是"写多少字节就要等多少字节"，与 §2.6 的写吞吐
+  遗留项同源，需要单独一轮设计（候选：vLog 攒批 pwrite、脏页产生速率控制、
+  让写路径具备 page-cache 语义），不在本迭代硬做。
+- 并行 compaction 的收益需要更大的归并量才会显现（本代 200 MB 归并只花 0.2 s CPU）；
+  开关保留，等压缩开启/大库口径再复测。
 
 ## 7. S6：地基（本迭代只到设计定稿）
 
@@ -322,3 +362,4 @@ S6（设计）与 S1~S5 并行，评审通过后另开迭代实现。
 | 2026-12-19 | S2 收尾：四点改动保留；实测目标 380k 未达成、分配假设被推翻，读路径目标移入 §4 重估 |
 | 2026-12-19 | S3 收尾：落地 `mmap_advice` 开关（默认不变）；实测读放大 −79% 但吞吐 −67%，原验收方向证否，`readrandom` 380k 目标关闭 |
 | 2026-12-19 | S4 收尾：zstd 缺 feature 改为 `Err` + 打开时拒绝；C ABI 补 `compact_range`/`recount_vlog`/`metrics_prometheus` 与 Go、头文件、文档同步；全部绑定门禁通过 |
+| 2026-12-19 | S5 收尾：后台 flush / 并行 compaction / GC 位图 + 自动触发落地；P99 目标未达成（写路径由脏页限流支配）、GC 空间放大 1.048× 达成；默认值均不前移，见 §6 |

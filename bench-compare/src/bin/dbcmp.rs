@@ -44,6 +44,13 @@ struct Args {
     flush_sync: bool,
     /// 后台压缩（DD-127）开关：用于量化「同步压缩 vs 后台压缩」的写吞吐差异。
     bg_compaction: bool,
+    /// 后台 flush（S5）开关：用于量化「写线程落 SST vs 后台 worker 落 SST」的
+    /// 写延迟（P99 停顿）差异。默认 0（历史语义）。
+    bg_flush: bool,
+    /// 自动 vLog GC（S5）开关：空闲窗口里后台回收垃圾段。默认 0。
+    gc_auto: bool,
+    /// compaction 归并并行度（S5）。1 = 单线程（默认）。
+    compaction_threads: usize,
     /// 已验证集合容量（DD-088）：>0 时跳过已校验 entry 的 CRC。默认 0=关闭。
     vlog_verify: usize,
     /// mmap 预读建议（S3）：willneed（默认）/ random / none。
@@ -73,6 +80,9 @@ impl Default for Args {
             sync: false,
             flush_sync: true,
             bg_compaction: true,
+            bg_flush: false,
+            gc_auto: false,
+            compaction_threads: 1,
         }
     }
 }
@@ -112,6 +122,9 @@ fn parse_args() -> Args {
                 }
             }
             "--bg_compaction" => a.bg_compaction = v().parse::<u8>().unwrap_or(1) != 0,
+            "--bg_flush" => a.bg_flush = v().parse::<u8>().unwrap_or(1) != 0,
+            "--gc_auto" => a.gc_auto = v().parse::<u8>().unwrap_or(1) != 0,
+            "--compaction_threads" => a.compaction_threads = v().parse().unwrap_or(1),
             other => {
                 eprintln!("未知参数: {other}");
                 std::process::exit(2);
@@ -187,6 +200,10 @@ fn opts(a: &Args) -> Options {
     o.vlog_verify_entries = a.vlog_verify;
     o.mmap_advice = a.mmap_advice;
     o.background_compaction = a.bg_compaction;
+    o.background_flush = a.bg_flush;
+    o.vlog_gc_auto = a.gc_auto;
+    o.compaction_threads = a.compaction_threads.max(1);
+    o.vlog_gc_idle_ms = 200;
     o
 }
 
@@ -214,10 +231,17 @@ fn main() {
                 db.put(&k, &value).expect("put 失败");
                 lat.push(s.elapsed().as_nanos() as u64);
             }
+            let t = Instant::now();
             db.flush().expect("flush 失败");
+            let flush_secs = t.elapsed().as_secs_f64();
             // close() 会再 flush + fsync（DD-064）：让 /proc/self/io 的 write_bytes
             // 包含真正落盘的量，才能和 db_bench（退出时关库）的 WA 口径对齐。
+            let t = Instant::now();
             db.close().expect("close 失败");
+            eprintln!(
+                "# flush_secs {flush_secs:.3} close_secs {:.3}",
+                t.elapsed().as_secs_f64()
+            );
             (a.num, lat)
         }
         "fillrandom" => {
@@ -233,10 +257,17 @@ fn main() {
                 db.put(&k, &value).expect("put 失败");
                 lat.push(s.elapsed().as_nanos() as u64);
             }
+            let t = Instant::now();
             db.flush().expect("flush 失败");
+            let flush_secs = t.elapsed().as_secs_f64();
             // close() 会再 flush + fsync（DD-064）：让 /proc/self/io 的 write_bytes
             // 包含真正落盘的量，才能和 db_bench（退出时关库）的 WA 口径对齐。
+            let t = Instant::now();
             db.close().expect("close 失败");
+            eprintln!(
+                "# flush_secs {flush_secs:.3} close_secs {:.3}",
+                t.elapsed().as_secs_f64()
+            );
             (a.num, lat)
         }
         "readrandom" | "readmissing" => {
@@ -282,6 +313,31 @@ fn main() {
             eprintln!("# 扫描到 {got} 条（目标 {}）", a.reads * a.seek_nexts);
             (a.reads, lat)
         }
+        "gc" => {
+            // S5：GC 单轮耗时。需要已有库（`--use_existing_db 1`），用来对比
+            // "逐条探测两遍" 与 "一遍判活 + 位图" 的差距。
+            assert!(a.use_existing_db, "gc 测试需要 --use_existing_db 1");
+            let db = DB::open(opts(&a)).expect("打开 DB 失败");
+            let t = Instant::now();
+            let out = db.gc_once().expect("gc_once 失败");
+            let gc_secs = t.elapsed().as_secs_f64();
+            let (scanned, moved, moved_bytes, freed) = match out {
+                Some(o) => (
+                    o.scanned_entries,
+                    o.moved_entries,
+                    o.moved_bytes,
+                    o.freed_bytes,
+                ),
+                None => (0, 0, 0, 0),
+            };
+            eprintln!(
+                "# gc_secs {gc_secs:.3} scanned {scanned} moved {moved} moved_bytes {moved_bytes} freed {freed}"
+            );
+            let t = Instant::now();
+            db.close().expect("close 失败");
+            eprintln!("# close_secs {:.3}", t.elapsed().as_secs_f64());
+            (1, vec![(gc_secs * 1e9) as u64])
+        }
         other => {
             eprintln!("不支持的 benchmark: {other}");
             std::process::exit(2);
@@ -292,13 +348,15 @@ fn main() {
     let w1 = proc_io("write_bytes");
     let r1 = proc_io("read_bytes");
     println!(
-        "BENCH\t{}\tops\t{}\tsecs\t{:.3}\tops_per_s\t{:.0}\tp50_us\t{:.1}\tp99_us\t{:.1}\tread_bytes\t{}\twrite_bytes\t{}",
+        "BENCH\t{}\tops\t{}\tsecs\t{:.3}\tops_per_s\t{:.0}\tp50_us\t{:.1}\tp99_us\t{:.1}\tp999_us\t{:.1}\tmax_us\t{:.1}\tread_bytes\t{}\twrite_bytes\t{}",
         a.benchmarks,
         ops,
         secs,
         ops as f64 / secs,
         percentile(lat.clone(), 0.50) / 1000.0,
-        percentile(lat, 0.99) / 1000.0,
+        percentile(lat.clone(), 0.99) / 1000.0,
+        percentile(lat.clone(), 0.999) / 1000.0,
+        percentile(lat, 1.0) / 1000.0,
         r1.saturating_sub(r0),
         w1.saturating_sub(w0),
     );

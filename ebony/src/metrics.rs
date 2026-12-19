@@ -15,6 +15,8 @@
 //! | `ebony_bg_compactions_total` | counter | 其中由后台 worker 完成的轮数（DD-127） |
 //! | `ebony_bg_compaction_errors_total` | counter | 后台 compaction 失败轮数（DD-127，持续增长说明磁盘/配额异常） |
 //! | `ebony_gc_total` | counter | vLog GC 轮数 |
+//! | `ebony_gc_auto_total` | counter | 空闲窗口里**自动**触发的 GC 轮数（S5） |
+//! | `ebony_gc_auto_errors_total` | counter | 自动 GC 失败轮数（S5：失败不报给写者，只看这个） |
 //! | `ebony_bytes_written_total` | counter | 用户提交的逻辑字节数 |
 //! | `ebony_compaction_input_bytes_total` | counter | compaction 读入字节 |
 //! | `ebony_compaction_output_bytes_total` | counter | compaction 写出字节 |
@@ -104,6 +106,10 @@ pub struct Counters {
     /// 此时写路径会在 L0 触及 Stop 水位时同步兜底并把错误抛给写者。
     pub bg_compaction_errors: AtomicU64,
     pub gc_runs: AtomicU64,
+    /// 空闲窗口里**自动**触发的 vLog GC 轮数（S5）。
+    pub gc_auto_runs: AtomicU64,
+    /// 自动 GC 失败轮数（S5）：失败不报给写者，只在这里留痕。
+    pub gc_auto_errors: AtomicU64,
     pub bytes_written: AtomicU64,
     pub compaction_input_bytes: AtomicU64,
     pub compaction_output_bytes: AtomicU64,
@@ -183,6 +189,10 @@ pub struct MetricsSnapshot {
     /// 后台 compaction 失败轮数（DD-127）。
     pub bg_compaction_errors: u64,
     pub gc_runs: u64,
+    /// 空闲窗口里自动触发的 vLog GC 轮数（S5）。
+    pub gc_auto_runs: u64,
+    /// 自动 GC 失败轮数（S5）。
+    pub gc_auto_errors: u64,
     pub bytes_written: u64,
     pub compaction_input_bytes: u64,
     pub compaction_output_bytes: u64,
@@ -236,6 +246,8 @@ impl MetricsSnapshot {
                 self.bg_compaction_errors,
             ),
             ("ebony_gc_total", self.gc_runs),
+            ("ebony_gc_auto_total", self.gc_auto_runs),
+            ("ebony_gc_auto_errors_total", self.gc_auto_errors),
             ("ebony_bytes_written_total", self.bytes_written),
             (
                 "ebony_compaction_input_bytes_total",

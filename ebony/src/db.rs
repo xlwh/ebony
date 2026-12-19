@@ -41,7 +41,7 @@ use crate::io::{
     SyncIo, SyncKind,
 };
 use crate::lsm::cache::{BlockCache, BlockCacheStats, TableCache, TableCacheStats};
-use crate::lsm::compaction::{apply_outcome, run_compaction_filtered};
+use crate::lsm::compaction::{apply_outcome, run_compaction_parallel};
 use crate::lsm::flush::flush_memtable;
 use crate::lsm::iter::{MergingIter, MergingIterRev, Row, RowBuf};
 use crate::lsm::manifest::{self, Manifest, ManifestError};
@@ -312,6 +312,21 @@ pub struct Options {
     /// 即使 `sync_writes=true`，`flush_sync=false` 也只能保证"已 ack 写不丢"，
     /// 不能保证"已经 flush 进 SST 的数据不丢" —— 后者要等 checkpoint。
     pub flush_sync: bool,
+    /// 后台 flush（S5，**默认 `false`**）：memtable 到水位后由引擎自己的
+    /// `ebony-flush` worker 把 SST 写盘，触发它的那次 `put` 不再为落盘时长买单。
+    ///
+    /// # 语义变化
+    ///
+    /// 打开后 `put` 返回时只保证「WAL 已落盘（`sync_writes=true`）或已进
+    /// memtable」，**不再保证 SST 已写出** —— 与 `background_compaction=true`
+    /// 的取舍相同。需要确定性（"返回时数据必在 SST 里"）的地方用
+    /// [`DB::flush`] 显式等待；崩溃恢复不受影响（数据在 WAL 里）。
+    ///
+    /// # 代价
+    ///
+    /// 冻结但未落盘的 memtable 最多排队 `2` 个（再写就等一次），因此常驻内存
+    /// 上限从 `1 × write_buffer` 变成 `3 × write_buffer`。只读库不启线程。
+    pub background_flush: bool,
     /// 分层与 compaction 参数（09 篇 `LevelPolicy` 子集）。
     pub levels: LevelOptions,
     /// 输出文件目标大小（超过就在 key 边界切分）。
@@ -372,6 +387,27 @@ pub struct Options {
     pub vlog_gc_threshold: f64,
     /// GC 触发的全局垃圾量底线。
     pub vlog_gc_min_bytes: u64,
+    /// 自动 vLog GC（S5）：后台 worker 在**空闲窗口**里自己跑一轮 GC。
+    ///
+    /// 触发条件：开关打开 + 只读库除外 + 距最近一次写入 ≥ [`Self::vlog_gc_idle_ms`]
+    /// + 没有任务（flush / compaction）正在读 vLog + 且满足其一：vLog 总增长量
+    /// （相对上次自动 GC）≥ [`Self::vlog_gc_min_bytes`]，或全局垃圾量
+    /// ≥ 同一阈值。GC 仍是**整库写锁内的长操作**（扫段 + 拷活 value + 回写 ref），
+    /// 只有"没有写者在等"时做才不伤尾延迟。
+    ///
+    /// **默认关**：它会在读空闲时改变磁盘状态（回收段），需要 A/B 与文档跟得上。
+    /// 只读库 / 纯内存库不启线程，自然也不会触发。
+    pub vlog_gc_auto: bool,
+    /// 自动 GC 的"空闲"判据：距最近一次写入的毫秒数（S5）。
+    pub vlog_gc_idle_ms: u64,
+    /// compaction 的归并并行度（S5）：按 key 区间把一个 compaction 拆成
+    /// 最多 N 个分片并行归并，一次提交。
+    ///
+    /// `1` = 单线程（历史行为）。并行分片各自打开输入游标、只扫自己那段 key，
+    /// 逻辑结果与单线程一致（输出文件边界可能不同）；N 超过输入文件数时按
+    /// 实际可分片数退化。`drop_range` / TTL 这类带过滤钩子的 compaction 同样
+    /// 支持（钩子要求 `Sync`）。
+    pub compaction_threads: usize,
     /// 后台 IO 带宽上限（字节/秒）；0 = 关闭限速（08 篇 §6）。
     pub io_rate_limit_bytes_per_sec: u64,
     /// 每层的 zstd 级别（下标 = 层号，0 = 不压缩）。缺省 L0/L1 不压、L2+ 用 3。
@@ -477,6 +513,9 @@ impl Options {
             vlog_enabled: true,
             sync_writes: true,
             flush_sync: true,
+            // 默认关：保持"put 返回时 SST 已落地"的历史语义（S5 的开关先给
+            // 调用方 A/B，改默认值需要同步更新依赖该确定性的测试与文档）。
+            background_flush: false,
             levels: LevelOptions::default(),
             target_file_bytes: 32 * 1024 * 1024,
             compaction_enabled: true,
@@ -491,6 +530,11 @@ impl Options {
             vlog_segment_bytes: 512 * 1024 * 1024,
             vlog_gc_threshold: 0.20,
             vlog_gc_min_bytes: 512 * 1024 * 1024,
+            // 默认关：自动回收会改变磁盘状态，先给开关做 A/B（S5）。
+            vlog_gc_auto: false,
+            vlog_gc_idle_ms: 3000,
+            // 默认单线程归并：并行分片是显式开启的优化（S5）。
+            compaction_threads: 1,
             io_rate_limit_bytes_per_sec: 256 * 1024 * 1024,
             // 09 篇：flush 层不压（延迟敏感），深层压（空间敏感）。
             // 未启用 `zstd` 特性的构建没有编码器，默认回退为"一律不压缩"（空表），
@@ -578,8 +622,10 @@ const GC_COPY_BATCH: usize = 8 * 1024 * 1024;
 /// 只留元数据、不留 value —— 这是 GC 峰值内存与段大小解耦的关键。
 type GcEntryMeta = (u64, usize, Vec<u8>, usize);
 
-/// GC 选中的段：`(seg_id, committed_len, 扫描条数, 元数据列表)`。
-type GcChosen = (u32, u64, u64, Vec<GcEntryMeta>);
+/// GC 选中的段：`(seg_id, committed_len, 扫描条数, 元数据列表, 存活位图)`。
+///
+/// 位图与元数据同序，`true` 表示该条目仍是当前版本（S5：判活只做一遍）。
+type GcChosen = (u32, u64, u64, Vec<GcEntryMeta>, Vec<bool>);
 
 /// GC 拷贝出一批存活条目后得到的新引用列表。
 type GcNewRefs = Vec<(Vec<u8>, ValueRef)>;
@@ -900,6 +946,8 @@ struct Core {
     /// `ValueRef` 判 TTL 是否过期（DD-125）。
     vlog_reader: Arc<VlogReader>,
     vlog_stats: VlogStats,
+    /// 上次自动 GC 时的 vLog 总量（S5）：自动触发看的是"自那以后又长了多少"。
+    last_auto_gc_bytes: u64,
     /// 后台 IO 带宽闸门（前台豁免，GC 优先于 compaction）。
     limiter: IoRateLimiter,
     /// 指标计数器（10 篇 §4）。
@@ -925,6 +973,14 @@ struct Core {
     watchers: crate::watch::Registry,
     /// 投递批次号（仅本进程内有效，重启归零；不是落盘 seqno）。
     change_seqno: u64,
+    /// 最近一次写入的时刻（unix 毫秒，S5）：自动 GC 的"空闲窗口"判据。
+    last_write_ms: u64,
+    /// 正在**锁外读 vLog** 的长 IO 数（flush/compaction，S5）。
+    ///
+    /// 自动 GC 会 unlink 段文件、把段 id 还给池子；段 id 复用后，仍在读旧 ref 的
+    /// 长 IO 可能读到**新段**的内容。计数在 `*_prepare`（写锁内）自增、任务结束
+    /// 随守卫释放，因此 GC 持写锁看到 0 就一定能安全回收。
+    vlog_readers: Arc<AtomicUsize>,
 }
 
 impl std::fmt::Debug for Core {
@@ -937,6 +993,27 @@ impl std::fmt::Debug for Core {
             .field("open_tables", &self.tables.open_count())
             .field("vlog_live_bytes", &self.vlog_stats.global_live())
             .finish()
+    }
+}
+
+/// 长 IO 读 vLog 期间的计数守卫（S5）。
+///
+/// 自动 GC 在回收段（unlink + 归还 seg_id）前要求计数为 0；计数在
+/// `flush_prepare` / `compact_prepare` 的**同一把写锁内**自增，所以"GC 持写锁
+/// 看到 0"等价于"没有任何长 IO 在读 vLog"。放在任务结构体里随任务 Drop，
+/// 失败/中途放弃的路径也不会漏减。
+pub(crate) struct VlogReadGuard(Arc<AtomicUsize>);
+
+impl VlogReadGuard {
+    fn new(c: &Arc<AtomicUsize>) -> Self {
+        c.fetch_add(1, AtomicOrdering::SeqCst);
+        VlogReadGuard(Arc::clone(c))
+    }
+}
+
+impl Drop for VlogReadGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, AtomicOrdering::SeqCst);
     }
 }
 
@@ -958,6 +1035,8 @@ struct FlushTask {
     dir: PathBuf,
     /// vLog 段元数据快照（冻结时刻**已 fsync** 的可信状态）。
     segments: Vec<SegmentMeta>,
+    /// 读 vLog 的计数守卫（S5）：任务活多久，计数就 +1 多久。
+    _vlog_read: VlogReadGuard,
 }
 
 /// 一次 staged compaction 的全部输入：`compact_prepare` 在写锁内产出，`compact_run`
@@ -974,6 +1053,10 @@ struct CompactTask {
     target_file_bytes: u64,
     /// 判定 TTL 过期用的当前时刻（unix 毫秒）；在写锁内取一次，锁外保持一致。
     now: u64,
+    /// 归并并行度（S5，`Options::compaction_threads`）；写锁内取一次。
+    merge_threads: usize,
+    /// 读 vLog 的计数守卫（S5）。
+    _vlog_read: VlogReadGuard,
 }
 
 impl Core {
@@ -1191,6 +1274,10 @@ impl Core {
         vlog_reader.set_verified_capacity(opts.vlog_verify_entries);
         vlog_reader.set_map_advice(opts.mmap_advice);
         let read_only = opts.read_only;
+        // 自动 GC 的增长阀门从打开时的 vLog 总量起跳（S5）。
+        let vlog_total0 = vlog_stats.global_total();
+        // 打开时刻（自动 GC 的空闲计时起点）：必须在 `opts` 移进 `Core` 之前取。
+        let open_ms = opts.now_ms();
         // 先从版本取号起点，再把 `version` 移进 `Core`
         let sst_ids = Arc::new(AtomicU64::new(version.next_sst_id));
         let mut db = Core {
@@ -1213,6 +1300,8 @@ impl Core {
             vlog_writer,
             vlog_reader: Arc::new(vlog_reader),
             vlog_stats,
+            // 自动 GC 的增长阀门从当前 vLog 总量起跳（S5）。
+            last_auto_gc_bytes: vlog_total0,
             limiter,
             counters: Counters::default(),
             stall,
@@ -1223,6 +1312,8 @@ impl Core {
             _lock: lock,
             watchers: crate::watch::Registry::default(),
             change_seqno: 0,
+            last_write_ms: open_ms,
+            vlog_readers: Arc::new(AtomicUsize::new(0)),
         };
         // 恢复后**同步一次已有 vLog 段**（DD-074）。
         //
@@ -2904,6 +2995,18 @@ impl Core {
         Ok(())
     }
 
+    /// 现在是否**必须**做一次 flush（容量或 WAL 水位；`imm` 非空表示上次失败
+    /// 回滚的残块也要补落盘）。
+    ///
+    /// 写路径的 `relieve` 与后台 flush worker 共用这一条判据：worker 每轮都要
+    /// 重新判定，否则会在 memtable 未满时也反复冻结（S5）。
+    fn flush_needed(&self) -> bool {
+        let wal_hot = !self.opts.in_memory && self.wal.offset() * 10 >= self.wal.limit() * 9;
+        !self.imm.is_empty()
+            || (!self.mem.is_empty()
+                && (self.mem.approximate_size() >= self.opts.write_buffer_bytes || wal_hot))
+    }
+
     /// 冻结 memtable：摘到 `imm`、装一个空的新 memtable，并备好 flush 所需参数。
     ///
     /// 返回 `None` 表示没有要 flush 的数据。**必须在写锁内调用**。
@@ -2964,6 +3067,7 @@ impl Core {
             io: Arc::clone(&self.io),
             dir: self.opts.dir.clone(),
             segments,
+            _vlog_read: VlogReadGuard::new(&self.vlog_readers),
         }))
     }
 
@@ -3274,6 +3378,8 @@ impl Core {
             vlog_reader: Arc::clone(&self.vlog_reader),
             target_file_bytes: self.opts.target_file_bytes,
             now: self.opts.now_ms(),
+            merge_threads: self.opts.compaction_threads,
+            _vlog_read: VlogReadGuard::new(&self.vlog_readers),
         }))
     }
 
@@ -3306,7 +3412,7 @@ impl Core {
             };
             now >= expire
         };
-        Ok(run_compaction_filtered(
+        Ok(run_compaction_parallel(
             &*task.io,
             &task.dir,
             &task.plan,
@@ -3317,6 +3423,7 @@ impl Core {
                 keep: None,
                 expired: Some(&expired),
             },
+            task.merge_threads,
         )?)
     }
 
@@ -3413,7 +3520,7 @@ impl Core {
             };
             now >= expire
         };
-        let outcome = run_compaction_filtered(
+        let outcome = run_compaction_parallel(
             &*self.io,
             &self.opts.dir,
             plan,
@@ -3435,6 +3542,7 @@ impl Core {
                 keep: filter,
                 expired: Some(&expired),
             },
+            self.opts.compaction_threads,
         )?;
 
         Counters::inc(&self.counters.compactions);
@@ -3630,6 +3738,34 @@ impl Core {
         Ok(live)
     }
 
+    /// 自动 GC 是否该在**这一轮空闲窗口**里跑（S5）。
+    ///
+    /// 条件：开关打开、距最近一次写入超过 `vlog_gc_idle_ms`、没有长 IO 在读 vLog
+    /// （回收会 unlink 段、把 seg_id 还给池子），并且满足下面**任一**垃圾信号：
+    /// - 计量里的全局垃圾量 ≥ `vlog_gc_min_bytes`；或
+    /// - vLog 自上次自动 GC 以来又长了 ≥ `vlog_gc_min_bytes`。
+    ///
+    /// 为什么要第二条：DD-009 的垃圾计量是**保守**的 —— 覆盖写落在 memtable 里时
+    /// 旧 value 还在 SST，账上看不见垃圾。只认第一条的话，"不停覆盖写 + 偶尔停手"
+    /// 这种最常见的放大来源永远不会被自动回收。用"增长量"当阀门，代价是每涨
+    /// `vlog_gc_min_bytes` 才探一轮（这一轮本身会用实测垃圾率把关，不会白搬）。
+    fn gc_auto_due(&self) -> bool {
+        if !self.opts.vlog_gc_auto || self.opts.read_only {
+            return false;
+        }
+        if self.vlog_readers.load(AtomicOrdering::SeqCst) != 0 {
+            return false;
+        }
+        if self.opts.now_ms().saturating_sub(self.last_write_ms) < self.opts.vlog_gc_idle_ms {
+            return false;
+        }
+        let total = self.vlog_stats.global_total();
+        let grown = total.saturating_sub(self.last_auto_gc_bytes);
+        (grown >= self.opts.vlog_gc_min_bytes
+            || self.vlog_stats.global_discardable() >= self.opts.vlog_gc_min_bytes)
+            && self.vlog_stats.global_discardable() < total
+    }
+
     pub fn gc_once(&mut self) -> Result<Option<GcOutcome>, Error> {
         self.ensure_writable("vlog_gc")?;
         let gc_opts = GcOptions {
@@ -3679,16 +3815,28 @@ impl Core {
                     Ok(())
                 })?;
             let scanned = metas.len() as u64;
+            // 判活只做一遍：结果放进 `live` 位图，②③ 两遍共用（S5）。
+            //
+            // 旧实现②③各探一次 `current_ref`，同一条目被查两次 LSM。段里条目数
+            // 与 DB 规模无关（512MB 段、4KB value ≈ 13 万条），一次探测几微秒，
+            // 多探一遍就是整轮 GC 时间的一半。位图还顺带让"候选段被拒"时能拿到
+            // **实测**垃圾量写回计量（DD-009 的保守计数被逐步纠偏）。
+            //
             // 口径必须与 `committed_len` 一致：都是 `phys_len`（05 篇 §5）。
             // 用 `key.len() + vlen` 会漏掉 11B 头与 4B 对齐填充，使实测垃圾率
             // 系统性偏低 → 探测模式会误拒本该回收的段。
+            let mut live: Vec<bool> = Vec::with_capacity(metas.len());
             let mut garbage_bytes = 0u64;
             for (off, total, key, vlen) in &metas {
                 let old = ValueRef::vlog(seg_id, *off, *vlen as u32);
-                if self.current_ref(key)? != Some(old) {
+                let alive = self.current_ref(key)? == Some(old);
+                live.push(alive);
+                if !alive {
                     garbage_bytes += *total as u64;
                 }
             }
+            // 实测垃圾量回写计量：即使这一段这轮不回收，下一轮 select 也有据可依。
+            self.vlog_stats.set_discardable(seg_id, garbage_bytes);
             // 探测模式要用**实测**垃圾率把关，否则会白搬一遍数据。
             if from_probe {
                 let ratio = if committed == 0 {
@@ -3700,26 +3848,26 @@ impl Core {
                     continue;
                 }
             }
-            chosen = Some((seg_id, committed, scanned, metas));
+            chosen = Some((seg_id, committed, scanned, metas, live));
             break;
         }
-        let Some((seg_id, committed, scanned, metas)) = chosen else {
+        let Some((seg_id, committed, scanned, metas, live)) = chosen else {
             return Ok(None);
         };
 
-        // ③ 第二遍：分批把存活条目搬到活跃段（每批 ≤ GC_COPY_BATCH，峰值内存有界）
+        // ③ 第二遍：分批把存活条目搬到活跃段（每批 ≤ GC_COPY_BATCH，峰值内存有界）。
+        // 存活判定直接用 ② 的位图，不再重探（S5）。
         let mut moved_bytes = 0u64;
         let mut new_refs: GcNewRefs = Vec::new();
         let mut batch: Vec<(u64, Vec<u8>, Vec<u8>)> = Vec::new();
         let mut batch_bytes = 0usize;
-        for (off, total, key, vlen) in metas {
-            let old = ValueRef::vlog(seg_id, off, vlen as u32);
-            if self.current_ref(&key)? != Some(old) {
+        for (i, (off, total, _key, _vlen)) in metas.iter().enumerate() {
+            if !live[i] {
                 continue; // 垃圾，跳过
             }
-            let (k, v) = self.vlog_reader.read_entry_raw(seg_id, off, total)?;
+            let (k, v) = self.vlog_reader.read_entry_raw(seg_id, *off, *total)?;
             batch_bytes += k.len() + v.len();
-            batch.push((off, k, v));
+            batch.push((*off, k, v));
             if batch_bytes >= GC_COPY_BATCH {
                 let (mut refs, b) = self.copy_batch(&batch)?;
                 new_refs.append(&mut refs);
@@ -3795,6 +3943,8 @@ impl Core {
             bg_compactions: Counters::get(&self.counters.bg_compactions),
             bg_compaction_errors: Counters::get(&self.counters.bg_compaction_errors),
             gc_runs: Counters::get(&self.counters.gc_runs),
+            gc_auto_runs: Counters::get(&self.counters.gc_auto_runs),
+            gc_auto_errors: Counters::get(&self.counters.gc_auto_errors),
             bytes_written: Counters::get(&self.counters.bytes_written),
             compaction_input_bytes: Counters::get(&self.counters.compaction_input_bytes),
             compaction_output_bytes: Counters::get(&self.counters.compaction_output_bytes),
@@ -4270,6 +4420,8 @@ impl<'a> RevScanCursor<'a> {
 /// 某线程 panic 导致锁中毒时，本层用 `into_inner()` **继续工作**而不是永久报错：
 /// 数据在磁盘上、重启可恢复；把整个库变成"永久不可用"比继续服务更糟。
 pub struct DB {
+    /// 后台 flush worker（S5）。**同样必须声明在 `core` 之前**（Drop 顺序）。
+    bg_flush: Option<bg_flush::Worker>,
     /// 后台 compaction worker（DD-127）。**必须声明在 `core` 之前**：字段按声明
     /// 顺序 Drop，线程要先 join（它会读 `core`），否则可能在 `Core` 已销毁后
     /// 访问它。`close` 里也先把它置 `None` 再取走 `core`。
@@ -4322,6 +4474,7 @@ impl DB {
         let dir = core.opts.dir.clone();
         let want_bg =
             core.opts.background_compaction && core.opts.compaction_enabled && !core.opts.read_only;
+        let want_bg_flush = core.opts.background_flush && !core.opts.read_only;
         let core = Arc::new(RwLock::new(core));
         let compact_mu = Arc::new(Mutex::new(()));
         let bg = if want_bg {
@@ -4329,7 +4482,14 @@ impl DB {
         } else {
             None
         };
+        // 后台 flush 复用 compaction worker 的唤醒句柄：新 L0 落盘后要叫醒压缩方。
+        let bg_flush = if want_bg_flush {
+            bg_flush::Worker::start(Arc::clone(&core), bg.as_ref().map(bg::Worker::waker))
+        } else {
+            None
+        };
         Ok(DB {
+            bg_flush,
             bg,
             core,
             dir,
@@ -4368,7 +4528,10 @@ impl DB {
         // 2) 应用写入（短持写锁，不含长 IO）。
         let out = {
             let mut core = self.w();
-            f(&mut core)?
+            let out = f(&mut core)?;
+            // 自动 GC 的空闲判据（S5）：任何一次成功写入都算"忙"。
+            core.last_write_ms = core.opts.now_ms();
+            out
         };
         // 3) 写后泄压：memtable 可能已超写缓冲 ⇒ staged flush（必要时连带 compaction）。
         self.relieve()?;
@@ -4379,19 +4542,29 @@ impl DB {
     fn relieve(&self) -> Result<(), Error> {
         // 容量 / WAL 水位 → flush（把 memtable 落成 L0，锁外写 SST）
         loop {
-            let need = {
+            let (need, hard) = {
                 let core = self.r();
                 let wal_hot =
                     !core.opts.in_memory && core.wal.offset() * 10 >= core.wal.limit() * 9;
-                // `imm` 非空 = flush 失败回滚留下的残块，必须优先补落盘。
-                !core.imm.is_empty()
-                    || (!core.mem.is_empty()
-                        && (core.mem.approximate_size() >= core.opts.write_buffer_bytes || wal_hot))
+                // `hard`：写者必须等 flush 做完才能继续的条件 —— WAL 逼近上限
+                // （要轮转）或冻结块已经排到队列上限（再多就超内存预算）。
+                let hard = wal_hot || core.imm.len() >= bg_flush::QUEUE_DEPTH;
+                (core.flush_needed(), hard)
             };
             if !need {
                 break;
             }
-            self.flush_staged()?;
+            match &self.bg_flush {
+                Some(fw) => {
+                    // 交给后台 worker；不 hard 时写者直接继续（S5 的核心收益）。
+                    fw.request();
+                    if !hard {
+                        break;
+                    }
+                    fw.wait_idle()?;
+                }
+                None => self.flush_staged()?,
+            }
         }
         // L0 到 Stop 水位 → compaction（必要时先把 memtable 落下去）
         loop {
@@ -4409,7 +4582,7 @@ impl DB {
                 !core.mem.is_empty() || !core.imm.is_empty()
             };
             if has_pending {
-                self.flush_staged()?;
+                self.flush_pending()?;
             }
             // DD-127：先让后台 worker 压（它会顺带处理 soft 水位以上的积压）。
             // 持 `write_mu` 等它是安全的 —— worker 从不取 `write_mu`，所以不存在
@@ -4426,6 +4599,33 @@ impl DB {
             }
         }
         Ok(())
+    }
+
+    /// 把残留 memtable 全部落成 SST。
+    ///
+    /// 有后台 flush worker 时**先等它**（避免同一次冻结被两边各写一个 SST），
+    /// worker 消化完 `imm` 后再由调用方补齐"未到水位但显式要求落盘"的部分。
+    /// 调用方必须持 `write_mu`（写者不会在等待期间新增 memtable）。
+    fn flush_pending(&self) -> Result<(), Error> {
+        if let Some(fw) = &self.bg_flush {
+            fw.request();
+            fw.wait_idle()?;
+        }
+        while {
+            let core = self.r();
+            !core.mem.is_empty() || !core.imm.is_empty()
+        } {
+            self.flush_staged()?;
+        }
+        Ok(())
+    }
+
+    /// 等后台 flush worker 空下来（维护路径在直接操作 `Core` 之前调用）。
+    fn wait_flush_worker(&self) -> Result<(), Error> {
+        match &self.bg_flush {
+            Some(fw) => fw.wait_idle(),
+            None => Ok(()),
+        }
     }
 
     /// 一次 staged flush：`prepare`（短锁）→ `run`（锁外）→ `commit`（短锁）。
@@ -4964,6 +5164,8 @@ impl DB {
     pub fn compact_range(&self, lo: &[u8], hi: &[u8]) -> Result<usize, Error> {
         // LOCK-ORDER: L1 db-write-mu
         let _writer = self.write_mu.lock().unwrap_or_else(|e| e.into_inner());
+        // 后台 flush 可能正在写某个冻结块；Core 内部还要 flush，先等它空下来。
+        self.wait_flush_worker()?;
         // LOCK-ORDER: L2 db-compact-mu
         let _serial = self.compact_mu.lock().unwrap_or_else(|e| e.into_inner());
         self.w().compact_range(lo, hi)
@@ -4973,6 +5175,7 @@ impl DB {
     pub fn drop_range(&self, lo: &[u8], hi: &[u8]) -> Result<DropOutcome, Error> {
         // LOCK-ORDER: L1 db-write-mu
         let _writer = self.write_mu.lock().unwrap_or_else(|e| e.into_inner());
+        self.wait_flush_worker()?;
         // LOCK-ORDER: L2 db-compact-mu
         let _serial = self.compact_mu.lock().unwrap_or_else(|e| e.into_inner());
         self.w().drop_range(lo, hi)
@@ -4982,6 +5185,7 @@ impl DB {
     pub fn drop_prefix(&self, prefix: &[u8]) -> Result<DropOutcome, Error> {
         // LOCK-ORDER: L1 db-write-mu
         let _writer = self.write_mu.lock().unwrap_or_else(|e| e.into_inner());
+        self.wait_flush_worker()?;
         // LOCK-ORDER: L2 db-compact-mu
         let _serial = self.compact_mu.lock().unwrap_or_else(|e| e.into_inner());
         self.w().drop_prefix(prefix)
@@ -4991,6 +5195,7 @@ impl DB {
     pub fn backup_to(&self, dst: &Path) -> Result<crate::backup::BackupReport, Error> {
         // LOCK-ORDER: L1 db-write-mu
         let _writer = self.write_mu.lock().unwrap_or_else(|e| e.into_inner());
+        self.wait_flush_worker()?;
         // LOCK-ORDER: L2 db-compact-mu
         let _serial = self.compact_mu.lock().unwrap_or_else(|e| e.into_inner());
         self.w().backup_to(dst)
@@ -5003,6 +5208,7 @@ impl DB {
     ) -> Result<crate::backup::BackupReport, Error> {
         // LOCK-ORDER: L1 db-write-mu
         let _writer = self.write_mu.lock().unwrap_or_else(|e| e.into_inner());
+        self.wait_flush_worker()?;
         // LOCK-ORDER: L2 db-compact-mu
         let _serial = self.compact_mu.lock().unwrap_or_else(|e| e.into_inner());
         self.w().backup_to_writer(w)
@@ -5037,12 +5243,7 @@ impl DB {
         self.relieve()?;
         // 显式 flush 也要把残留 memtable 落下（即使未达容量水位）；
         // `imm` 里可能还留着 flush 失败回滚的块，一并清掉。
-        while {
-            let core = self.r();
-            !core.mem.is_empty() || !core.imm.is_empty()
-        } {
-            self.flush_staged()?;
-        }
+        self.flush_pending()?;
         if let Some(bg) = &self.bg {
             // 即使本轮没有 flush 出新文件，也唤醒一次：崩溃恢复后的遗留 L0 需要
             // 有人来压，而 worker 启动时的初始请求可能早已被消费。
@@ -5065,12 +5266,7 @@ impl DB {
         let _writer = self.write_mu.lock().unwrap_or_else(|e| e.into_inner());
         self.r().ensure_writable("sync")?;
         // checkpoint 要求 memtable 已全部落成 SST（轮转 WAL 前必须满足）。
-        while {
-            let core = self.r();
-            !core.mem.is_empty() || !core.imm.is_empty()
-        } {
-            self.flush_staged()?;
-        }
+        self.flush_pending()?;
         self.w().checkpoint()
     }
 
@@ -5092,7 +5288,8 @@ impl DB {
 
     /// 关闭：先停后台 worker，再 flush 残留数据并刷盘。
     pub fn close(mut self) -> Result<(), Error> {
-        // 先 join 线程：它持有 `Arc<RwLock<Core>>`，不停掉就取不回独占的 `Core`。
+        // 先 join 线程：它们持有 `Arc<RwLock<Core>>`，不停掉就取不回独占的 `Core`。
+        self.bg_flush = None;
         self.bg = None;
         let lock = Arc::try_unwrap(self.core)
             .map_err(|_| Error::Corrupt("close 时仍有其他句柄持有 DB".into()))?;
@@ -5152,6 +5349,9 @@ mod bg {
         stop: AtomicBool,
         core: Arc<RwLock<Core>>,
         compact_mu: Arc<Mutex<()>>,
+        /// 自动 GC 的轮询间隔（S5）：`Some` 时线程在空闲里也会定时醒来，
+        /// 好让"写者停了"这件事本身能触发 GC —— 否则没有请求就永远不醒。
+        tick: Option<std::time::Duration>,
     }
 
     /// 后台 worker 句柄（`Drop` 会置停止位并 join）。
@@ -5160,9 +5360,38 @@ mod bg {
         handle: Option<std::thread::JoinHandle<()>>,
     }
 
+    /// 只需要"叫醒"、不需要等结果的轻量句柄（S5：flush worker 用它通知压缩方）。
+    #[derive(Clone)]
+    pub(super) struct Waker {
+        shared: Arc<Shared>,
+    }
+
+    impl Waker {
+        pub(super) fn request(&self) {
+            request(&self.shared);
+        }
+    }
+
+    fn request(shared: &Shared) {
+        shared.pending.store(true, AtomicOrdering::SeqCst);
+        // 持标志锁再 notify：否则"等待方检查完谓词、还没进入等待"这一刻的
+        // 唤醒会丢失，等待方可能睡到下一次请求。
+        // LOCK-ORDER: L2 bg-state
+        let _g = shared.flags.lock().unwrap_or_else(|e| e.into_inner());
+        shared.cv.notify_all();
+    }
+
     impl Worker {
         /// 启动线程；**创建失败返回 `None`**（退回同步 compaction，不影响正确性）。
         pub(super) fn start(core: Arc<RwLock<Core>>, compact_mu: Arc<Mutex<()>>) -> Option<Self> {
+            // 自动 GC 开着才需要定时醒来；间隔取 `vlog_gc_idle_ms`（下限 100ms，
+            // 免得配置成 0 变成忙轮询）。
+            let tick = {
+                let c = core.read().unwrap_or_else(|e| e.into_inner());
+                c.opts
+                    .vlog_gc_auto
+                    .then(|| std::time::Duration::from_millis(c.opts.vlog_gc_idle_ms.max(100)))
+            };
             let shared = Arc::new(Shared {
                 flags: Mutex::new(Flags {
                     running: false,
@@ -5175,6 +5404,7 @@ mod bg {
                 stop: AtomicBool::new(false),
                 core,
                 compact_mu,
+                tick,
             });
             let s = Arc::clone(&shared);
             let handle = std::thread::Builder::new()
@@ -5189,12 +5419,14 @@ mod bg {
 
         /// 叫醒 worker（非阻塞）。多次请求会合并成一次。
         pub(super) fn request(&self) {
-            self.shared.pending.store(true, AtomicOrdering::SeqCst);
-            // 持标志锁再 notify：否则"等待方检查完谓词、还没进入等待"这一刻的
-            // 唤醒会丢失，等待方可能睡到下一次请求。
-            // LOCK-ORDER: L2 bg-state
-            let _g = self.shared.flags.lock().unwrap_or_else(|e| e.into_inner());
-            self.shared.cv.notify_all();
+            request(&self.shared);
+        }
+
+        /// 轻量唤醒句柄（S5：交给 flush worker）。
+        pub(super) fn waker(&self) -> Waker {
+            Waker {
+                shared: Arc::clone(&self.shared),
+            }
         }
 
         /// 等到后台把当前请求做完；有错误就交给调用者（只报一次）。
@@ -5237,7 +5469,22 @@ mod bg {
                 while !shared.pending.load(AtomicOrdering::SeqCst)
                     && !shared.stop.load(AtomicOrdering::SeqCst)
                 {
-                    f = shared.cv.wait(f).unwrap_or_else(|e| e.into_inner());
+                    match shared.tick {
+                        // 自动 GC 开着：睡一个间隔就醒一次，去看是否到了空闲窗口。
+                        // 超时**要跳出等待**去跑一轮；只在 while 里重试等下一次超时
+                        // 等于永远不醒（tick 只让 wait 返回，不会置 pending）。
+                        Some(d) => {
+                            let (g, res) = shared
+                                .cv
+                                .wait_timeout(f, d)
+                                .unwrap_or_else(|e| e.into_inner());
+                            f = g;
+                            if res.timed_out() {
+                                break;
+                            }
+                        }
+                        None => f = shared.cv.wait(f).unwrap_or_else(|e| e.into_inner()),
+                    }
                 }
             }
             if shared.stop.load(AtomicOrdering::SeqCst) {
@@ -5305,6 +5552,40 @@ mod bg {
                 core.compact_prepare_background()?
             };
             let Some(task) = task else {
+                // 没有可压的 = 空闲窗口：给自动 vLog GC 一次机会（S5）。
+                //
+                // 整轮 GC（扫段 + 拷活 value + 回写 ref）都在写锁内跑：它要 unlink
+                // 段文件，必须与 flush/compaction 的读绝对互斥。只有"三阈值 + 空闲"
+                // 全满足才会走到这里，此时没有写者在等，长临界区换来的是空间回收。
+                let ran = {
+                    // LOCK-ORDER: L3 db-core
+                    let mut core = shared.core.write().unwrap_or_else(|e| e.into_inner());
+                    if !core.gc_auto_due() {
+                        false
+                    } else {
+                        match core.gc_once() {
+                            Ok(o) => {
+                                // 不论这轮是否真的搬了段，都把"增长阀门"推到当前位置：
+                                // 否则探了一轮没找到合适段，下一个 tick 又会再探一遍。
+                                core.last_auto_gc_bytes = core.vlog_stats.global_total();
+                                let ran = o.is_some();
+                                if ran {
+                                    Counters::inc(&core.counters.gc_auto_runs);
+                                }
+                                ran
+                            }
+                            // 自动 GC 失败**不能**污染写路径的错误位：记一次计数就行，
+                            // 否则一个等待 wait_idle 的写者会收到 GC 的错。
+                            Err(_) => {
+                                Counters::inc(&core.counters.gc_auto_errors);
+                                false
+                            }
+                        }
+                    }
+                };
+                if ran {
+                    continue; // 还有脏段就再跑一轮，直到不达阈值
+                }
                 break; // 没有可压的（或被配额挡住，留待下次唤醒）
             };
             // 最长的 IO 在锁外：不持 `db-core`。
@@ -5319,6 +5600,233 @@ mod bg {
     }
 
     fn panic_message(p: &(dyn std::any::Any + Send)) -> &str {
+        if let Some(s) = p.downcast_ref::<&str>() {
+            s
+        } else if let Some(s) = p.downcast_ref::<String>() {
+            s.as_str()
+        } else {
+            "未知 panic"
+        }
+    }
+}
+
+/// 后台 flush（S5）：把 memtable → SST 的落盘移出写线程。
+///
+/// # 与 `bg` 的关系
+///
+/// 复用同一套"请求 / 等待 / 错误只报一次"的结构，但**独立线程**：compaction
+/// 一轮可能读几十个文件，flush 不该排在它后面等。两个 worker 都只改
+/// `Core` 的 short 临界区（`flush_prepare` / `flush_commit`），长 IO 在锁外。
+///
+/// # 谁来触发
+///
+/// 只有写路径的 `relieve`（`flush_needed`）、显式 `DB::flush` / `sync` /
+/// `close` 会 `request`。worker 每轮都重新判定 `flush_needed` —— 否则会在
+/// memtable 没到水位时也把它冻结（写者刚放在那里，准备继续写）。
+///
+/// # 失败回滚
+///
+/// 与同步路径完全一致：`flush_run` 失败 → `flush_rollback` 把 memtable 放回
+/// `imm` 队首 → 错误交给第一个 `wait_idle` 的调用者（写者会看到同一错误）。
+/// 数据仍在 WAL 里，重试或重开都安全。
+///
+/// # 队列上限
+///
+/// 冻结块（含正在写的那块）最多 [`QUEUE_DEPTH`] 个，超过后写者 `wait_idle`
+/// 等一次 —— 内存上界从 `1 × write_buffer` 变成 `3 × write_buffer`。
+mod bg_flush {
+    use super::*;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Condvar;
+
+    /// 一次唤醒最多做多少轮（backlog 大时连续落多个冻结块就靠它）。
+    const MAX_ROUNDS_PER_WAKE: usize = 8;
+
+    /// 允许排队（含正在写 SST 的那块）的冻结 memtable 上限。
+    pub(super) const QUEUE_DEPTH: usize = 2;
+
+    struct Flags {
+        running: bool,
+        exited: bool,
+        error: Option<Error>,
+    }
+
+    struct Shared {
+        flags: Mutex<Flags>,
+        cv: Condvar,
+        pending: AtomicBool,
+        stop: AtomicBool,
+        core: Arc<RwLock<Core>>,
+        /// 新 L0 落盘后叫醒压缩方；没有 compaction worker 时为 `None`。
+        compactor: Option<bg::Waker>,
+    }
+
+    /// 后台 flush 句柄（`Drop` 会置停止位并 join）。
+    pub(super) struct Worker {
+        shared: Arc<Shared>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Worker {
+        /// 启动线程；创建失败返回 `None`（退回写线程同步 flush，不影响正确性）。
+        pub(super) fn start(core: Arc<RwLock<Core>>, compactor: Option<bg::Waker>) -> Option<Self> {
+            let shared = Arc::new(Shared {
+                flags: Mutex::new(Flags {
+                    running: false,
+                    exited: false,
+                    error: None,
+                }),
+                cv: Condvar::new(),
+                // 初始没有待办：只有写者显式请求才动（打开时 memtable 是空的）。
+                pending: AtomicBool::new(false),
+                stop: AtomicBool::new(false),
+                core,
+                compactor,
+            });
+            let s = Arc::clone(&shared);
+            let handle = std::thread::Builder::new()
+                .name("ebony-flush".into())
+                .spawn(move || run(&s))
+                .ok()?;
+            Some(Worker {
+                shared,
+                handle: Some(handle),
+            })
+        }
+
+        pub(super) fn request(&self) {
+            self.shared.pending.store(true, AtomicOrdering::SeqCst);
+            // LOCK-ORDER: L2 bg-state
+            let _g = self.shared.flags.lock().unwrap_or_else(|e| e.into_inner());
+            self.shared.cv.notify_all();
+        }
+
+        /// 等到"当前请求 + 手上这轮"都做完。错误只交给第一个等待者。
+        pub(super) fn wait_idle(&self) -> Result<(), Error> {
+            // LOCK-ORDER: L2 bg-state
+            let mut f = self.shared.flags.lock().unwrap_or_else(|e| e.into_inner());
+            while (self.shared.pending.load(AtomicOrdering::SeqCst) || f.running) && !f.exited {
+                f = self.shared.cv.wait(f).unwrap_or_else(|e| e.into_inner());
+            }
+            match f.error.take() {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
+        }
+    }
+
+    impl Drop for Worker {
+        fn drop(&mut self) {
+            self.shared.stop.store(true, AtomicOrdering::SeqCst);
+            {
+                // LOCK-ORDER: L2 bg-state
+                let _g = self.shared.flags.lock().unwrap_or_else(|e| e.into_inner());
+                self.shared.cv.notify_all();
+            }
+            if let Some(h) = self.handle.take() {
+                // 线程只在跑完手上这一轮后退出，这里可能等一次 SST 落盘。
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn run(shared: &Shared) {
+        loop {
+            {
+                // LOCK-ORDER: L2 bg-state
+                let mut f = shared.flags.lock().unwrap_or_else(|e| e.into_inner());
+                while !shared.pending.load(AtomicOrdering::SeqCst)
+                    && !shared.stop.load(AtomicOrdering::SeqCst)
+                {
+                    f = shared.cv.wait(f).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+            if shared.stop.load(AtomicOrdering::SeqCst) {
+                break;
+            }
+            shared.pending.store(false, AtomicOrdering::SeqCst);
+            {
+                // LOCK-ORDER: L2 bg-state
+                let mut f = shared.flags.lock().unwrap_or_else(|e| e.into_inner());
+                f.running = true;
+            }
+            let outcome = catch_unwind(AssertUnwindSafe(|| rounds(shared)));
+            let err = match outcome {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(e),
+                Err(p) => Some(Error::Corrupt(format!(
+                    "后台 flush 线程 panic：{}",
+                    panic_message_for(&*p)
+                ))),
+            };
+            {
+                // LOCK-ORDER: L2 bg-state
+                let mut f = shared.flags.lock().unwrap_or_else(|e| e.into_inner());
+                f.running = false;
+                if let Some(e) = err {
+                    f.error = Some(e);
+                }
+                shared.cv.notify_all();
+            }
+        }
+        {
+            // LOCK-ORDER: L2 bg-state
+            let mut f = shared.flags.lock().unwrap_or_else(|e| e.into_inner());
+            f.running = false;
+            f.exited = true;
+            shared.cv.notify_all();
+        }
+    }
+
+    /// 一轮一轮落盘，直到不再需要（`flush_needed` 为假）或到达批量上限。
+    fn rounds(shared: &Shared) -> Result<(), Error> {
+        for _ in 0..MAX_ROUNDS_PER_WAKE {
+            if shared.stop.load(AtomicOrdering::SeqCst) {
+                break;
+            }
+            // 在 prepare 之前清待办，跑的过程中新来的请求不会被吃掉。
+            shared.pending.store(false, AtomicOrdering::SeqCst);
+            let need = {
+                // LOCK-ORDER: L3 db-core
+                let core = shared.core.read().unwrap_or_else(|e| e.into_inner());
+                core.flush_needed()
+            };
+            if !need {
+                break;
+            }
+            let task = {
+                // LOCK-ORDER: L3 db-core
+                let mut core = shared.core.write().unwrap_or_else(|e| e.into_inner());
+                core.flush_prepare()?
+            };
+            let Some(task) = task else {
+                break;
+            };
+            // 最长的 IO 在锁外：不持 `db-core`，读者与写者都不受影响。
+            match Core::flush_run(&task) {
+                Ok(info) => {
+                    {
+                        // LOCK-ORDER: L3 db-core
+                        let mut core = shared.core.write().unwrap_or_else(|e| e.into_inner());
+                        core.flush_commit(task, info)?;
+                    }
+                    if let Some(c) = &shared.compactor {
+                        c.request();
+                    }
+                }
+                Err(e) => {
+                    // LOCK-ORDER: L3 db-core
+                    let mut core = shared.core.write().unwrap_or_else(|e| e.into_inner());
+                    core.flush_rollback(task);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn panic_message_for(p: &(dyn std::any::Any + Send)) -> &str {
         if let Some(s) = p.downcast_ref::<&str>() {
             s
         } else if let Some(s) = p.downcast_ref::<String>() {

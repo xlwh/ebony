@@ -158,6 +158,70 @@ o.mmap_advice = ebony::options::MapAdvice::Random;  // 仅上述场景
 
 完整 A/B 数据见 [`docs/bench/2026-12-19-s3-mmap-advice.md`](../bench/2026-12-19-s3-mmap-advice.md)。
 
+### 2.8 `background_flush`（默认 false）：flush 交给 worker
+
+打开后写路径只把 memtable 转成 immutable 并投递给 flush worker，自己立刻返回写下一个
+memtable；worker 失败时按 DD-127 的回滚路径把库恢复到可重开状态，数据不会悄悄丢。
+
+```rust
+let mut o = Options::new("/data/ingest");
+o.background_flush = true;
+```
+
+**默认不开**：2026-12-19 在 NVMe 上做了 2 GB（500k × 4 KB）与 400 MB 两套 A/B，
+P99、`max`、总墙面都与关闭时无系统差异（见
+[后台 flush A/B](../bench/2026-12-19-s5-background-flush.md)）。原因是写线程等的不是
+"flush 的 CPU"，而是内核脏页限流；把 flush 挪到别的线程不减少要落盘的字节数。
+
+它真正有用的场景是**单次 flush 很贵**：压缩级别高（flush 时要压 64~256 MB）、
+memtable 很小导致 flush 抖动、或读延迟对 flush 期间的 CPU 抢占敏感。这些场景值得打开试；
+确认生效的办法是看写 SST 的 `pwrite64` 是否不再发生在 put 所在线程
+（`strace -f -e trace=pwrite64` 的 tid 变了即为生效）。
+
+### 2.9 `compaction_threads`（默认 1）：compaction 分片并行
+
+compaction 按本层输入文件的 key 边界把区间切成互不相交的若干片，多个分片同时归并，
+产物按 `smallest_key` 排序后再一次提交编辑；崩溃点只在整轮结束时触发一次，语义与单线程
+逐 key 等价（`ebony/tests/compaction.rs::parallel_subcompaction_matches_single_thread` 锁定）。
+
+```rust
+let mut o = Options::new("/data/bulk-merge");
+o.compaction_threads = 4;
+```
+
+代价与边界：
+
+- 峰值内存 ≈ `compaction_threads × 单个分片的读缓冲`（分片各自持有块缓存引用，不是整份拷贝）；
+- 分片数受"本层输入文件个数"限制：L0 只有 2 个文件时最多切 2 片，调 8 没有意义；
+- 带过滤钩子的 compaction（`drop_range`/TTL）也走这条路，钩子必须 `Sync`。
+
+**默认仍是 1**：2026-12-19 的 A/B（vLog 分离 2 GB `fillrandom`、内联值 200 MB 覆盖写）
+在 tmpfs 上两侧墙面 0.243 s vs 0.245 s、用户态 CPU 0.20 s 完全相同；真实盘上出现的
+0.4 s / 1.6 s 双峰与线程数无关（详见
+[GC 与并行 compaction A/B](../bench/2026-12-19-s5-gc-and-compaction.md)）。
+本代 compaction 的工作量（CPU 0.2 s 量级）还没大到需要并行。
+
+### 2.10 `vlog_gc_auto`（默认 false）/ `vlog_gc_idle_ms`（默认 3000）
+
+自动 GC 在**没有写者**的空闲窗口里自己跑一轮，省掉应用侧定时调 `DB::gc_once()`。
+触发条件（全部满足）：
+
+1. `vlog_gc_auto = true` 且库可写（只读库不跑）；
+2. 当前没有打开的读快照（`vlog_readers == 0`，否则搬移会与读竞争）；
+3. 距最后一次写 ≥ `vlog_gc_idle_ms`；
+4. vLog 总量自上次 GC 以来增长 ≥ `vlog_gc_min_bytes`，或统计到的垃圾量 ≥ `vlog_gc_min_bytes`；
+5. 垃圾量 < 总量（全垃圾的段交给 compaction 场景，不必搬）。
+
+```rust
+let mut o = Options::new("/data/blob");
+o.vlog_gc_auto = true;
+o.vlog_gc_idle_ms = 10_000;   // 空闲 10s 再动手，避免打断突发写
+o.vlog_gc_min_bytes = 1 << 30;
+```
+
+观测：`ebony_gc_auto_total`（跑了几轮）、`ebony_gc_auto_errors_total`（失败轮数，
+自动 GC 的失败不会报给写者，只能看这个）、`ebony_vlog_gc_moved_bytes_total`。
+
 ---
 
 ## 3. 按场景给的具体配置
