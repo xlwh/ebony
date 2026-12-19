@@ -211,7 +211,11 @@ impl<'a> SstWriter<'a> {
         //
         // C4：此刻 SST 内容已写完但未 fsync —— 崩溃后 `.tmp` 是半写的，必须被清理。
         self.io.crash_point(CrashPoint::DuringFlush)?;
-        self.file.fsync(SyncKind::Data)?;
+        // `sync=false`：只写进页缓存（`Options::flush_sync=false` 的 flush 路径）。
+        // 此时调用方承诺"提交 manifest 之前补 fsync"，见 `Core::checkpoint`。
+        if self.opts.sync {
+            self.file.fsync(SyncKind::Data)?;
+        }
         self.io.rename(&self.tmp_path, &self.final_path)?;
         // 提交前必须**确认最终文件真的存在**：rename 若被静默丢弃（F4 的注入模型）
         // 或目录项未落盘，这里就会返回错误，而不是把"幽灵文件"写进 manifest
@@ -227,7 +231,11 @@ impl<'a> SstWriter<'a> {
         // C5：已 rename 但 manifest 未提交 —— 崩溃后是孤儿 SST，启动时被删。
         self.io.crash_point(CrashPoint::AfterSstRename)?;
         if let Some(dir) = self.final_path.parent() {
-            self.io.fsync_dir(dir)?;
+            // 目录项同样只在 `sync=true` 时落盘；`sync=false` 的那批文件由
+            // checkpoint 统一 `fsync_dir`（一次覆盖全部 rename）。
+            if self.opts.sync {
+                self.io.fsync_dir(dir)?;
+            }
         }
 
         Ok(SstInfo {

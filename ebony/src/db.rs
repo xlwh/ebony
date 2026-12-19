@@ -294,6 +294,24 @@ pub struct Options {
     pub vlog_enabled: bool,
     /// `true` 时每次写都 `fdatasync`（DD-008 的默认行为）。
     pub sync_writes: bool,
+    /// flush 是否把 SST 与 manifest **同步落盘**（默认 `true`，与历史行为一致）。
+    ///
+    /// 置 `false` 后：flush 只把 SST 写进页缓存、把 manifest edit 攒在内存，
+    /// WAL 不轮转也不删除 —— 掉电后靠重放这段 WAL 恢复，正确性不变，
+    /// 代价是恢复变慢、磁盘上多一份 WAL。攒下的变更在以下时机会一次性
+    /// **checkpoint**（补 SST fsync + 一次 manifest fsync + 推进 log_number +
+    /// 删旧 WAL，见 `DB::sync` / `close` / WAL 用满 90%）：
+    ///
+    /// | `sync_writes` | `flush_sync` | 已 ack 写 | 已 flush 数据 | 崩溃后 |
+    /// |---|---|---|---|---|
+    /// | true | true（默认） | 不丢 | 不丢 | 重放 WAL 尾部 |
+    /// | false | true（默认） | 可能丢尾部 | 不丢 | 同上 |
+    /// | true | false | 不丢 | **可能丢未 checkpoint 部分** | 重放保留的 WAL，结果一致 |
+    /// | false | false | 可能丢 | 可能丢 | 重放保留的 WAL（尾部也可能丢） |
+    ///
+    /// 即使 `sync_writes=true`，`flush_sync=false` 也只能保证"已 ack 写不丢"，
+    /// 不能保证"已经 flush 进 SST 的数据不丢" —— 后者要等 checkpoint。
+    pub flush_sync: bool,
     /// 分层与 compaction 参数（09 篇 `LevelPolicy` 子集）。
     pub levels: LevelOptions,
     /// 输出文件目标大小（超过就在 key 边界切分）。
@@ -444,6 +462,7 @@ impl Options {
             // 默认按值大小自动分离：> 512B 走 vLog（见字段文档里的实测对比）。
             vlog_enabled: true,
             sync_writes: true,
+            flush_sync: true,
             levels: LevelOptions::default(),
             target_file_bytes: 32 * 1024 * 1024,
             compaction_enabled: true,
@@ -833,6 +852,18 @@ struct Core {
     /// 扫描快照（[`ScanSnapshot`]）持有 `Arc<Version>`；旧版本引用到的文件必须
     /// 留在磁盘上，等快照全部释放（`Arc::strong_count == 1`）后再删（DD-108）。
     pending_sst_deletes: Vec<(u64, PathBuf)>,
+    /// `flush_sync=false` 期间**尚未写进 manifest** 的 edit（按产生顺序）。
+    ///
+    /// 数据已经在内存版本里生效（读者看得到），但磁盘上的 manifest 还停在
+    /// 上一次 checkpoint。这些 edit 会在 [`Self::checkpoint`] 里过滤掉已被
+    /// compaction/drop 取代的项，然后整组提交（一次 fsync）。
+    pending_edits: Vec<VersionEdit>,
+    /// `flush_sync=false` 期间写出、**尚未 fsync** 的 SST 号。
+    ///
+    /// checkpoint 按号补 `fdatasync`，再 `fsync_dir` 一次覆盖这批 rename。
+    pending_sst_sync: Vec<u64>,
+    /// 正在执行 checkpoint（防止 flush 提交在 WAL 热时递归触发 checkpoint）。
+    in_checkpoint: bool,
     /// 存活的扫描快照数（DD-108）。
     ///
     /// 不能用 `Arc::strong_count(&self.version)` 判断：`Arc::make_mut` 在有无快照
@@ -1149,6 +1180,9 @@ impl Core {
             wal,
             tables,
             pending_sst_deletes: Vec::new(),
+            pending_edits: Vec::new(),
+            pending_sst_sync: Vec::new(),
+            in_checkpoint: false,
             snapshot_pins: Arc::new(AtomicUsize::new(0)),
             block_cache,
             read_only,
@@ -2877,7 +2911,12 @@ impl Core {
         // 崩溃后段文件比 ref 指向的偏移更短 ⇒ 不是"丢尾部"而是**读出错值/无法打开**，
         // 违反 11 篇 §4「契约内可丢，但绝不出现错值或无法启动」。
         // 无新数据时 `sync` 是空操作，代价可忽略。
-        self.vlog_writer.sync()?;
+        //
+        // `flush_sync=false` 跳过：SST 与 manifest 都还没落盘，这些 ref 也不会
+        // 被任何**已提交**的结构引用；checkpoint 会在提交 manifest 之前补 vLog sync。
+        if self.opts.flush_sync {
+            self.vlog_writer.sync()?;
+        }
         // 号在 prepare 就**真正占用**：后台 compaction 可能同时在跑，两边都读
         // `version.next_sst_id` 会撞号（DD-127）。
         let sst_id = self.alloc_sst_id();
@@ -2888,6 +2927,7 @@ impl Core {
             level: 0,
             compression: comp,
             compression_level: comp_level,
+            sync: self.opts.flush_sync,
         };
         // 段元数据在冻结时刻快照：这是**已 fsync** 的可信状态；flush 期间新滚出
         // 的段不在快照里，而它们的 ref 也不在本次 SST 中（在新 memtable 里）。
@@ -2947,19 +2987,31 @@ impl Core {
         let rotate = !self.opts.in_memory
             && self.mem.is_empty()
             && self.imm.iter().all(|m| Arc::ptr_eq(m, &task.mem));
-        let new_log = rotate.then(|| self.wal.log_number() + 1);
-        if let Some(nl) = new_log {
-            edits.push(VersionEdit::SetLogNumber(nl));
+
+        if self.opts.flush_sync {
+            // 默认路径：整组落盘**之后**才动内存版本——提交失败时磁盘与内存仍一致，
+            // 不会出现"内存已认为 flush 完成、manifest 里却没有"的状态。
+            let new_log = rotate.then(|| self.wal.log_number() + 1);
+            if let Some(nl) = new_log {
+                edits.push(VersionEdit::SetLogNumber(nl));
+            }
+            self.manifest.append_many(&edits)?;
+            for e in &edits {
+                Arc::make_mut(&mut self.version).apply(e);
+            }
+        } else {
+            // `flush_sync=false`：SST 与 edit 都还只在页缓存/内存里。
+            //
+            // **不碰 manifest、不轮转、不删 WAL**：崩溃后从 checkpoint 之后保留的
+            // WAL 全量重放即可恢复（此时 manifest 仍指向 checkpoint 时的状态，
+            // 绝不会引用一个还没 fsync 的 SST）。
+            for e in &edits {
+                Arc::make_mut(&mut self.version).apply(e);
+            }
+            self.pending_sst_sync.push(task.sst_id);
+            self.pending_edits.extend(edits);
         }
 
-        // 整组落盘**之后**才动内存版本：提交失败时磁盘与内存仍一致，
-        // 不会出现"内存已认为 flush 完成、manifest 里却没有"的状态。
-        self.manifest.append_many(&edits)?;
-
-        // 发布内存版本。
-        for e in &edits {
-            Arc::make_mut(&mut self.version).apply(e);
-        }
         // 统计分母用已写入长度（DD-074）；manifest 里的 edit 仍是 committed_len。
         for m in &task.segments {
             self.vlog_stats.set_total(m.seg_id, m.total_bytes);
@@ -2974,36 +3026,42 @@ impl Core {
         // 锁外之后，写入侧记到的是 flush **之前**的 L0 数，不刷新就会一直停在旧水位）。
         self.record_stall_event(false);
 
-        // 轮转 WAL + 删旧 WAL。
-        //
-        // **回滚点**：此刻 manifest 已提交 `SetLogNumber(new_log)`，但内存里的 WAL
-        // 还是旧的。如果新 WAL 创建失败后继续把写追加到**旧** WAL，重启时会按
-        // `new_log` 开始重放 —— 旧 WAL 不再被引用，那些写就**丢了**。因此这里必须
-        // fail-stop：转只读，让调用方重启（冻结数据已在 SST 里，安全）。
-        if let Some(nl) = new_log {
-            let old_log = self.wal.log_number();
-            self.wal = match WalWriter::create_with_limit(
-                &*self.io,
-                &self.opts.dir,
-                nl,
-                self.opts.wal_limit(),
-            ) {
-                Ok(w) => w,
-                Err(e) => {
-                    self.read_only = true;
-                    return Err(Error::ReadOnly(format!(
-                        "flush 后轮转 WAL（log {nl}）失败，已转只读以免后续写入落到旧 WAL：{e}"
-                    )));
-                }
-            };
-            let _ = self
-                .io
-                .remove(&self.opts.dir.join(crate::lsm::wal::wal_file_name(old_log)));
-        }
+        if self.opts.flush_sync {
+            // 轮转 WAL + 删旧 WAL。
+            //
+            // **回滚点**：此刻 manifest 已提交 `SetLogNumber(new_log)`，但内存里的 WAL
+            // 还是旧的。如果新 WAL 创建失败后继续把写追加到**旧** WAL，重启时会按
+            // `new_log` 开始重放 —— 旧 WAL 不再被引用，那些写就**丢了**。因此这里必须
+            // fail-stop：转只读，让调用方重启（冻结数据已在 SST 里，安全）。
+            if let Some(nl) = rotate.then(|| self.wal.log_number() + 1) {
+                let old_log = self.wal.log_number();
+                self.wal = match WalWriter::create_with_limit(
+                    &*self.io,
+                    &self.opts.dir,
+                    nl,
+                    self.opts.wal_limit(),
+                ) {
+                    Ok(w) => w,
+                    Err(e) => {
+                        self.read_only = true;
+                        return Err(Error::ReadOnly(format!(
+                            "flush 后轮转 WAL（log {nl}）失败，已转只读以免后续写入落到旧 WAL：{e}"
+                        )));
+                    }
+                };
+                let _ = self
+                    .io
+                    .remove(&self.opts.dir.join(crate::lsm::wal::wal_file_name(old_log)));
+            }
 
-        // 每 1024 条 edit 滚动一次快照。
-        if self.manifest.should_roll() {
-            self.manifest.roll(&self.version)?;
+            // 每 1024 条 edit 滚动一次快照。
+            if self.manifest.should_roll() {
+                self.manifest.roll(&self.version)?;
+            }
+        } else if !self.in_checkpoint && self.wal.offset() * 10 >= self.wal.limit() * 9 {
+            // WAL 用掉 90%：不 checkpoint 就没法轮转，下一次写会撞 WAL 上限。
+            // 这里立即做一次（摊到每 ~230MB 写入上，可忽略）。
+            self.checkpoint()?;
         }
         Ok(())
     }
@@ -3025,6 +3083,102 @@ impl Core {
             // 冻结后已有新写：它比 `imm` 里所有块都新，放回最新位。
             self.imm.insert(0, task.mem);
         }
+    }
+
+    /// 把 `flush_sync=false` 期间攒下的 SST 与 manifest 变更**一次性落盘**，然后
+    /// 轮转 WAL、删旧 WAL。
+    ///
+    /// 顺序（每一步都是下一步的前提）：
+    ///
+    /// ```text
+    /// 全部 memtable → SST（只写页缓存）
+    ///   → vLog fsync            （SST 里的 ref 必须指向已落盘的段数据，DD-074）
+    ///   → 逐文件 fsync SST      （数据先于目录项/再先于 manifest）
+    ///   → fsync dir             （一次覆盖这批 rename）
+    ///   → manifest 整组 append + fsync（AddFile… + SetSeqno + SetLogNumber）
+    ///   → 建新 WAL、删旧 WAL
+    /// ```
+    ///
+    /// 任何一步失败都不会让磁盘出现"manifest 指向未落盘 SST"的状态：manifest
+    /// 只在前面全部成功后才写；旧 WAL 只在 manifest fsync 之后才删。
+    fn checkpoint(&mut self) -> Result<(), Error> {
+        self.ensure_writable("checkpoint")?;
+        if self.opts.in_memory {
+            return Ok(());
+        }
+        // ① memtable 必须先全部落成 SST：轮转 WAL 时要删的旧 WAL 里有它们的数据。
+        self.in_checkpoint = true;
+        let flushed = self.flush();
+        self.in_checkpoint = false;
+        flushed?;
+
+        // ② vLog 先于 manifest：已 ack 的写可能带着 vLog ref（DD-008）。
+        self.vlog_writer.sync()?;
+
+        if self.pending_edits.is_empty() {
+            // 默认路径（`flush_sync=true`）：flush 已逐次持久化并轮转过 WAL。
+            return Ok(());
+        }
+
+        // ③ 补 fsync 这批只写进页缓存的 SST。
+        for id in std::mem::take(&mut self.pending_sst_sync) {
+            // 已被 compaction / drop 取代的文件不必再同步（也不会被提交）。
+            if self.version.file(id).is_none() {
+                continue;
+            }
+            let path = self.opts.dir.join(format!("{id:08}.sst"));
+            let f = self.io.open(&path, OpenOpts::read_write())?;
+            f.fsync(SyncKind::Data)?;
+        }
+        // 这批文件当初只做了 rename（`SstWriteOptions::sync=false`），目录项一起补。
+        self.io.fsync_dir(&self.opts.dir)?;
+
+        // ④ 过滤掉已被后续 compaction / drop 摘掉的文件与段：否则会把已删文件
+        //    重新"复活"进 manifest。
+        let mut edits = std::mem::take(&mut self.pending_edits);
+        edits.retain(|e| match e {
+            VersionEdit::AddFile(fm) => self.version.file(fm.sst_id).is_some(),
+            VersionEdit::AddSegment(m) => {
+                self.version.segments.iter().any(|s| s.seg_id == m.seg_id)
+            }
+            VersionEdit::UpdateSegment { seg_id, .. } => {
+                self.version.segments.iter().any(|s| s.seg_id == *seg_id)
+            }
+            _ => true,
+        });
+        if edits.is_empty() {
+            return Ok(());
+        }
+        let new_log = self.wal.log_number() + 1;
+        edits.push(VersionEdit::SetSeqno(self.seqno));
+        edits.push(VersionEdit::SetLogNumber(new_log));
+        self.manifest.append_many(&edits)?;
+        Arc::make_mut(&mut self.version).apply(&VersionEdit::SetLogNumber(new_log));
+
+        // ⑤ 轮转 WAL。顺序：先建新、再删旧 —— 中途失败最多留一个空 WAL。
+        let old_log = self.wal.log_number();
+        self.wal = match WalWriter::create_with_limit(
+            &*self.io,
+            &self.opts.dir,
+            new_log,
+            self.opts.wal_limit(),
+        ) {
+            Ok(w) => w,
+            Err(e) => {
+                self.read_only = true;
+                return Err(Error::ReadOnly(format!(
+                    "checkpoint 后轮转 WAL（log {new_log}）失败，已转只读以免后续写入落到旧 WAL：{e}"
+                )));
+            }
+        };
+        let _ = self
+            .io
+            .remove(&self.opts.dir.join(crate::lsm::wal::wal_file_name(old_log)));
+
+        if self.manifest.should_roll() {
+            self.manifest.roll(&self.version)?;
+        }
+        Ok(())
     }
 
     /// 回收被延迟删除的 SST（DD-108）：快照全部释放（`strong_count == 1`）后才动手。
@@ -3084,6 +3238,8 @@ impl Core {
             level: plan.output_level,
             compression: comp,
             compression_level: comp_level,
+            // compaction 提交 manifest 是**立即**的，输出文件必须自己先落盘。
+            sync: true,
         };
         Ok(Some(CompactTask {
             plan,
@@ -3140,6 +3296,18 @@ impl Core {
         )?)
     }
 
+    /// 提交 manifest 前保证 vLog 数据已落盘（`Options::flush_sync=false` 专用）。
+    ///
+    /// `flush_sync=false` 时 flush 不再 sync vLog（它的 manifest 提交也推迟了），
+    /// 但 compaction / drop_range 仍会**立即**提交 manifest 并指向已 fsync 的新 SST。
+    /// 这些 SST 里的 ref 必须指向已落盘的段数据，否则崩溃后段文件偏短 ⇒ 读出错值。
+    fn sync_vlog_before_manifest(&mut self) -> Result<(), Error> {
+        if !self.opts.flush_sync {
+            self.vlog_writer.sync()?;
+        }
+        Ok(())
+    }
+
     /// 提交一次 compaction（**写锁内**）：manifest 原子追加 → 发布版本 → 删旧文件。
     fn compact_commit(
         &mut self,
@@ -3156,6 +3324,7 @@ impl Core {
 
         // 一次 compaction 会产出 4~6 条 edit（各层 Remove + Add），逐条 append
         // 就是 4~6 次 fsync；组提交把它压成 1 次。
+        self.sync_vlog_before_manifest()?;
         self.manifest.append_many(&outcome.edits)?;
         apply_outcome(Arc::make_mut(&mut self.version), &outcome);
 
@@ -3233,6 +3402,8 @@ impl Core {
                     level: plan.output_level,
                     compression: comp,
                     compression_level: comp_level,
+                    // 同 compact_prepare：manifest 立即提交，输出必须先落盘。
+                    sync: true,
                 }
             },
             self.opts.target_file_bytes,
@@ -3251,6 +3422,7 @@ impl Core {
         // 一次 compaction 会产出 4~6 条 edit（各层 Remove + Add），逐条 append
         // 就是 4~6 次 fsync；组提交把它压成 1 次（实测尖刺里 21 次 trivial move
         // 各 2~3 条 edit，合计约 0.25s 纯 fsync 等待）。
+        self.sync_vlog_before_manifest()?;
         self.manifest.append_many(&outcome.edits)?;
         apply_outcome(Arc::make_mut(&mut self.version), &outcome);
 
@@ -3634,10 +3806,10 @@ impl Core {
         self.vlog_stats.clone()
     }
 
-    /// 关闭：flush 残留数据并刷盘。
     /// 关闭数据库。
     ///
-    /// **行为**：flush 活跃 memtable → 同步 WAL → 释放资源。
+    /// **行为**：flush 活跃 memtable → **checkpoint**（补齐 `flush_sync=false` 期间
+    /// 攒下的 SST fsync / manifest 提交 / WAL 轮转）→ 同步 WAL → 释放资源。
     ///
     /// 注意这与 12 篇 §2.1 的表述有偏差：设计写的是"**不** flush 活跃 memtable
     /// （不改变持久性契约），未 flush 数据靠 WAL 恢复"。本实现选择 **flush**，
@@ -3652,6 +3824,7 @@ impl Core {
             return Ok(());
         }
         self.flush()?;
+        self.checkpoint()?;
         self.wal.sync()?;
         Ok(())
     }
@@ -4855,6 +5028,26 @@ impl DB {
             self.compact_staged()?;
         }
         Ok(())
+    }
+
+    /// 把**所有已写数据**落盘（flush + checkpoint）。
+    ///
+    /// 返回后即使掉电：`sync_writes=true` 时已经 ack 的写不丢；任何已经 flush
+    /// 进 SST 的数据也不丢。`flush_sync=true`（默认）时这只是 `flush()` 之后
+    /// 多一次空 checkpoint；`flush_sync=false` 时它是让"已 flush 数据真正持久"
+    /// 的唯一方式（`flush()` 只把 SST 写进页缓存）。
+    pub fn sync(&self) -> Result<(), Error> {
+        // LOCK-ORDER: L1 db-write-mu
+        let _writer = self.write_mu.lock().unwrap_or_else(|e| e.into_inner());
+        self.r().ensure_writable("sync")?;
+        // checkpoint 要求 memtable 已全部落成 SST（轮转 WAL 前必须满足）。
+        while {
+            let core = self.r();
+            !core.mem.is_empty() || !core.imm.is_empty()
+        } {
+            self.flush_staged()?;
+        }
+        self.w().checkpoint()
     }
 
     pub fn recount_vlog(&self) -> Result<Vec<VlogRecount>, Error> {

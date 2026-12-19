@@ -73,6 +73,12 @@ pub struct SstWriteOptions {
     pub compression: u8,
     /// zstd 压缩级别（仅 `compression == 1` 时生效）。
     pub compression_level: i32,
+    /// 写完是否 `fdatasync` 数据文件并同步目录项（`Options::flush_sync` 透传）。
+    ///
+    /// `false` 只用于 flush 路径：文件写完只保证进了页缓存，**调用方必须保证
+    /// 在把该文件写进 manifest 之前补一次 fsync**（见 `Core::checkpoint`）。
+    /// 直接 `false` 又立刻提交 manifest 会得到"manifest 指向半写 SST"的库。
+    pub sync: bool,
 }
 
 impl Default for SstWriteOptions {
@@ -83,6 +89,7 @@ impl Default for SstWriteOptions {
             level: 0,
             compression: 0,
             compression_level: 0,
+            sync: true,
         }
     }
 }

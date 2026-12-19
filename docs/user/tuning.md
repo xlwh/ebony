@@ -110,6 +110,30 @@ SST 数据块大小，必须是 4KB 的倍数。
 默认 T=10、7 层，量级在 TB 以上；**小库请调小 `base_level_bytes`**，
 否则数据永远堆在 L0，永远在 compaction。
 
+### 2.6 `flush_sync`（默认 true）：持久化等级
+
+`flush_sync=false` 时 flush **不 fsync** SST/manifest、也不轮转 WAL：变更攒在内存，
+等 checkpoint（`DB::sync()` / `close()` / WAL 用满 90%）一次性落盘。掉电后靠保留的
+WAL 重放恢复，**不会读到错值，也不会打不开**，但恢复要重放更长的 WAL。
+
+| `sync_writes` | `flush_sync` | 已 ack 写 | 已 flush 数据 | 崩溃后 |
+|---|---|---|---|---|
+| true | true（默认） | 不丢 | 不丢 | 重放 WAL 尾部 |
+| false | true（默认） | 可能丢尾部 | 不丢 | 同上 |
+| true | false | 不丢 | **可能丢未 checkpoint 部分** | 重放保留的 WAL，结果一致 |
+| false | false | 可能丢 | 可能丢 | 重放保留的 WAL（尾部也可能丢） |
+
+适合：批量导入、离线建库、可重跑的数据管道。不适合：把 `flush()` 当"已持久化"
+用的场景 —— 那种场景要么保持默认 `true`，要么显式调 `DB::sync()`。
+
+```rust
+let mut o = Options::new("/data/bulk");
+o.sync_writes = false;   // 批量导入不需要逐条持久
+o.flush_sync = false;    // flush 也不同步，攒到 checkpoint
+// …写完…
+db.sync()?;              // 一次性落盘（补 SST fsync + manifest + 轮转 WAL）
+```
+
 ---
 
 ## 3. 按场景给的具体配置

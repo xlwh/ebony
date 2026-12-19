@@ -66,6 +66,7 @@ fn sst_blocks_have_disjoint_crc_coverage_and_no_gaps() {
             level: 2,
             compression: 0, // 不压缩：本用例只校验几何与 crc 覆盖
             compression_level: 0,
+            sync: true,
         },
     )
     .unwrap();
@@ -194,6 +195,7 @@ fn single_block_sst_still_has_full_coverage() {
             level: 0,
             compression: 0,
             compression_level: 0,
+            sync: true,
         },
     )
     .unwrap();
@@ -245,6 +247,7 @@ fn corrupted_bloom_degrades_instead_of_false_negative() {
             level: 0,
             compression: 0,
             compression_level: 0,
+            sync: true,
         },
     )
     .unwrap();
@@ -302,6 +305,7 @@ fn corrupted_meta_block_is_detected() {
             level: 0,
             compression: 0,
             compression_level: 0,
+            sync: true,
         },
     )
     .unwrap();

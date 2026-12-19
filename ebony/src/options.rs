@@ -282,6 +282,13 @@ impl OptionsBuilder {
         self
     }
 
+    /// flush 是否同步落盘（默认 `true`）。`false` 的掉电语义见
+    /// [`crate::db::Options::flush_sync`]。
+    pub fn flush_sync(mut self, v: bool) -> Self {
+        self.opts.flush_sync = v;
+        self
+    }
+
     pub fn vlog_segment_bytes(mut self, v: u64) -> Self {
         self.opts.vlog_segment_bytes = v;
         self

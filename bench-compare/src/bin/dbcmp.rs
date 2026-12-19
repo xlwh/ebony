@@ -40,6 +40,8 @@ struct Args {
     gc_threshold: f64,
     compression: i32,
     sync: bool,
+    /// `Options::flush_sync`：flush 是否同步落盘（默认 1，与历史行为一致）。
+    flush_sync: bool,
     /// 后台压缩（DD-127）开关：用于量化「同步压缩 vs 后台压缩」的写吞吐差异。
     bg_compaction: bool,
     /// 已验证集合容量（DD-088）：>0 时跳过已校验 entry 的 CRC。默认 0=关闭。
@@ -66,6 +68,7 @@ impl Default for Args {
             compression: 0,
             vlog_verify: 0,
             sync: false,
+            flush_sync: true,
             bg_compaction: true,
         }
     }
@@ -93,6 +96,7 @@ fn parse_args() -> Args {
             "--gc_threshold" => a.gc_threshold = v().parse().unwrap_or(a.gc_threshold),
             "--compression" => a.compression = v().parse().unwrap_or(a.compression),
             "--sync" => a.sync = v().parse::<u8>().unwrap_or(1) != 0,
+            "--flush_sync" => a.flush_sync = v().parse::<u8>().unwrap_or(1) != 0,
             "--vlog_verify" => a.vlog_verify = v().parse().unwrap_or(a.vlog_verify),
             "--bg_compaction" => a.bg_compaction = v().parse::<u8>().unwrap_or(1) != 0,
             other => {
@@ -159,6 +163,7 @@ fn opts(a: &Args) -> Options {
     o.inline_max_bytes = a.inline_max;
     o.vlog_enabled = a.inline_max < a.value_size; // value 超过阈值才需要 vLog
     o.sync_writes = a.sync;
+    o.flush_sync = a.flush_sync;
     o.target_file_bytes = a.target_file_size;
     o.vlog_segment_bytes = a.vlog_segment;
     o.vlog_gc_threshold = a.gc_threshold;

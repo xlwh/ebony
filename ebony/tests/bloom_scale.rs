@@ -45,6 +45,7 @@ fn p9_no_false_negative_at_1e6_keys() {
             level: 1,
             compression: 0,
             compression_level: 0,
+            sync: true,
         },
     )
     .unwrap();
