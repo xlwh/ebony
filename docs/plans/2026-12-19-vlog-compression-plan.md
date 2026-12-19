@@ -168,8 +168,15 @@ pub vlog_compression_min_len: u32, // 默认 1024，小值不值当
 ### 2.7 默认值
 
 **默认关**。理由：写路径是 ebony 的强项（不压缩时写领先 1.07~1.22×），压缩会把这块直接
-砍掉 40~60%；空间换吞吐应当由调用方按场景选。等 P3 的实测（§3）出来再讨论是否对
-`vlog_compression_min_len = 4096` 的大值默认开。
+砍掉 40~60%；空间换吞吐应当由调用方按场景选。
+
+P3 实测后的定档（数据见 `docs/bench/2026-12-19-kpi-round.md` §8）：
+
+| 参数 | 默认 | 建议 |
+|---|---|---|
+| `vlog_compression` | `0`（关） | 空间敏感场景开；与 BlobDB 同日径对比时必须开 |
+| `vlog_compression_level` | `1` | **写密集场景建议 `-3`（fast 档）**：4 KB mixed 值下 `-1` 写掉 71%、`-3` 只掉 46%（相对不压缩），而读几乎不掉（−3%），空间 1.83× vs 2.12× |
+| `vlog_compression_min_len` | `1024` | 不动：4 KB 值全额命中，1 KB 以下压缩收益不足以覆盖 4 B 前缀 + frame 头 |
 
 ## 3. 成本与收益（预估，须在 P2 后标定）
 
@@ -199,8 +206,8 @@ pub vlog_compression_min_len: u32, // 默认 1024，小值不值当
 |---|---|---|
 | **P0 口径** | `dbcmp --value_pattern`、`run_compare.sh` 记录实测压缩率、重跑口径 C/D | ✅ 已完成：`mixed` 实测 2.13×（对齐 db_bench 2.10×），SA 仍 1.852×（§0.3） |
 | **P1 格式** | meta 位 + 物理/逻辑长度约定 + `SegmentMeta.reserved` 写 format/codec；**只实现读**，写仍不压 | ✅ 已完成：`decode_value_into` 覆盖 4 条读路径（`get_into`/`read_mapped_into`/`get_entry`/`scan_*`）；单测 10 条（压缩 entry 能读、混段能读、老 reserved 非零被拒、`logical_len` 不符报 corrupt）；`cargo test -p ebony --features fault-inject` 全绿（389 lib + 全部集成） |
-| **P2 写路径** | `append` 压缩 + 三个新选项 + C ABI + `dbcmp` 开关 + 指标 | `vlog_compression=1` 下正确性回归全绿；abA2 同库法给出真实压/解成本 |
-| **P3 GC 与调优** | `append_raw` 原样拷贝、`--fast` 档位、`min_len` 默认值定档、报告 | GC 搬迁 CPU 下降可测；KPI 四口径重跑并更新报告 |
+| **P2 写路径** | `append` 压缩 + 三个新选项 + C ABI + `dbcmp` 开关 + 指标 | ✅ 已完成：线程局部 `zstd::bulk::Compressor` 复用（`writer.rs` 的 `with_compressed_zone`）；净收益判定 `4 + payload < value.len()`，否则原文；`ValueRef.len` 全链路改为物理口径（含 GC 判活/计量）；C ABI `31/32/33`；`dbcmp --vlog_compression*`；指标 `vlog_compressed_bytes`/`vlog_uncompressed_bytes`/`vlog_compression_ratio`/`vlog_decompress_errors`；单测 6 条（压缩回读、物理 len、随机回退、短值跳过、`min_len`、段 `vlog_format`） |
+| **P3 GC 与调优** | `append_raw` 原样拷贝、`--fast` 档位、`min_len` 默认值定档、报告 | ✅ 已完成：GC 第三遍改读**原始字节**（`read_entry_bytes`，验 CRC 不解压）+ `VlogWriter::append_raw` 逐字节搬运，codec 不变；实测 `--fast=3` 比 `-1` 写 +82%、读 +37%、空间仅差 13%；默认值定档见 §2.7；KPI 六口径见 `docs/bench/2026-12-19-kpi-round.md` §8 |
 
 ## 5. 验证清单
 
@@ -224,3 +231,25 @@ pub vlog_compression_min_len: u32, // 默认 1024，小值不值当
 
 不做：段级压缩、块索引、跨条字典、值缓存、压缩进 compaction 线程（vLog 是值的主存储，
 压缩必须在写路径完成，这也是本方案无法像 RocksDB 那样把 CPU 藏到后台线程的根本原因）。
+## 7. 实测（P2/P3 标定，2026-12-19）
+
+口径：`192.168.1.93`、tmpfs、单线程、`num=200000 value=4096`、`value_pattern=mixed`、
+`REPEAT=3` 取中位数、每轮清库 + `drop_caches`、两侧逐轮交替。完整表见
+`docs/bench/2026-12-19-kpi-round.md` §8。
+
+| 配置 | fillseq | readrandom | seekrandom | 库大小 | 实测压缩比 |
+|---|---|---|---|---|---|
+| ebony 不压缩 | 535,303 | 364,676 | 3,702 | 831 MB | — |
+| ebony zstd `-1` | 157,316 (−71%) | 258,206 (−29%) | 1,789 (−52%) | 394 MB (−53%) | **2.124×** |
+| ebony zstd `--fast=3` | 285,985 (−46%) | 354,086 (−3%) | 3,176 (−14%) | 455 MB (−45%) | 1.832× |
+| rocksdb 开 zstd | 129,341 | 296,160 | 1,331 | 447 MB | — |
+
+三条落地结论：
+
+1. **空间目标达成**：`mixed` 数据下 2.12× 压缩比与 db_bench 的 2.10× 对齐，库从 831 MB
+   降到 394 MB，**反超 BlobDB**（447 MB，`0.88×`）；§1 里"空间放大 1.85×"的短板消失。
+2. **写路径代价比预估更重**：预估 405k→160~200k，实测 157k（低于区间下沿）。
+   原因是 §3 的编码器吞吐是按 128 MB 大块标的，4 KB 小块上 frame 头 + 上下文初始化
+   摊不掉；线程局部 `Compressor` 已经复用，剩下的是 zstd 本身的固定开销。
+3. **`--fast` 档位是必须给的**：`-1 → -3` 用 13% 的空间（2.12×→1.83×）换回 82% 的写吞吐
+   和 37% 的命中读吞吐，且仍比 BlobDB 省 2%。
