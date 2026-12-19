@@ -227,14 +227,45 @@ SST、fsync 占 1.1%，瓶颈是 vLog 顺序追加被内核按设备速率限流
   `readrandom` 的 380k 目标**关闭**（依据：边际成本 1.704 µs 已接近本机 mmap 点查下限，
   剩余差距来自设备延迟与 4 KB value 访存，不是分配或元数据开销）。
 
-## 5. S4：运维/健壮性（低成本）
+## 5. S4：运维/健壮性（已完成，2026-12-19）
 
-- `types/sst_block.rs:258`：zstd 未开 feature 时 `panic!` → `Err(Decode/Unsupported)`，
-  并在 `Options::validate` 里提前拒绝（避免运行到深层读才失败）。
-- C ABI 新增 `ebony_compact_range`、`ebony_recount_vlog`、`ebony_metrics_prometheus`；
-  `capi/ebony.h` 与 Go 绑定同步；`capi` 测试补齐。
-- 验收：`doc_audit`（C ABI 符号与头文件一致）、`cargo test -p ebony --features capi`、
-  Go 绑定冒烟。
+### 5.1 zstd 缺 feature 不再 panic
+
+- `BlockBuilder::finish_with` 返回 `Result<Vec<u8>, BlockEncodeError>`：未知 tag →
+  `UnknownCompression`，没编入编码器 → `CompressionUnavailable`，编码器自身报错 →
+  `CompressionFailed`；`SstError::Encode` 承接，flush/compaction 正常报错。
+- 读路径：解压时无解码器返回新增的 `DecodeError::CompressionUnavailable`
+  （与 `DecompressFailed` 分开 —— 这不是数据损坏，是构建裁剪导致的"不认识"）。
+- `Options::validate` 提前拒绝：无 `zstd` 特性时任何一层 `level_compression > 0`
+  在**打开时**报错；同时 `Options::new` 在无 `zstd` 构建里默认空表（一律不压缩），
+  否则默认参数连库都打不开。
+- 顺带修掉 `metrics` 测试未按特性门控（`--no-default-features` 下 2 个用例必红）。
+
+### 5.2 C ABI 补齐三个出口
+
+| 符号 | 输出 | Go |
+|---|---|---|
+| `ebony_compact_range` | `{"schema":1,"input_files":N}` | `CompactRange(lo, hi) (uint64, error)` |
+| `ebony_recount_vlog` | `{"schema":1,"deviation_bytes":N,"segments":[…]}` | `VlogRecounts() ([]VlogRecount, error)` |
+| `ebony_metrics_prometheus` | Prometheus 文本（非 JSON） | `MetricsPrometheus() (string, error)` |
+
+只加符号、不动老签名（ABI 兼容，`ebony_abi_version()` 仍为 1）。头文件、C 冒烟、
+Rust capi 单测、Go 一致性测试、`docs/user/multilang.md` §3.7 同步。
+
+### 5.3 验收
+
+- `cargo test -p ebony --features fault-inject`：362 单测 + 11 个集成套件全绿；
+  `--no-default-features` 361/359 全绿；`--no-default-features --features metrics` 全绿。
+- `check-module-deps.sh`、`fmt --check`、`clippy --all-targets` 干净。
+- `test-bindings.sh`：Rust/C(ASAN)/Python/Go/Java 全部通过（C 冒烟新增 4 处断言，
+  Go 新增 `TestCompactRangeRecountAndMetrics`，实测 7 个输入文件参与压缩）。
+- 顺手修掉 Go `TestOverheadReport` 里一条在本机永远为红的断言（`batch > single`：
+  4KB 值时批量写稳定慢 2–3%，基线提交同样复现），改为 10% 噪声带，守"无病态退化"。
+
+### 5.4 遗留
+
+- `mmap_advice` 未进 C ABI：默认值已是本机最优（S3 结论），多语言无需调这个专家开关；
+  将来要暴露只需加一个 `EBONY_OPT_*` 枚举值（不破 ABI）。
 
 ## 6. S5：规模化（大库才显现）
 
@@ -290,3 +321,4 @@ S6（设计）与 S1~S5 并行，评审通过后另开迭代实现。
 | 2026-12-19 | S1 收尾：回写实测（目标未达成，根因改写），新增 §2.6 遗留项 |
 | 2026-12-19 | S2 收尾：四点改动保留；实测目标 380k 未达成、分配假设被推翻，读路径目标移入 §4 重估 |
 | 2026-12-19 | S3 收尾：落地 `mmap_advice` 开关（默认不变）；实测读放大 −79% 但吞吐 −67%，原验收方向证否，`readrandom` 380k 目标关闭 |
+| 2026-12-19 | S4 收尾：zstd 缺 feature 改为 `Err` + 打开时拒绝；C ABI 补 `compact_range`/`recount_vlog`/`metrics_prometheus` 与 Go、头文件、文档同步；全部绑定门禁通过 |

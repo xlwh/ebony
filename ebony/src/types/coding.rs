@@ -32,6 +32,11 @@ pub enum DecodeError {
     LengthMismatch { declared: u64, actual: u64 },
     /// 解压失败（压缩块损坏，或解压后长度与 `uncompressed_len` 不符）。
     DecompressFailed { expected_len: u64 },
+    /// 读到压缩块，但本二进制没有编入该压缩方式的解码器（未启用 `zstd` 特性）。
+    ///
+    /// 与 `DecompressFailed` 分开：这不是数据损坏，是构建裁剪导致的"不认识"，
+    /// 换一个带解码器的二进制就能读。
+    CompressionUnavailable { compression: u8 },
 }
 
 impl fmt::Display for DecodeError {
@@ -54,6 +59,12 @@ impl fmt::Display for DecodeError {
             }
             DecodeError::DecompressFailed { expected_len } => {
                 write!(f, "解压失败（期望 {expected_len} 字节）")
+            }
+            DecodeError::CompressionUnavailable { compression } => {
+                write!(
+                    f,
+                    "压缩方式 {compression} 未编入本二进制（未启用 `zstd` 特性）"
+                )
             }
         }
     }

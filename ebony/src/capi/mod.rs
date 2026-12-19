@@ -2156,6 +2156,140 @@ pub unsafe extern "C" fn ebony_drop_prefix(
 }
 
 // ---------------------------------------------------------------------------
+// 手动压缩 / vLog 计量重算 / Prometheus 文本（S4）
+// ---------------------------------------------------------------------------
+
+/// 强制压缩 `[lo, hi)` 区间（JSON）。
+///
+/// 语义与 Rust 侧 [`crate::db::DB::compact_range`] 一致：该区间涉及的文件逐层下压一级，
+/// **不改变可见性**；返回 `{"schema":1,"input_files":N}`，`N` 是参与压缩的输入文件数
+/// （区间写反时 `N = 0`，仍是成功）。
+///
+/// 与 `ebony_drop_range` 的区别：它只搬数据，不删数据。
+///
+/// # Safety
+///
+/// 同 [`ebony_drop_range`]。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_compact_range(
+    db: *mut EbonyDb,
+    lo: *const u8,
+    lo_len: usize,
+    hi: *const u8,
+    hi_len: usize,
+    out_json: *mut *mut u8,
+    out_len: *mut usize,
+    err: *mut EbonyError,
+) -> c_int {
+    let r = guard(err, || {
+        let lo = byte_slice(lo, lo_len, "lo")?;
+        let hi = byte_slice(hi, hi_len, "hi")?;
+        // SAFETY: 调用方契约保证 `db` 有效（null 会被拒绝）。
+        let h = unsafe { db_ref(db)? };
+        let input_files = h.db.compact_range(lo, hi)?;
+        let json = format!("{{\"schema\":1,\"input_files\":{input_files}}}");
+        let (p, len) = into_raw_bytes(json.into_bytes());
+        // SAFETY: 调用方契约保证出参可写。
+        unsafe {
+            *out_json = p;
+            *out_len = len;
+        }
+        Ok(())
+    });
+    match r {
+        Ok(()) => 0,
+        Err(c) => c,
+    }
+}
+
+/// 逐段重算 vLog 存活字节（JSON，只读扫描 + 可修正计量）。
+///
+/// 返回 `{"schema":1,"deviation_bytes":N,"segments":[{"seg_id":1,
+/// "recorded_live":N,"exact_live":N}, …]}`：`recorded_live` 是增量计量的记录值，
+/// `exact_live` 是逐条扫描 + `current_ref` 判定得到的权威值，`deviation_bytes`
+/// 是所有段的绝对偏差之和（健康库应长期为 0）。
+///
+/// 崩溃恢复后计量被标记不可信时，本调用会以权威值覆盖记录值，并清掉标记。
+///
+/// # Safety
+///
+/// 同 [`ebony_stats`]。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_recount_vlog(
+    db: *mut EbonyDb,
+    out_json: *mut *mut u8,
+    out_len: *mut usize,
+    err: *mut EbonyError,
+) -> c_int {
+    let r = guard(err, || {
+        // SAFETY: 调用方契约保证 `db` 有效（null 会被拒绝）。
+        let h = unsafe { db_ref(db)? };
+        let segs = h.db.recount_vlog()?;
+        let deviation: u64 = segs
+            .iter()
+            .map(|s| s.recorded_live.abs_diff(s.exact_live))
+            .sum();
+        let mut json = format!("{{\"schema\":1,\"deviation_bytes\":{deviation},\"segments\":[");
+        for (i, s) in segs.iter().enumerate() {
+            if i > 0 {
+                json.push(',');
+            }
+            json.push_str(&format!(
+                "{{\"seg_id\":{},\"recorded_live\":{},\"exact_live\":{}}}",
+                s.seg_id, s.recorded_live, s.exact_live
+            ));
+        }
+        json.push_str("]}");
+        let (p, len) = into_raw_bytes(json.into_bytes());
+        // SAFETY: 调用方契约保证出参可写。
+        unsafe {
+            *out_json = p;
+            *out_len = len;
+        }
+        Ok(())
+    });
+    match r {
+        Ok(()) => 0,
+        Err(c) => c,
+    }
+}
+
+/// 以 Prometheus 文本曝光格式返回全部计数器（**不是** JSON，是 `text/plain`）。
+///
+/// 内容与 Rust 侧 [`crate::db::DB::metrics`] 的 `render_prometheus()` 完全相同
+/// （`ebony_stats` 里的 `metrics` 段就是解析它生成的，两处不会漂移）。
+/// 直接喂给 node_exporter 的 textfile collector 或任意 pull 型抓取器即可。
+///
+/// # Safety
+///
+/// 同 [`ebony_stats`]：`out_text`/`out_len` 必须可写，返回的缓冲区由
+/// `ebony_bytes_free` 归还。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_metrics_prometheus(
+    db: *mut EbonyDb,
+    out_text: *mut *mut u8,
+    out_len: *mut usize,
+    err: *mut EbonyError,
+) -> c_int {
+    let r = guard(err, || {
+        // SAFETY: 调用方契约保证 `db` 有效（null 会被拒绝）。
+        let h = unsafe { db_ref(db)? };
+        let text = h.db.metrics().render_prometheus();
+        let (p, len) = into_raw_bytes(text.into_bytes());
+        // SAFETY: 调用方契约保证出参可写。
+        unsafe {
+            *out_text = p;
+            *out_len = len;
+        }
+        Ok(())
+    });
+    match r {
+        Ok(()) => 0,
+        Err(c) => c,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 备份 / 恢复（M2，DD-106）
 // ---------------------------------------------------------------------------
 
@@ -2975,6 +3109,114 @@ mod tests {
             ebony_bytes_free(ptr::null_mut(), 0);
             ebony_db_free(db, &mut err);
             ebony_options_free(o);
+            ebony_error_free(&mut err);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compact_range_recount_and_prometheus() {
+        let dir = std::env::temp_dir().join(format!("ebony-capi-s4-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut err = EbonyError {
+            code: 0,
+            message: ptr::null_mut(),
+        };
+        let raw = dir.to_string_lossy().into_owned().into_bytes();
+        // SAFETY: 指针均来自本模块分配函数 / 栈上有效数据，按契约成对使用。
+        unsafe {
+            let db = ebony_db_open(raw.as_ptr(), raw.len(), 1, 0, &mut err);
+            assert!(!db.is_null(), "打开失败，code={}", err.code);
+            for i in 0u32..200 {
+                let k = format!("k{i:04}");
+                let v = vec![b'v'; 512];
+                assert_eq!(
+                    ebony_put(db, k.as_ptr(), k.len(), v.as_ptr(), v.len(), &mut err),
+                    0
+                );
+            }
+
+            // 手动压缩：只搬不删，返回参与压缩的文件数（可能为 0，取决于层内是否有文件）。
+            let (lo, hi) = (&b"k0000"[..], &b"k9999"[..]);
+            let mut pre_out: *mut u8 = ptr::null_mut();
+            let mut pre_len = 0usize;
+            let mut pre_found: c_int = -1;
+            let pre_k = b"k0100";
+            assert_eq!(
+                ebony_get(
+                    db,
+                    pre_k.as_ptr(),
+                    pre_k.len(),
+                    &mut pre_out,
+                    &mut pre_len,
+                    &mut pre_found,
+                    &mut err
+                ),
+                0
+            );
+            assert_eq!(pre_found, 1, "压缩前就该能读到（out_found=1 表示命中）");
+            ebony_bytes_free(pre_out, pre_len);
+            let mut json: *mut u8 = ptr::null_mut();
+            let mut len = 0usize;
+            assert_eq!(
+                ebony_compact_range(
+                    db,
+                    lo.as_ptr(),
+                    lo.len(),
+                    hi.as_ptr(),
+                    hi.len(),
+                    &mut json,
+                    &mut len,
+                    &mut err
+                ),
+                0
+            );
+            let s = String::from_utf8_lossy(std::slice::from_raw_parts(json, len)).into_owned();
+            ebony_bytes_free(json, len);
+            assert!(s.starts_with("{\"schema\":1,\"input_files\":"), "{s}");
+
+            // 数据没被删：压缩后仍可读。
+            let mut out: *mut u8 = ptr::null_mut();
+            let mut olen = 0usize;
+            let mut found: c_int = -1;
+            let k = b"k0100";
+            assert_eq!(
+                ebony_get(
+                    db,
+                    k.as_ptr(),
+                    k.len(),
+                    &mut out,
+                    &mut olen,
+                    &mut found,
+                    &mut err
+                ),
+                0
+            );
+            assert_eq!(found, 1, "压缩后 k0100 必须还在（out_found=1 表示命中）");
+            assert_eq!(olen, 512);
+            ebony_bytes_free(out, olen);
+
+            // 计量重算：活跃段不参与，偏差应为 0。
+            let mut rj: *mut u8 = ptr::null_mut();
+            let mut rlen = 0usize;
+            assert_eq!(ebony_recount_vlog(db, &mut rj, &mut rlen, &mut err), 0);
+            let rs = String::from_utf8_lossy(std::slice::from_raw_parts(rj, rlen)).into_owned();
+            ebony_bytes_free(rj, rlen);
+            assert!(rs.contains("\"deviation_bytes\":0"), "{rs}");
+
+            // Prometheus 文本：不是 JSON，含已知指标名与 HELP/TYPE 行。
+            let mut tp: *mut u8 = ptr::null_mut();
+            let mut tlen = 0usize;
+            assert_eq!(
+                ebony_metrics_prometheus(db, &mut tp, &mut tlen, &mut err),
+                0
+            );
+            let text = String::from_utf8_lossy(std::slice::from_raw_parts(tp, tlen)).into_owned();
+            ebony_bytes_free(tp, tlen);
+            assert!(text.contains("# TYPE ebony_puts_total counter"), "{text}");
+            assert!(!text.starts_with('{'), "Prometheus 输出不应是 JSON：{text}");
+
+            ebony_db_free(db, &mut err);
             ebony_error_free(&mut err);
         }
         let _ = std::fs::remove_dir_all(&dir);

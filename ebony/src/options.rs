@@ -179,6 +179,26 @@ pub fn validate(o: &Options) -> Result<(), OptionsError> {
             });
         }
     }
+    // 11b：没有编入 zstd 编码器时，提前拒绝要求压缩的配置
+    //
+    // 默认值在无 `zstd` 构建里已经是空表（见 `Options::new`），所以这里只拦
+    // "用户显式配了压缩"的情况；放在打开时失败，避免跑到深层 compaction 才报错。
+    if !cfg!(feature = "zstd") {
+        if let Some((level, lvl)) = o
+            .level_compression
+            .iter()
+            .enumerate()
+            .find(|(_, lvl)| **lvl > 0)
+        {
+            return Err(OptionsError::Invalid {
+                field: "level_compression",
+                reason: format!(
+                    "本二进制未启用 `zstd` 特性，无法在第 {level} 层使用级别 {lvl}；\
+                     请全部设为 0 或换用带 `zstd` 的构建"
+                ),
+            });
+        }
+    }
     // 12（新增）：按层 bloom 位数
     for (level, bits) in o.level_bloom_bits.iter().enumerate() {
         if *bits == 0 || *bits > 24 {
@@ -432,6 +452,34 @@ mod tests {
     #[test]
     fn default_options_pass_validation() {
         assert!(validate(&Options::new("/tmp/x")).is_ok());
+    }
+
+    /// 无 `zstd` 构建：默认不要求压缩（否则默认参数连库都打不开），
+    /// 但显式配了压缩级别必须在打开时就被拒绝。
+    #[cfg(not(feature = "zstd"))]
+    #[test]
+    fn compression_rejected_without_zstd_feature() {
+        let o = Options::new("/tmp/x");
+        assert!(
+            o.level_compression.iter().all(|lvl| *lvl == 0),
+            "无 zstd 构建的默认值不能带压缩级别：{:?}",
+            o.level_compression
+        );
+        assert!(validate(&o).is_ok());
+
+        let mut bad = Options::new("/tmp/x");
+        bad.level_compression = vec![0, 3];
+        let e = validate(&bad).unwrap_err();
+        assert!(
+            matches!(
+                e,
+                OptionsError::Invalid {
+                    field: "level_compression",
+                    ..
+                }
+            ),
+            "应提前拒绝而不是等 compaction 报错：{e}"
+        );
     }
 
     #[test]

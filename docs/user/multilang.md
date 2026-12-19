@@ -255,6 +255,44 @@ ebony_drop_prefix(db, (const uint8_t*)"cache:", 6, &json, &n, &err);
 
 Go 同义：`db.DropRange(lo, hi)` / `db.DropPrefix(prefix)`，返回 `DropReport`。
 
+### 3.7 手动压缩、vLog 计量重算、Prometheus 文本（S4 新增）
+
+三个出口此前只有 Rust API，C/Go 无法调用，现已补齐（纯新增符号，ABI 兼容）：
+
+```c
+uint8_t *json; size_t n;
+
+/* 只搬不删：把区间涉及的文件逐层下压一级，返回参与压缩的输入文件数 */
+ebony_compact_range(db, (const uint8_t*)"a", 1, (const uint8_t*)"z", 1, &json, &n, &err);
+ebony_bytes_free(json, n);   /* {"schema":1,"input_files":7} */
+
+/* 逐段重算 vLog 存活字节：健康库 deviation_bytes 为 0 */
+ebony_recount_vlog(db, &json, &n, &err);
+ebony_bytes_free(json, n);
+/* {"schema":1,"deviation_bytes":0,
+     "segments":[{"seg_id":1,"recorded_live":..,"exact_live":..}, ...]} */
+
+/* Prometheus 文本曝光格式（**不是 JSON**），直接写 textfile collector */
+ebony_metrics_prometheus(db, &json, &n, &err);
+ebony_bytes_free(json, n);
+```
+
+- `ebony_compact_range` 与 `ebony_drop_range` 的区别是**不删数据**：前者只为把区间
+  压到深层、顺手丢掉过期版本与墓碑；不受 stall 水位影响，但仍受限速；只读库返回
+  `EBONY_ERR_READ_ONLY`；区间写反返回成功且 `input_files = 0`。
+- `ebony_recount_vlog` 的活跃段不出现在结果里（它不是 GC 候选）；崩溃恢复后计量
+  被标记不可信时，本调用会以权威值修正记录值。
+- `ebony_metrics_prometheus` 与 Rust 侧 `db.metrics().render_prometheus()` 逐字相同，
+  `ebony_stats` 的 `"metrics"` 段就是解析它生成的，两处不会漂移。
+
+Go 同义：
+
+```go
+n, err := db.CompactRange([]byte("a"), []byte("z")) // 参与压缩的输入文件数
+segs, err := db.VlogRecounts()                      // []VlogRecount{SegID, RecordedLive, ExactLive}
+text, err := db.MetricsPrometheus()                 // 指标文本
+```
+
 **逐条 TTL**（DD-095）：`now >= 写入时刻 + ttl` 之后，`get` / `multi_get` / `scan` /
 游标一律视为不存在，并在 compaction 中物理回收：
 

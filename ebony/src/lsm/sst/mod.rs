@@ -16,6 +16,7 @@ pub use reader::{SstReader, SstValue};
 pub use writer::SstWriter;
 
 use crate::io::IoError;
+use crate::types::sst_block::BlockEncodeError;
 use crate::types::version_edit::FileMeta;
 use crate::types::DecodeError;
 
@@ -29,6 +30,8 @@ pub enum SstError {
     NotFound,
     /// 结构性损坏（无法用 `DecodeError` 表达，如 footer 位置不对）。
     Corrupt(String),
+    /// 封块失败（压缩方式未知，或本二进制没编入对应编码器）。
+    Encode(BlockEncodeError),
 }
 
 impl std::fmt::Display for SstError {
@@ -38,6 +41,7 @@ impl std::fmt::Display for SstError {
             SstError::Decode(e) => write!(f, "sst 格式错误: {e}"),
             SstError::NotFound => write!(f, "sst 文件不存在"),
             SstError::Corrupt(m) => write!(f, "sst 损坏: {m}"),
+            SstError::Encode(e) => write!(f, "sst 封块失败: {e}"),
         }
     }
 }
@@ -57,6 +61,12 @@ impl From<IoError> for SstError {
 impl From<DecodeError> for SstError {
     fn from(e: DecodeError) -> Self {
         SstError::Decode(e)
+    }
+}
+
+impl From<BlockEncodeError> for SstError {
+    fn from(e: BlockEncodeError) -> Self {
+        SstError::Encode(e)
     }
 }
 

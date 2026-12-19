@@ -306,7 +306,7 @@ impl MetricsSnapshot {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "metrics"))]
 mod tests {
     use super::*;
 

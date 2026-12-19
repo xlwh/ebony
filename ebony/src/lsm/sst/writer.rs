@@ -277,7 +277,7 @@ impl<'a> SstWriter<'a> {
             &mut self.data,
             BlockBuilder::with_capacity(self.opts.block_bytes),
         );
-        let bytes = block.finish_with(self.opts.compression, self.opts.compression_level);
+        let bytes = block.finish_with(self.opts.compression, self.opts.compression_level)?;
         let handle = self.write_block(bytes, "data")?;
         let key = std::mem::take(&mut self.block_last_key);
         self.index.add(&key, handle);

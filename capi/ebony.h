@@ -11,6 +11,8 @@
  *    具体对应关系：
  *      - ebony_get / ebony_multi_get 返回的 value  -> ebony_bytes_free
  *      - ebony_stats / ebony_verify / ebony_vlog_gc 的 JSON -> ebony_bytes_free
+ *      - ebony_compact_range / ebony_recount_vlog 的 JSON、
+ *        ebony_metrics_prometheus 的文本          -> ebony_bytes_free
  *      - ebony_cursor_next_n 返回的数组            -> ebony_kv_array_free
  *      - ebony_error_t.message                     -> ebony_error_free
  *      - ebony_options_t / ebony_snapshot_t        -> ebony_options_free /
@@ -504,6 +506,41 @@ int32_t ebony_drop_range(ebony_db_t *db, const uint8_t *lo, size_t lo_len,
 
 int32_t ebony_drop_prefix(ebony_db_t *db, const uint8_t *prefix, size_t prefix_len,
                           uint8_t **out_json, size_t *out_len, ebony_error_t *err);
+
+/* ------------------------------------------------------------------ */
+/* 手动压缩 / vLog 计量重算 / Prometheus 文本（S4 补齐）                 */
+/* ------------------------------------------------------------------ */
+
+/*
+ * ebony_compact_range：强制压缩 [lo, hi) 区间涉及的文件，逐层下压一级。
+ *   **只搬数据不删数据**（要真删用 ebony_drop_range）；不改变可见性，
+ *   不受 stall 水位影响但仍受限速。返回 JSON：
+ *     {"schema":1,"input_files":N}
+ *   N = 参与压缩的输入文件数；区间写反（lo >= hi）返回成功且 N = 0。
+ *   只读库返回 EBONY_ERR_READ_ONLY。输出用 ebony_bytes_free 归还。
+ *
+ * ebony_recount_vlog：逐段扫描 vLog，用当前 SST 里的引用判定存活字节，
+ *   与增量计量比对。崩溃恢复后计量被标记不可信时会以权威值修正。返回 JSON：
+ *     {"schema":1,"deviation_bytes":N,
+ *      "segments":[{"seg_id":1,"recorded_live":N,"exact_live":N}, ...]}
+ *   健康库的 deviation_bytes 应长期为 0（非 0 会累加到
+ *   ebony_vlog_live_error_bytes 指标上）。活跃段不在结果里（GC 候选口径）。
+ *
+ * ebony_metrics_prometheus：返回全部计数器的 Prometheus 文本曝光格式
+ *   （**不是 JSON**，content-type 相当于 text/plain; version=0.0.4）。
+ *   与 Rust 侧 db.metrics().render_prometheus() 逐字相同；ebony_stats 里的
+ *   "metrics" 段就是解析这份输出生成的，两处不会漂移。
+ *   输出同样由 Rust 分配，用 ebony_bytes_free 归还。
+ */
+int32_t ebony_compact_range(ebony_db_t *db, const uint8_t *lo, size_t lo_len,
+                            const uint8_t *hi, size_t hi_len, uint8_t **out_json,
+                            size_t *out_len, ebony_error_t *err);
+
+int32_t ebony_recount_vlog(ebony_db_t *db, uint8_t **out_json, size_t *out_len,
+                           ebony_error_t *err);
+
+int32_t ebony_metrics_prometheus(ebony_db_t *db, uint8_t **out_text,
+                                 size_t *out_len, ebony_error_t *err);
 
 /* ------------------------------------------------------------------ */
 /* 自增序列（M4，DD-109）                                              */

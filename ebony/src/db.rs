@@ -375,6 +375,10 @@ pub struct Options {
     /// 后台 IO 带宽上限（字节/秒）；0 = 关闭限速（08 篇 §6）。
     pub io_rate_limit_bytes_per_sec: u64,
     /// 每层的 zstd 级别（下标 = 层号，0 = 不压缩）。缺省 L0/L1 不压、L2+ 用 3。
+    ///
+    /// **未启用 `zstd` 特性**的构建默认是空表（一律不压缩）；此时给任何一层配 > 0
+    /// 的级别会被 [`crate::options::validate`] 直接拒绝，而不是等到 compaction
+    /// 建块时才失败。
     pub level_compression: Vec<i32>,
     /// 每层的 bloom 位数（空 = 全部沿用 `bloom_bits_per_key`）。
     pub level_bloom_bits: Vec<u8>,
@@ -488,8 +492,15 @@ impl Options {
             vlog_gc_threshold: 0.20,
             vlog_gc_min_bytes: 512 * 1024 * 1024,
             io_rate_limit_bytes_per_sec: 256 * 1024 * 1024,
-            // 09 篇：flush 层不压（延迟敏感），深层压（空间敏感）
-            level_compression: vec![0, 0, 3, 3, 3, 3, 3, 3],
+            // 09 篇：flush 层不压（延迟敏感），深层压（空间敏感）。
+            // 未启用 `zstd` 特性的构建没有编码器，默认回退为"一律不压缩"（空表），
+            // 由 `Options::validate` 拒绝显式配置的 zstd 级别 —— 而不是拖到深层
+            // compaction 时才在建块处失败。
+            level_compression: if cfg!(feature = "zstd") {
+                vec![0, 0, 3, 3, 3, 3, 3, 3]
+            } else {
+                Vec::new()
+            },
             level_bloom_bits: Vec::new(),
             read_only: false,
             in_memory: false,

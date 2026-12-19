@@ -375,6 +375,72 @@ func TestTTLAndRangeDelete(t *testing.T) {
 	}
 }
 
+// 手动压缩 / vLog 计量重算 / Prometheus 文本（S4 新增的三个 C ABI 出口）。
+func TestCompactRangeRecountAndMetrics(t *testing.T) {
+	db, err := Open(t.TempDir(), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}()
+
+	val := repeatByte('v', 512)
+	for i := 0; i < 200; i++ {
+		k := []byte(fmt.Sprintf("k%04d", i))
+		if err := db.Put(k, val); err != nil {
+			t.Fatalf("Put %s: %v", k, err)
+		}
+	}
+
+	// 手动压缩只搬不删：压缩后数据必须全部可读。
+	n, err := db.CompactRange([]byte("k0000"), []byte("k9999"))
+	if err != nil {
+		t.Fatalf("CompactRange: %v", err)
+	}
+	t.Logf("CompactRange 参与压缩的输入文件数 = %d", n)
+	for i := 0; i < 200; i++ {
+		k := []byte(fmt.Sprintf("k%04d", i))
+		v, found, err := db.Get(k)
+		if err != nil || !found {
+			t.Fatalf("压缩后 %s 应仍可读：found=%v err=%v", k, found, err)
+		}
+		if !bytes.Equal(v, val) {
+			t.Fatalf("压缩后 %s 的值被改了", k)
+		}
+	}
+
+	// 区间写反 = 空操作，且不删数据。
+	if n, err := db.CompactRange([]byte("k9999"), []byte("k0000")); err != nil || n != 0 {
+		t.Fatalf("写反的区间应当是 0 个文件且无错：n=%d err=%v", n, err)
+	}
+
+	// 计量重算：活跃段不在结果里，健康库偏差为 0。
+	segs, err := db.VlogRecounts()
+	if err != nil {
+		t.Fatalf("VlogRecounts: %v", err)
+	}
+	for _, s := range segs {
+		if s.RecordedLive != s.ExactLive {
+			t.Fatalf("段 %d 计量偏差：recorded=%d exact=%d", s.SegID, s.RecordedLive, s.ExactLive)
+		}
+	}
+
+	// Prometheus 文本：必须是指标文本而不是 JSON。
+	text, err := db.MetricsPrometheus()
+	if err != nil {
+		t.Fatalf("MetricsPrometheus: %v", err)
+	}
+	if !strings.Contains(text, "# TYPE ebony_puts_total counter") {
+		t.Fatalf("Prometheus 文本缺少 ebony_puts_total：%.200s", text)
+	}
+	if strings.HasPrefix(strings.TrimSpace(text), "{") {
+		t.Fatalf("Prometheus 输出不应是 JSON：%.200s", text)
+	}
+}
+
 // 备份 / 恢复（M2）：目录式与流式都必须是"恢复出来逐键一致"。
 func TestBackupAndRestore(t *testing.T) {
 	root := t.TempDir()

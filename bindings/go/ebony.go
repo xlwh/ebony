@@ -1035,6 +1035,130 @@ func (d *DB) VlogGC() (map[string]any, error) {
 	return decodeJSONMap(raw)
 }
 
+// CompactRange 强制压缩 [lo, hi)：区间涉及的文件逐层下压一级，返回参与压缩的
+// 输入文件数。
+//
+// 语义与 DropRange 相反 —— 它**只搬数据不删数据**，也不改变可见性；用途是把
+// 区间数据压到深层、顺手丢掉过期版本与墓碑。不受 stall 水位影响，但仍受限速。
+// 区间写反（lo >= hi）返回 0 且无错误。
+func (d *DB) CompactRange(lo, hi []byte) (uint64, error) {
+	if err := d.check(); err != nil {
+		return 0, err
+	}
+	eb := newErrBuf()
+	defer eb.free()
+	lp, lfree := cBytesPtr(lo)
+	defer lfree()
+	hp, hfree := cBytesPtr(hi)
+	defer hfree()
+	var p *C.uint8_t
+	var n C.size_t
+	if err := eb.take(int32(C.ebony_compact_range(d.ptr, lp, C.size_t(len(lo)), hp,
+		C.size_t(len(hi)), &p, &n, eb.c))); err != nil {
+		return 0, err
+	}
+	raw, err := takeJSON(p, n)
+	if err != nil {
+		return 0, err
+	}
+	m, err := decodeJSONMap(raw)
+	if err != nil {
+		return 0, err
+	}
+	v, ok := m["input_files"].(json.Number)
+	if !ok {
+		return 0, nil
+	}
+	got, err := v.Int64()
+	if err != nil || got < 0 {
+		return 0, nil
+	}
+	return uint64(got), nil
+}
+
+// VlogRecount 是 VlogRecounts 的单段结果。
+type VlogRecount struct {
+	SegID        uint32
+	RecordedLive uint64 // 增量计量的记录值
+	ExactLive    uint64 // 逐条扫描 + 引用判定的权威值
+}
+
+// VlogRecounts 逐段重算 vLog 存活字节，返回每段的记录值与权威值。
+//
+// 用于核对增量计量：健康库两列应相等（偏差会累加到
+// ebony_vlog_live_error_bytes）。崩溃恢复后计量被标记不可信时，本调用会以
+// 权威值修正记录值。活跃段不出现在结果里（它不是 GC 候选）。
+func (d *DB) VlogRecounts() ([]VlogRecount, error) {
+	if err := d.check(); err != nil {
+		return nil, err
+	}
+	eb := newErrBuf()
+	defer eb.free()
+	var p *C.uint8_t
+	var n C.size_t
+	if err := eb.take(int32(C.ebony_recount_vlog(d.ptr, &p, &n, eb.c))); err != nil {
+		return nil, err
+	}
+	raw, err := takeJSON(p, n)
+	if err != nil {
+		return nil, err
+	}
+	m, err := decodeJSONMap(raw)
+	if err != nil {
+		return nil, err
+	}
+	list, ok := m["segments"].([]any)
+	if !ok {
+		return nil, nil
+	}
+	out := make([]VlogRecount, 0, len(list))
+	for _, item := range list {
+		seg, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		num := func(k string) uint64 {
+			v, ok := seg[k].(json.Number)
+			if !ok {
+				return 0
+			}
+			x, err := v.Int64()
+			if err != nil || x < 0 {
+				return 0
+			}
+			return uint64(x)
+		}
+		out = append(out, VlogRecount{
+			SegID:        uint32(num("seg_id")),
+			RecordedLive: num("recorded_live"),
+			ExactLive:    num("exact_live"),
+		})
+	}
+	return out, nil
+}
+
+// MetricsPrometheus 以 Prometheus 文本曝光格式返回全部计数器。
+//
+// 与 Rust 侧 db.metrics().render_prometheus() 逐字相同（Stats 里的 "metrics"
+// 段就是解析这份文本生成的）。可直接写入 textfile collector 的 .prom 文件。
+func (d *DB) MetricsPrometheus() (string, error) {
+	if err := d.check(); err != nil {
+		return "", err
+	}
+	eb := newErrBuf()
+	defer eb.free()
+	var p *C.uint8_t
+	var n C.size_t
+	if err := eb.take(int32(C.ebony_metrics_prometheus(d.ptr, &p, &n, eb.c))); err != nil {
+		return "", err
+	}
+	defer C.ebony_bytes_free(p, n)
+	if p == nil || n == 0 {
+		return "", nil
+	}
+	return string(C.GoBytes(unsafe.Pointer(p), C.int(n))), nil
+}
+
 // ---------------------------------------------------------------- 范围删除
 
 // DropReport 是 DropRange / DropPrefix 的返回统计（DD-096）。

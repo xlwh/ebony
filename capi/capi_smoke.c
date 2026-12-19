@@ -200,6 +200,41 @@ static void test_options_stats_and_verify(const char *base) {
     ebony_error_free(&err);
     err.code = 0;
 
+    /* 手动压缩：只搬不删；区间写反 = 空操作（input_files 0）。 */
+    json = NULL;
+    jlen = 0;
+    CHECK(ebony_compact_range(db, (const uint8_t *)"a", 1, (const uint8_t *)"z", 1,
+                              &json, &jlen, &err) == 0,
+          "compact_range");
+    report("compact_range", &err);
+    CHECK(json && json_has(json, jlen, "\"input_files\""), "compact_range JSON 字段");
+    ebony_bytes_free(json, jlen);
+
+    json = NULL;
+    jlen = 0;
+    CHECK(ebony_compact_range(db, (const uint8_t *)"z", 1, (const uint8_t *)"a", 1,
+                              &json, &jlen, &err) == 0,
+          "compact_range 写反应成功");
+    CHECK(json && json_has(json, jlen, "\"input_files\":0"), "写反应返回 0 个文件");
+    ebony_bytes_free(json, jlen);
+
+    /* vLog 计量重算：健康库偏差应为 0。 */
+    json = NULL;
+    jlen = 0;
+    CHECK(ebony_recount_vlog(db, &json, &jlen, &err) == 0, "recount_vlog");
+    report("recount_vlog", &err);
+    CHECK(json && json_has(json, jlen, "\"deviation_bytes\""), "recount_vlog JSON 字段");
+    ebony_bytes_free(json, jlen);
+
+    /* Prometheus 文本：不是 JSON，但要含已知指标名。 */
+    json = NULL;
+    jlen = 0;
+    CHECK(ebony_metrics_prometheus(db, &json, &jlen, &err) == 0, "metrics_prometheus");
+    report("metrics_prometheus", &err);
+    CHECK(json && json_has(json, jlen, "ebony_puts_total"),
+          "metrics_prometheus 应含 ebony_puts_total");
+    ebony_bytes_free(json, jlen);
+
     ebony_db_free(db, &err);
     report("opts db_free", &err);
 }

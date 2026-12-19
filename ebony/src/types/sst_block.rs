@@ -32,6 +32,7 @@
 
 use crate::types::coding::{crc32c, get_u16, get_u32, get_u8, put_u16, take, DecodeError};
 use crate::types::value_ref::{RefKind, ValueRef, VALUE_REF_SIZE};
+use std::fmt;
 
 /// restart 间隔。
 pub const RESTART_INTERVAL: usize = 16;
@@ -52,6 +53,34 @@ pub const BLOCK_TYPE_META: u8 = 3;
 pub const COMPRESSION_NONE: u8 = 0;
 /// zstd（P4）。
 pub const COMPRESSION_ZSTD: u8 = 1;
+
+/// 封块失败（不 panic：交给调用方转成 `SstError`，flush/compaction 正常报错）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockEncodeError {
+    /// trailer 里写了未知的压缩 tag（只可能是上层传错值）。
+    UnknownCompression(u8),
+    /// 该压缩方式在本二进制里没有编入编码器（`zstd` 特性未开启）。
+    ///
+    /// `Options::validate` 会提前拒绝这种配置，这里是兜底：
+    /// 万一绕过校验，也只会返回错误而不是在 compaction 线程里 panic。
+    CompressionUnavailable(u8),
+    /// 编码器自己报错（如 zstd 内存不足）。
+    CompressionFailed(u8),
+}
+
+impl fmt::Display for BlockEncodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BlockEncodeError::UnknownCompression(tag) => write!(f, "未知压缩方式: {tag}"),
+            BlockEncodeError::CompressionUnavailable(tag) => {
+                write!(f, "压缩方式 {tag} 未编入本二进制（未启用 `zstd` 特性）")
+            }
+            BlockEncodeError::CompressionFailed(tag) => write!(f, "压缩方式 {tag} 编码失败"),
+        }
+    }
+}
+
+impl std::error::Error for BlockEncodeError {}
 
 /// 一条 data block entry 的解码结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,46 +247,63 @@ impl BlockBuilder {
         self.entries += 1;
     }
 
-    /// 封块（不压缩）。
+    /// 封块（不压缩）。`COMPRESSION_NONE` 不需要编码器，因此不会失败。
     pub fn finish(self) -> Vec<u8> {
-        self.finish_with(COMPRESSION_NONE, 0)
+        let (raw, n_restarts, uncompressed_len) = self.into_payload();
+        seal(raw, n_restarts, uncompressed_len, COMPRESSION_NONE)
     }
 
     /// 封块并指定压缩方式与级别。
     ///
     /// `compression` 见 [`COMPRESSION_NONE`] / [`COMPRESSION_ZSTD`]；`level` 只在
     /// zstd 时生效（09 篇：flush 层不压，深层用 3~7）。
-    pub fn finish_with(self, compression: u8, level: i32) -> Vec<u8> {
+    ///
+    /// 与旧版不同，这里不再 panic：未知 tag 或本二进制没有 zstd 编码器都返回
+    /// [`BlockEncodeError`]，由调用方转成 `SstError`（flush/compaction 报错而不是
+    /// 在后台线程里崩溃）。
+    pub fn finish_with(self, compression: u8, level: i32) -> Result<Vec<u8>, BlockEncodeError> {
+        let (raw, n_restarts, uncompressed_len) = self.into_payload();
+        let payload = match compression {
+            COMPRESSION_NONE => raw,
+            COMPRESSION_ZSTD => compress_block(&raw, level)?,
+            other => return Err(BlockEncodeError::UnknownCompression(other)),
+        };
+        Ok(seal(payload, n_restarts, uncompressed_len, compression))
+    }
+
+    /// 取出 `entries + restart 表` 的连续字节，以及封块需要的两个长度。
+    fn into_payload(self) -> (Vec<u8>, usize, usize) {
         let mut raw = self.buf;
         for off in &self.restarts {
             raw.extend_from_slice(&off.to_le_bytes());
         }
         let uncompressed_len = raw.len();
-        let payload = match compression {
-            COMPRESSION_NONE => raw,
-            COMPRESSION_ZSTD => compress_block(&raw, level),
-            other => panic!("未知压缩方式: {other}"),
-        };
-        let mut out = payload;
-        out.extend_from_slice(&(self.restarts.len() as u32).to_le_bytes());
-        out.push(BLOCK_TYPE_DATA);
-        out.push(compression);
-        out.extend_from_slice(&(uncompressed_len as u32).to_le_bytes());
-        let crc = crc32c(&out);
-        out.extend_from_slice(&crc.to_le_bytes());
-        out
+        (raw, self.restarts.len(), uncompressed_len)
     }
+}
+
+/// 拼上定长 trailer 与 CRC。
+fn seal(payload: Vec<u8>, n_restarts: usize, uncompressed_len: usize, compression: u8) -> Vec<u8> {
+    let mut out = payload;
+    out.extend_from_slice(&(n_restarts as u32).to_le_bytes());
+    out.push(BLOCK_TYPE_DATA);
+    out.push(compression);
+    out.extend_from_slice(&(uncompressed_len as u32).to_le_bytes());
+    let crc = crc32c(&out);
+    out.extend_from_slice(&crc.to_le_bytes());
+    out
 }
 
 /// 压缩一个 block 的 payload。
 #[cfg(feature = "zstd")]
-fn compress_block(raw: &[u8], level: i32) -> Vec<u8> {
-    zstd::bulk::compress(raw, level).expect("zstd 压缩失败（内存不足？）")
+fn compress_block(raw: &[u8], level: i32) -> Result<Vec<u8>, BlockEncodeError> {
+    zstd::bulk::compress(raw, level)
+        .map_err(|_| BlockEncodeError::CompressionFailed(COMPRESSION_ZSTD))
 }
 
 #[cfg(not(feature = "zstd"))]
-fn compress_block(_raw: &[u8], _level: i32) -> Vec<u8> {
-    panic!("未启用 `zstd` 特性，无法压缩 block")
+fn compress_block(_raw: &[u8], _level: i32) -> Result<Vec<u8>, BlockEncodeError> {
+    Err(BlockEncodeError::CompressionUnavailable(COMPRESSION_ZSTD))
 }
 
 /// 解压一个 block 的 payload，并校验解压后长度。
@@ -276,9 +322,9 @@ fn decompress_block(data: &[u8], expected_len: usize) -> Result<Vec<u8>, DecodeE
 }
 
 #[cfg(not(feature = "zstd"))]
-fn decompress_block(_data: &[u8], expected_len: usize) -> Result<Vec<u8>, DecodeError> {
-    Err(DecodeError::DecompressFailed {
-        expected_len: expected_len as u64,
+fn decompress_block(_data: &[u8], _expected_len: usize) -> Result<Vec<u8>, DecodeError> {
+    Err(DecodeError::CompressionUnavailable {
+        compression: COMPRESSION_ZSTD,
     })
 }
 
@@ -866,7 +912,7 @@ mod tests {
             let key = format!("key{i:06}").into_bytes();
             b.add(&key, &ValueRef::vlog(1, i as u64 * 100, 100), None);
         }
-        let raw = b.finish_with(COMPRESSION_ZSTD, 3);
+        let raw = b.finish_with(COMPRESSION_ZSTD, 3).unwrap();
         let blk = Block::parse(&raw).unwrap();
         assert_eq!(blk.compression(), COMPRESSION_ZSTD);
         let keys = blk.iter().collect_keys().unwrap();
@@ -888,7 +934,7 @@ mod tests {
             comp.add(&key, &r, Some(&v));
         }
         let plain_bytes = plain.finish();
-        let comp_bytes = comp.finish_with(COMPRESSION_ZSTD, 3);
+        let comp_bytes = comp.finish_with(COMPRESSION_ZSTD, 3).unwrap();
         assert!(
             comp_bytes.len() < plain_bytes.len() / 2,
             "zstd 应显著缩小可压缩块：{} vs {}",
@@ -915,7 +961,7 @@ mod tests {
                 None,
             );
         }
-        let mut raw = b.finish_with(COMPRESSION_ZSTD, 3);
+        let mut raw = b.finish_with(COMPRESSION_ZSTD, 3).unwrap();
         // 破坏压缩后的 payload 中段（CRC 也会变，但先命中 CRC 或解压失败都算检出）
         let mid = raw.len() / 2;
         raw[mid] ^= 0xFF;
@@ -927,7 +973,7 @@ mod tests {
     fn uncompressed_len_is_recorded() {
         let mut b = BlockBuilder::new();
         b.add(b"a", &ValueRef::inline(3), Some(b"xyz"));
-        let raw = b.finish_with(COMPRESSION_ZSTD, 1);
+        let raw = b.finish_with(COMPRESSION_ZSTD, 1).unwrap();
         // trailer 的 uncompressed_len 字段（倒数第 8..4 字节）应等于原始 payload 长度
         let n = raw.len();
         let recorded = u32::from_le_bytes([raw[n - 8], raw[n - 7], raw[n - 6], raw[n - 5]]);
@@ -945,5 +991,35 @@ mod tests {
     fn inline_len_mismatch_panics() {
         let mut b = BlockBuilder::new();
         b.add(b"a", &ValueRef::inline(3), Some(b"hello"));
+    }
+
+    #[test]
+    fn unknown_compression_returns_err_instead_of_panic() {
+        // 上层传错 tag 时不能 panic（flush/compaction 线程里 panic 会带走整个 DB）。
+        let mut b = BlockBuilder::new();
+        b.add(b"k", &ValueRef::inline(1), Some(b"v"));
+        assert_eq!(
+            b.finish_with(9, 0).unwrap_err(),
+            BlockEncodeError::UnknownCompression(9)
+        );
+    }
+
+    #[cfg(not(feature = "zstd"))]
+    #[test]
+    fn zstd_without_feature_returns_err() {
+        // 未开 `zstd` 特性：封块要报"没有编码器"，解压要报"没有解码器"，
+        // 两者都是可诊断的错误而不是 panic。
+        let mut b = BlockBuilder::new();
+        b.add(b"k", &ValueRef::inline(1), Some(b"v"));
+        assert_eq!(
+            b.finish_with(COMPRESSION_ZSTD, 3).unwrap_err(),
+            BlockEncodeError::CompressionUnavailable(COMPRESSION_ZSTD)
+        );
+        assert_eq!(
+            decompress_block(b"whatever", 8).unwrap_err(),
+            DecodeError::CompressionUnavailable {
+                compression: COMPRESSION_ZSTD
+            }
+        );
     }
 }
