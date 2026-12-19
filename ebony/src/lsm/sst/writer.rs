@@ -54,6 +54,8 @@ pub struct SstWriter<'a> {
     block_last_key: Vec<u8>,
     /// 上一个加入的 user_key（顺序校验）。
     prev_key: Vec<u8>,
+    /// 上一个加入的 entry seqno（同 key 多版本必须严格递减，DD-130）。
+    prev_seqno: u64,
     smallest: Vec<u8>,
     largest: Vec<u8>,
     seqno_min: u64,
@@ -99,6 +101,7 @@ impl<'a> SstWriter<'a> {
             bloom: BloomBuilder::new(opts.bloom_bits_per_key),
             block_last_key: Vec::new(),
             prev_key: Vec::new(),
+            prev_seqno: 0,
             smallest: Vec::new(),
             largest: Vec::new(),
             seqno_min: u64::MAX,
@@ -128,7 +131,8 @@ impl<'a> SstWriter<'a> {
 
     /// 追加一条记录。
     ///
-    /// `user_key` 必须**严格递增**（SST 内每个 key 只有一条，见 DD-015）。
+    /// `user_key` 必须**非递减**（DD-015 + DD-130）：v2 允许同一 user_key 携带多个
+    /// 版本，但同 key 的 seqno 必须**严格递减**（新版本在前）。
     pub fn add(
         &mut self,
         user_key: &[u8],
@@ -137,15 +141,24 @@ impl<'a> SstWriter<'a> {
         seqno: u64,
     ) -> Result<(), SstError> {
         assert!(!self.finished, "writer 已 finish");
+        let same_key = self.entry_count > 0 && self.prev_key.as_slice() == user_key;
         if self.entry_count > 0 {
             assert!(
-                self.prev_key.as_slice() < user_key,
-                "SST 内 user_key 必须严格递增"
+                self.prev_key.as_slice() <= user_key,
+                "SST 内 user_key 必须非递减"
             );
+            if same_key {
+                assert!(seqno < self.prev_seqno, "同 key 的 seqno 必须严格递减");
+            }
         }
         // 封块判定：加上这条会超过目标大小（单条超大时独占一块）。
+        //
+        // 只在 **key 边界**封块：同一 user_key 的全部版本必须落在同一个 data block，
+        // 否则 index 里会出现重复的 last_key（查找退化），且 `Block::get_value`
+        // 只看一个块就再也找不到更老的版本。
         let inline_len = inline.map_or(0, |v| v.len());
-        if !self.data.is_empty()
+        if !same_key
+            && !self.data.is_empty()
             && self.data.entries_len()
                 + self
                     .data
@@ -168,6 +181,7 @@ impl<'a> SstWriter<'a> {
         self.largest.extend_from_slice(user_key);
         self.prev_key.clear();
         self.prev_key.extend_from_slice(user_key);
+        self.prev_seqno = seqno;
 
         self.seqno_min = self.seqno_min.min(seqno);
         self.seqno_max = self.seqno_max.max(seqno);

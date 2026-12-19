@@ -394,6 +394,71 @@ impl SstReader {
             }))
     }
 
+    /// 快照点查（DD-130）：取 `seqno <= read_seq` 的最新版本。
+    ///
+    /// v1 文件没有逐条 seqno，整份文件按"文件级虚拟 seqno"（`meta.seqno_range.max`）
+    /// 判定可见性 —— 与 v1 读路径的语义一致。
+    pub fn get_at(&self, user_key: &[u8], read_seq: u64) -> Result<Option<SstValue>, SstError> {
+        if !self.entries_have_seqno() {
+            if self.meta.seqno_max > read_seq {
+                return Ok(None);
+            }
+            return self.get(user_key);
+        }
+        if !self.may_contain(user_key) {
+            return Ok(None);
+        }
+        let Some(idx) = upper_bound(&self.index, user_key) else {
+            return Ok(None);
+        };
+        let (raw, verified) = self.raw_block(idx, true)?;
+        let block = if verified {
+            Block::parse_assuming_valid(raw.as_slice())?
+        } else {
+            Block::verify(raw.as_slice())?;
+            self.mark_verified(idx);
+            Block::parse_assuming_valid(raw.as_slice())?
+        };
+        Ok(block
+            .get_value_at(user_key, read_seq)?
+            .map(|(seqno, value_ref, inline)| SstValue {
+                value_ref,
+                inline,
+                seqno,
+            }))
+    }
+
+    /// 取某个 user_key 的**全部版本**（按 seqno 降序；v1 文件至多一条）。
+    pub fn versions(&self, user_key: &[u8]) -> Result<Vec<SstValue>, SstError> {
+        if !self.may_contain(user_key) {
+            return Ok(Vec::new());
+        }
+        let Some(idx) = upper_bound(&self.index, user_key) else {
+            return Ok(Vec::new());
+        };
+        let (raw, verified) = self.raw_block(idx, true)?;
+        let block = if verified {
+            Block::parse_assuming_valid(raw.as_slice())?
+        } else {
+            Block::verify(raw.as_slice())?;
+            self.mark_verified(idx);
+            Block::parse_assuming_valid(raw.as_slice())?
+        };
+        Ok(block
+            .versions(user_key)?
+            .into_iter()
+            .map(|(seqno, value_ref, inline)| SstValue {
+                value_ref,
+                inline,
+                seqno: if block.has_seqno() {
+                    seqno
+                } else {
+                    self.meta.seqno_max
+                },
+            })
+            .collect())
+    }
+
     /// 顺序读取某个 data block 的全部条目（compaction/verify 用）。
     pub fn read_block_entries(&self, idx: usize) -> Result<Vec<(Vec<u8>, SstValue)>, SstError> {
         let (raw, verified) = self.raw_block(idx, false)?;

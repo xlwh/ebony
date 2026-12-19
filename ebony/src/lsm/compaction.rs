@@ -114,12 +114,32 @@ pub type KeepHook<'a> = &'a (dyn Fn(&[u8]) -> bool + Sync);
 /// 判断"该 key 的最新版本是否已过期"的钩子（`Sync` 原因同上）。
 pub type ExpiredHook<'a> = &'a (dyn Fn(&[u8], ValueRef, Option<&[u8]>) -> bool + Sync);
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub struct CompactHooks<'a> {
     /// 返回 `false` = 丢弃该 key 的全部版本（`drop_range` / `drop_prefix`）。
     pub keep: Option<KeepHook<'a>>,
     /// 返回 `true` = 该 key 的最新版本已过期，连同更旧版本一起丢弃（TTL）。
     pub expired: Option<ExpiredHook<'a>>,
+    /// 仍在活跃水位以上的版本下界（DD-130）：`seqno >= min_retained_seqno`
+    /// 的版本全部保留（快照要读它们）。默认 `u64::MAX` = 没有历史读者，
+    /// 只需兜底保留最新版本。
+    ///
+    /// `Default` 刻意保持既有测试语义（每个 key 只留最新一条），
+    /// DB 内部会在 compaction 时显式传入真实水位。
+    ///
+    /// 水位那一刻可见的版本（`seqno <= min` 的最大者）由 compaction 自动多留一条
+    /// —— 少了它，`snapshot_at(min)` 会读不到 key。见 `merge_part`。
+    pub min_retained_seqno: u64,
+}
+
+impl Default for CompactHooks<'_> {
+    fn default() -> Self {
+        CompactHooks {
+            keep: None,
+            expired: None,
+            min_retained_seqno: u64::MAX,
+        }
+    }
 }
 
 /// 执行一次 compaction。
@@ -370,7 +390,7 @@ fn plan_shards(plan: &Compaction, merge_threads: usize) -> Vec<Shard<'_>> {
     let mut bounds: Vec<Vec<u8>> = Vec::with_capacity(n - 1);
     for k in 1..n {
         let b = cuts[(cuts.len() * k / n).min(cuts.len() - 1)].to_vec();
-        if bounds.last().is_none_or(|p| p != &b) {
+        if bounds.last() != Some(&b) {
             bounds.push(b);
         }
     }
@@ -402,8 +422,8 @@ fn shard_files<'a>(
     all.iter()
         .copied()
         .filter(|f| {
-            lo.is_none_or(|lo| f.largest_key.as_slice() >= lo)
-                && hi.is_none_or(|hi| f.smallest_key.as_slice() < hi)
+            lo.map_or(true, |lo| f.largest_key.as_slice() >= lo)
+                && hi.map_or(true, |hi| f.smallest_key.as_slice() < hi)
         })
         .collect()
 }
@@ -507,113 +527,84 @@ fn merge_part(
         // seek 落在 block 起点，block 里可能有比 `lo` 小的条目：跳过（不计数）
         if let Some(lo) = range.0 {
             if item.key.as_slice() < lo {
-                let next = cursors[item.source].next_entry()?;
-                if let Some((k, _)) = &next {
-                    heap.push(HeapItem {
-                        key: k.clone(),
-                        rank: cursors[item.source].rank,
-                        source: item.source,
-                    });
-                }
-                current[item.source] = next;
+                advance_source(&mut current, &mut cursors, &mut heap, item.source)?;
                 continue;
             }
         }
-        // 取出"要保留的条目"的引用信息（inline 值需要拥有，避免与 &mut 冲突）
-        // v2：写回被保留条目**自己的 seqno**（v1 文件为文件级虚拟 seqno，
-        // 与迁移规则同构）；v1 输出文件不会再产生，因此不能用文件级 `max_seqno`。
-        let (value_ref, inline, entry_seqno) = {
-            let entry = current[item.source]
-                .as_ref()
-                .expect("堆里有它就必须有当前条目");
-            let v = &entry.1;
-            (v.value_ref, v.inline.clone(), v.seqno)
-        };
 
-        // 同 key 的其余来源全部丢弃（它们是旧版本）
+        // ---- 收集同一个 user_key 的**全部版本** ----
+        //
+        // DD-130：v2 输出文件允许同 key 多版本，来源也可能是"同文件里连着的
+        // 多条同 key 记录"。所有版本先在内存里排好序，再按水位统一决定去留。
+        let key = item.key.clone();
+        let mut group: Vec<GroupEntry> = Vec::new();
+        collect_entry(&mut group, &mut current, &mut cursors, &mut heap, item)?;
         loop {
-            let same_key = matches!(heap.peek(), Some(next) if next.key == item.key);
+            let same_key = matches!(heap.peek(), Some(next) if next.key == key);
             if !same_key {
                 break;
             }
             let dup = heap.pop().expect("peek 之后必然可 pop");
-            dropped += 1;
-            // 计量（05 篇 §5）：被丢弃的旧版本若引用 vLog，其 `phys_len` 要还给旧段。
-            // 这是 compaction 作为计量点的全部意义 —— 漏了它，旧段的 live 永远偏高。
-            if let Some((k, v)) = current[dup.source].as_ref() {
-                let r = v.value_ref;
-                if r.is_vlog() {
-                    let phys =
-                        crate::types::vlog_entry::encoded_len(k.len(), r.len() as usize) as u64;
-                    dropped_vlog.push((r.seg_id(), phys));
+            collect_entry(&mut group, &mut current, &mut cursors, &mut heap, dup)?;
+        }
+        let total = group.len() as u64;
+
+        // 同 key 版本按 seqno 降序（新→旧），同 seqno 保留来源更浅（rank 小）的那条。
+        group.sort_by(|a, b| b.seqno.cmp(&a.seqno).then_with(|| a.rank.cmp(&b.rank)));
+        group.dedup_by_key(|e| e.seqno);
+
+        let newest = &group[0];
+        // 显式过滤（drop_range / drop_prefix）：整组丢弃（含全部旧版本）。
+        let drop_all = hooks.keep.is_some_and(|f| !f(&key))
+            // TTL 回收（DD-095）：最新版本已过期 ⇒ 连同更旧版本一起丢弃。
+            || hooks
+                .expired
+                .is_some_and(|f| f(&key, newest.value_ref, newest.inline.as_deref()));
+
+        // 保留规则（DD-130）：
+        //   ① 最新版本永远保留；
+        //   ② 水位以上的版本全部保留（`seqno >= min`）；
+        //   ③ 若水位那一刻看不到最新版本（`min < newest.seqno`），再多留**一条**：
+        //      它正是"水位视图可见的版本"（`seqno <= min` 的最大者）。少了它
+        //      `snapshot_at(min)` 会读不到 key；多了纯属浪费。
+        let mut keep: Vec<GroupEntry> = Vec::with_capacity(group.len());
+        if !drop_all {
+            let min = hooks.min_retained_seqno;
+            let mut anchor = usize::from(group[0].seqno > min);
+            for (i, e) in group.into_iter().enumerate() {
+                let keep_it = if i == 0 || e.seqno >= min {
+                    true
+                } else if anchor > 0 {
+                    anchor -= 1;
+                    true
+                } else {
+                    false
+                };
+                if keep_it {
+                    keep.push(e);
+                } else {
+                    account_dropped(&e, key.len(), &mut dropped_vlog);
                 }
             }
-            let next = cursors[dup.source].next_entry()?;
-            if let Some((k, _)) = &next {
-                heap.push(HeapItem {
-                    key: k.clone(),
-                    rank: cursors[dup.source].rank,
-                    source: dup.source,
-                });
-            }
-            current[dup.source] = next;
-        }
-
-        // 推进当前来源
-        let next = cursors[item.source].next_entry()?;
-        if let Some((k, _)) = &next {
-            heap.push(HeapItem {
-                key: k.clone(),
-                rank: cursors[item.source].rank,
-                source: item.source,
-            });
-        }
-        current[item.source] = next;
-
-        // 墓碑：最底层才丢（DD-012）
-        if value_ref.is_tombstone() && plan.is_bottommost {
-            dropped += 1;
-            continue;
-        }
-
-        // 显式过滤（drop_range / drop_prefix）：被过滤的 entry 连同它的 vLog
-        // 引用一起作废。同 key 的其它来源已在上面作为"旧版本"丢弃，因此过滤
-        // 一个 key 就等于删掉它的**全部**版本。
-        if let Some(f) = hooks.keep {
-            if !f(&item.key) {
-                dropped += 1;
-                if value_ref.is_vlog() {
-                    let phys = crate::types::vlog_entry::encoded_len(
-                        item.key.len(),
-                        value_ref.len() as usize,
-                    ) as u64;
-                    dropped_vlog.push((value_ref.seg_id(), phys));
-                }
-                continue;
+        } else {
+            for e in &group {
+                account_dropped(e, key.len(), &mut dropped_vlog);
             }
         }
-
-        // TTL 回收（DD-095）：最新版本已过期 ⇒ 连同更旧版本一起丢弃。
-        // 只有最新版本未过期时才需要保留，因此旧版本是否过期不影响判定。
-        if let Some(f) = hooks.expired {
-            if f(&item.key, value_ref, inline.as_deref()) {
-                dropped += 1;
-                if value_ref.is_vlog() {
-                    let phys = crate::types::vlog_entry::encoded_len(
-                        item.key.len(),
-                        value_ref.len() as usize,
-                    ) as u64;
-                    dropped_vlog.push((value_ref.seg_id(), phys));
-                }
-                continue;
+        // 墓碑：最底层且组内**只剩墓碑**时才整体丢弃（DD-012 + DD-130）；
+        // 只要还保留了更旧的值版本就必须留着墓碑，否则老版本会"复活"。
+        if plan.is_bottommost && keep.iter().all(|e| e.value_ref.is_tombstone()) {
+            for e in &keep {
+                account_dropped(e, key.len(), &mut dropped_vlog);
             }
+            keep.clear();
         }
+        // 被丢弃条目的计数（含旧版本与丢弃的墓碑）。
+        dropped += total - keep.len() as u64;
 
+        // ---- 写出保留的版本（seqno 降序，满足 v2 writer 的同 key 递减约束）----
+        let user_key = key.as_slice();
         // grandparent 重叠推进：跨过一个 gp 文件的 largest_key 就把它整块计入
-        //
-        // 注意：SST entry 的 key **就是 user key**（DD-015：不带 seqno），
-        // 所以这里不需要 internal_key 的拆解。
-        let user_key = item.key.as_slice();
         while gp_idx < plan.grandparents.len()
             && user_key > plan.grandparents[gp_idx].largest_key.as_slice()
         {
@@ -622,7 +613,7 @@ fn merge_part(
         }
 
         // 输出切分：超目标 **或** grandparent 重叠超限，就在 key 边界处换文件
-        // （只在 key 边界切，04 篇 §6.3）
+        // （只在 key 边界切，04 篇 §6.3；同一个 key 的多版本必须写进同一个文件）
         let gp_full = plan.max_grandparent_overlap_bytes > 0
             && gp_overlap_bytes >= plan.max_grandparent_overlap_bytes;
         let should_rotate = writer
@@ -641,13 +632,18 @@ fn merge_part(
                 }
             }
         }
+        if keep.is_empty() {
+            continue;
+        }
         if writer.is_none() {
             let id = ids.fetch_add(1, Ordering::Relaxed);
             writer = Some(SstWriter::create(io, dir, id, sst_opts)?);
         }
         let w = writer.as_mut().expect("刚创建");
-        w.add(&item.key, value_ref, inline.as_deref(), entry_seqno)?;
-        written += 1;
+        for e in &keep {
+            w.add(&key, e.value_ref, e.inline.as_deref(), e.seqno)?;
+            written += 1;
+        }
     }
 
     if let Some(w) = writer.take() {
@@ -749,6 +745,64 @@ impl PartialOrd for HeapItem {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
+}
+
+/// 同 key 组内的一个版本（DD-130）。
+struct GroupEntry {
+    /// 来源新鲜度（越小越新），同 seqno 时用于定胜负。
+    rank: u64,
+    seqno: u64,
+    value_ref: ValueRef,
+    inline: Option<Vec<u8>>,
+}
+
+/// 把丢弃条目的 vLog 引用记到 `out`（05 篇 §5 的计量点）。
+fn account_dropped(e: &GroupEntry, key_len: usize, out: &mut Vec<(u32, u64)>) {
+    if e.value_ref.is_vlog() {
+        let phys =
+            crate::types::vlog_entry::encoded_len(key_len, e.value_ref.len() as usize) as u64;
+        out.push((e.value_ref.seg_id(), phys));
+    }
+}
+
+/// 取走 `current[source]` 的当前条目，并把该来源的下一条推进堆里。
+fn advance_source(
+    current: &mut [Option<(Vec<u8>, SstValue)>],
+    cursors: &mut [FileCursor],
+    heap: &mut BinaryHeap<HeapItem>,
+    source: usize,
+) -> Result<Option<(Vec<u8>, SstValue)>, CompactionError> {
+    let entry = current[source].take();
+    let next = cursors[source].next_entry()?;
+    if let Some((k, _)) = &next {
+        heap.push(HeapItem {
+            key: k.clone(),
+            rank: cursors[source].rank,
+            source,
+        });
+    }
+    current[source] = next;
+    Ok(entry)
+}
+
+/// 把堆里弹出的当前条目收进同 key 组，并推进来源。
+fn collect_entry(
+    group: &mut Vec<GroupEntry>,
+    current: &mut [Option<(Vec<u8>, SstValue)>],
+    cursors: &mut [FileCursor],
+    heap: &mut BinaryHeap<HeapItem>,
+    item: HeapItem,
+) -> Result<(), CompactionError> {
+    let rank = item.rank;
+    if let Some((_, v)) = advance_source(current, cursors, heap, item.source)? {
+        group.push(GroupEntry {
+            rank,
+            seqno: v.seqno,
+            value_ref: v.value_ref,
+            inline: v.inline,
+        });
+    }
+    Ok(())
 }
 
 fn pointer_edit(plan: &Compaction) -> VersionEdit {

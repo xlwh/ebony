@@ -9,13 +9,14 @@
 //! 错误码、内存所有权、空值语义、游标分批。
 
 use ebony::capi::{
-    ebony_abi_version, ebony_cursor_free, ebony_cursor_is_done, ebony_cursor_new,
+    ebony_abi_version, ebony_bytes_free, ebony_cursor_free, ebony_cursor_is_done, ebony_cursor_new,
     ebony_cursor_new_v3, ebony_cursor_next_buf, ebony_cursor_next_buf_v2, ebony_cursor_next_n,
     ebony_db_free, ebony_db_open, ebony_delete, ebony_error_free, ebony_flush, ebony_get,
     ebony_get_with_expiry, ebony_kv_array_free, ebony_multi_get, ebony_put, ebony_put_ttl,
-    ebony_snapshot_cursor_new_v2, ebony_snapshot_free, ebony_snapshot_new, ebony_subscribe_v2,
-    ebony_subscription_free, ebony_write_batch, EbonyCursor, EbonyDb, EbonyError, EbonyKv, EbonyOp,
-    EbonySlice,
+    ebony_snapshot_cursor_new_v2, ebony_snapshot_free, ebony_snapshot_get, ebony_snapshot_new,
+    ebony_snapshot_new_at, ebony_snapshot_seqno, ebony_subscribe_v2, ebony_subscription_free,
+    ebony_watch_free, ebony_watch_new, ebony_watch_poll, ebony_write_batch, EbonyCursor, EbonyDb,
+    EbonyError, EbonyKv, EbonyOp, EbonySlice, EbonySnapshot,
 };
 use serde::Deserialize;
 use std::path::Path;
@@ -910,6 +911,258 @@ fn subscribe_prefix_filters_in_engine() {
     // SAFETY: 先停订阅（返回后不会再有回调），再释放库。
     unsafe {
         ebony_subscription_free(sub);
+        ebony_db_free(db, &mut err);
+        ebony_error_free(&mut err);
+    }
+}
+
+/// 快照点查的便捷封装：`None` = 未命中。
+fn snap_get(snap: *const EbonySnapshot, key: &[u8]) -> Option<Vec<u8>> {
+    let mut err = zero_err();
+    let mut val: *mut u8 = ptr::null_mut();
+    let mut len: usize = 0;
+    // SAFETY: snap 由调用方保证有效；出参可写。
+    let rc =
+        unsafe { ebony_snapshot_get(snap, key.as_ptr(), key.len(), &mut val, &mut len, &mut err) };
+    assert_ok(rc, &err, "snapshot_get");
+    let out = if val.is_null() {
+        None
+    } else {
+        // SAFETY: val/len 来自引擎分配，直到 ebony_bytes_free 前有效。
+        let v = unsafe { std::slice::from_raw_parts(val, len) }.to_vec();
+        // SAFETY: 同一块只还一次。
+        unsafe { ebony_bytes_free(val, len) };
+        Some(v)
+    };
+    // SAFETY: err 可能被写入，归还一次。
+    unsafe { ebony_error_free(&mut err) };
+    out
+}
+
+/// 时间点快照（DD-130）：读旧值、seqno 可回读、之后的新写不可见。
+#[test]
+fn snapshot_at_reads_the_value_of_its_seqno() {
+    let tmp = TempDir::new("snapat");
+    let dir = tmp.path().to_string_lossy().into_owned().into_bytes();
+    let mut err = zero_err();
+    // SAFETY: 有效入参。
+    let db = unsafe { ebony_db_open(dir.as_ptr(), dir.len(), 0, 64 * 1024, &mut err) };
+    assert!(!db.is_null());
+
+    // SAFETY: 有效入参。
+    unsafe {
+        assert_ok(
+            ebony_put(db, b"k".as_ptr(), 1, b"v1".as_ptr(), 2, &mut err),
+            &err,
+            "put v1",
+        );
+    }
+    // SAFETY: 有效入参。
+    let cur = unsafe { ebony_snapshot_new(db, &mut err) };
+    assert!(!cur.is_null());
+    // SAFETY: cur 有效。
+    let s1 = unsafe { ebony_snapshot_seqno(cur) };
+    assert!(s1 >= 1, "写之后 seqno 必须至少是 1");
+    // SAFETY: 只释放一次。
+    unsafe { ebony_snapshot_free(cur) };
+
+    // SAFETY: 有效入参。
+    unsafe {
+        assert_ok(
+            ebony_put(db, b"k".as_ptr(), 1, b"v2".as_ptr(), 2, &mut err),
+            &err,
+            "put v2",
+        );
+    }
+
+    // SAFETY: 有效入参。
+    let old = unsafe { ebony_snapshot_new_at(db, s1, &mut err) };
+    assert!(!old.is_null(), "刚写过，s1 不该触发 SNAPSHOT_TOO_OLD");
+    // SAFETY: old 有效。
+    let got = unsafe { ebony_snapshot_seqno(old) };
+    assert_eq!(got, s1, "seqno 必须原样回读");
+    assert_eq!(
+        snap_get(old, b"k").as_deref(),
+        Some(&b"v1"[..]),
+        "历史快照必须看到 s1 当时的值"
+    );
+
+    // 未来 seqno 等价于当前视图。
+    // SAFETY: 有效入参。
+    let now = unsafe { ebony_snapshot_new_at(db, u64::MAX, &mut err) };
+    assert!(!now.is_null());
+    assert_eq!(
+        snap_get(now, b"k").as_deref(),
+        Some(&b"v2"[..]),
+        "seqno 超过当前时取最新视图"
+    );
+
+    // SAFETY: 各自只释放一次。
+    unsafe {
+        ebony_snapshot_free(old);
+        ebony_snapshot_free(now);
+        ebony_db_free(db, &mut err);
+        ebony_error_free(&mut err);
+    }
+}
+
+/// 快照各自独立持引擎状态：db 归还之后读快照仍然安全（DD-130）。
+#[test]
+fn snapshot_outlives_db() {
+    let tmp = TempDir::new("snapafterdb");
+    let dir = tmp.path().to_string_lossy().into_owned().into_bytes();
+    let mut err = zero_err();
+    // SAFETY: 有效入参。
+    let db = unsafe { ebony_db_open(dir.as_ptr(), dir.len(), 0, 64 * 1024, &mut err) };
+    assert!(!db.is_null());
+    // SAFETY: 有效入参。
+    unsafe {
+        assert_ok(
+            ebony_put(db, b"k".as_ptr(), 1, b"v".as_ptr(), 1, &mut err),
+            &err,
+            "put",
+        );
+    }
+    // SAFETY: 有效入参。
+    let snap = unsafe { ebony_snapshot_new(db, &mut err) };
+    assert!(!snap.is_null());
+
+    // SAFETY: db 只释放一次；快照之后还会用到。
+    unsafe {
+        ebony_db_free(db, &mut err);
+    }
+    // SAFETY: snap 仍持有 core 的引用（正是本测试要验的契约）。
+    let v = snap_get(snap, b"k");
+    assert_eq!(v.as_deref(), Some(&b"v"[..]), "db 归还后快照读仍应返回原值");
+
+    // SAFETY: 快照只释放一次，且晚于 db。
+    unsafe {
+        ebony_snapshot_free(snap);
+        ebony_error_free(&mut err);
+    }
+}
+
+/// 变更游标（DD-131）：先补齐历史窗口，再无缝接上实时流。
+#[test]
+fn watch_catches_up_then_streams_live() {
+    use std::sync::Mutex;
+
+    #[allow(clippy::type_complexity)]
+    struct Sink {
+        seen: Mutex<Vec<(Vec<u8>, Option<Vec<u8>>, u64)>>,
+    }
+
+    unsafe extern "C" fn on_change(
+        ctx: *mut std::os::raw::c_void,
+        ops: *const EbonyOp,
+        n: usize,
+        seqno: u64,
+    ) {
+        // SAFETY: ctx 是 Sink 地址；回调期间 ops 指向 n 个有效条目。
+        let sink = unsafe { &*(ctx as *const Sink) };
+        let mut g = sink.seen.lock().unwrap();
+        // SAFETY: 回调期间 ops 指向 n 个有效条目。
+        let entries = unsafe { std::slice::from_raw_parts(ops, n) };
+        for op in entries {
+            // SAFETY: 回调期间 key/value 有效。
+            let key = unsafe { std::slice::from_raw_parts(op.key, op.key_len) }.to_vec();
+            let val = if op.value.is_null() {
+                None
+            } else {
+                // SAFETY: value/value_len 由引擎在同一回调窗口内保证有效。
+                let bytes = unsafe { std::slice::from_raw_parts(op.value, op.value_len) };
+                Some(bytes.to_vec())
+            };
+            g.push((key, val, op.is_delete as u64));
+        }
+        let _ = seqno;
+    }
+
+    let tmp = TempDir::new("watch");
+    let dir = tmp.path().to_string_lossy().into_owned().into_bytes();
+    let mut err = zero_err();
+    // SAFETY: 有效入参。
+    let db = unsafe { ebony_db_open(dir.as_ptr(), dir.len(), 0, 64 * 1024, &mut err) };
+    assert!(!db.is_null());
+
+    for k in [&b"a"[..], &b"b"[..], &b"c"[..]] {
+        // SAFETY: 有效入参。
+        unsafe {
+            assert_ok(
+                ebony_put(db, k.as_ptr(), k.len(), b"v".as_ptr(), 1, &mut err),
+                &err,
+                "put",
+            );
+        }
+    }
+
+    let sink = Sink {
+        seen: Mutex::new(Vec::new()),
+    };
+    // SAFETY: db 有效；sink 活到 watch 归还之后。
+    let w = unsafe { ebony_watch_new(db, 0, &mut err) };
+    assert!(!w.is_null(), "since=0 应当能补齐");
+    // SAFETY: w 有效；ctx 指向 sink。
+    let rc = unsafe {
+        ebony_watch_poll(
+            w,
+            1000,
+            Some(on_change),
+            &sink as *const Sink as *mut std::os::raw::c_void,
+            &mut err,
+        )
+    };
+    assert_eq!(rc, 1, "补齐窗口必须回调一批：code={}", err.code);
+    {
+        let g = sink.seen.lock().unwrap();
+        let keys: Vec<Vec<u8>> = g.iter().map(|(k, _, _)| k.clone()).collect();
+        assert_eq!(
+            keys,
+            vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()],
+            "补齐必须按写入顺序给出全部键"
+        );
+        assert!(
+            g.iter().all(|(_, v, _)| v.is_none()),
+            "补齐批次只给 key，value 恒为空"
+        );
+    }
+    sink.seen.lock().unwrap().clear();
+
+    // 补齐之后的新写走实时流，带 value。
+    // SAFETY: 有效入参。
+    unsafe {
+        assert_ok(
+            ebony_put(db, b"d".as_ptr(), 1, b"new".as_ptr(), 3, &mut err),
+            &err,
+            "put d",
+        );
+    }
+    // SAFETY: w 有效。
+    let rc = unsafe {
+        ebony_watch_poll(
+            w,
+            1000,
+            Some(on_change),
+            &sink as *const Sink as *mut std::os::raw::c_void,
+            &mut err,
+        )
+    };
+    assert_eq!(rc, 1, "实时写必须回调一批");
+    {
+        let g = sink.seen.lock().unwrap();
+        assert_eq!(g.len(), 1, "补齐与实时不能重叠：{:?}", *g);
+        assert_eq!(g[0].0, b"d".to_vec());
+        assert_eq!(g[0].1.as_deref(), Some(&b"new"[..]), "实时批次带 value");
+    }
+
+    // 超时无变更返回 0（这里只做非阻塞检查）。
+    // SAFETY: w 有效。
+    let rc = unsafe { ebony_watch_poll(w, 0, Some(on_change), ptr::null_mut(), &mut err) };
+    assert_eq!(rc, 0, "没有新写时应当超时返回 0");
+
+    // SAFETY: 各自只释放一次；watch 先于 db。
+    unsafe {
+        ebony_watch_free(w);
         ebony_db_free(db, &mut err);
         ebony_error_free(&mut err);
     }

@@ -74,10 +74,9 @@ enum {
     EBONY_ERR_INTERNAL_PANIC = 11,   /* 引擎内部 bug，请上报，不要重试 */
     EBONY_ERR_LOCKED = 12,           /* 目录被占用，可重试（等对方关闭后重开） */
     EBONY_ERR_FORMAT_UNSUPPORTED = 13, /* 磁盘格式版本高于本引擎，需升级引擎，不可重试 */
-    /*
-     * 14 / 15（SNAPSHOT_TOO_OLD / CLOSED）由 v2 立项预留，本版本**不会**返回，
-     * 绑定侧只需按"未知码"兜底即可。13 自 M1b 起真的会返回（DD-102）。
-     */
+    EBONY_ERR_SNAPSHOT_TOO_OLD = 14,   /* 快照的 seqno 已被回收，**不要改写老值**，重开快照 */
+    /* 15 = CLOSED 由组提交（F3）使用，本版本不会返回 */
+    EBONY_ERR_SEQNO_TOO_OLD = 16,      /* ebony_watch_new 的 since_seqno 已被回收，从更近处重来 */
 };
 
 typedef struct {
@@ -624,7 +623,9 @@ typedef struct ebony_subscription ebony_subscription_t;
  *     ebony_put_ttl / ebony_write_batch_ttl）返回 EBONY_ERR_STALLED；
  *   - 回调慢只会让队列堆积（满了丢最旧），不会拖慢写。
  *
- * seqno 是本进程内的投递批次号（从 1 开始，重启归零），**不是**落盘 seqno。
+ * seqno 的含义随来源而定：ebony_subscribe 系列是本进程内的投递批次号（从 1
+ * 开始，重启归零）；ebony_watch_poll 是**落盘 seqno**（可用来续传/重启后从该点
+ * 继续 watch）。
  */
 typedef void (*ebony_change_cb)(void *ctx, const ebony_op_t *ops, size_t n,
                                 uint64_t seqno);
@@ -710,23 +711,39 @@ int32_t ebony_restore_stream(ebony_read_cb cb, void *ctx, const uint8_t *dst,
                              size_t dst_len, ebony_error_t *err);
 
 /* ------------------------------------------------------------------ */
-/* 快照（当前视图，**不是**时间点读）                                    */
+/* 快照（当前视图 + 时间点读，DD-130）                                   */
 /* ------------------------------------------------------------------ */
 
 /*
- * 快照冻结的是"当前视图"：已存在的 Version 与 memtable 身份。
- *   - 快照之后**一旦 flush**，后续写入落在新 memtable / 新 SST 里，快照完全隔离；
- *   - 未 flush 时，同一 memtable 上的新写入可能对快照可见（memtable 是共享结构），
- *     但**已存在的键绝不会丢**。
+ * 快照冻结创建时刻的读视图：已存在的 Version、memtable 身份，以及 seqno 上界。
  *
- * 时间点读（读到指定 seqno 的视图）属于格式级能力（需 SST entry 加回 seqno），
- * 不在本版本范围内；这里刻意不叫 "transaction" 就是这个原因。
+ *   - `ebony_snapshot_new`：当前视图（`read_seq` = 创建时的最新 seqno）；
+ *   - `ebony_snapshot_new_at`：时间点读（读 `seqno` 当时的值，含之后被覆盖的旧版本）。
+ *     早于回收下界（compaction / vLog GC 已把那段历史丢掉）返回
+ *     `EBONY_ERR_SNAPSHOT_TOO_OLD`(14)；**宁可报错，也不返回更新的值**。
  *
- * 生命周期：快照与快照游标都必须**先于 ebony_db_free** 释放。
+ * 存活期间快照会钉住读水位，compaction 不会回收它需要的版本（未归还的快照越多，
+ * 磁盘上同时存在的历史版本越多，见 stats JSON 的 snapshot_count / retained_versions）。
+ *
+ * 生命周期：快照与快照游标**各自独立持有引擎内部状态，可以晚于 ebony_db_free 归还**；
+ * 只是晚归还期间水位一直钉着。与 watch 游标（Cursor）一样，**各自 free 即可**，
+ * 没有先后顺序要求。
  */
 typedef struct ebony_snapshot ebony_snapshot_t;
 
 ebony_snapshot_t *ebony_snapshot_new(const ebony_db_t *db, ebony_error_t *err);
+
+/*
+ * 在指定 seqno 上创建时间点快照。
+ *   - seqno >= 当前最新：等价于 ebony_snapshot_new（取当前视图）；
+ *   - 早于回收下界：返回 NULL 且 err->code = EBONY_ERR_SNAPSHOT_TOO_OLD(14)。
+ * 用 ebony_snapshot_seqno 取回实际的 read_seq。
+ */
+ebony_snapshot_t *ebony_snapshot_new_at(const ebony_db_t *db, uint64_t seqno,
+                                        ebony_error_t *err);
+
+/* 快照的可见性上界（创建时的 read_seq）。0 表示句柄为 NULL。 */
+uint64_t ebony_snapshot_seqno(const ebony_snapshot_t *snap);
 
 /* 快照点查：命中时 *out_value 非空（用 ebony_bytes_free 归还），否则为 NULL。 */
 int32_t ebony_snapshot_get(const ebony_snapshot_t *snap, const uint8_t *key,
@@ -757,8 +774,51 @@ ebony_cursor_t *ebony_snapshot_cursor_new_v2(const ebony_snapshot_t *snap,
                                              int32_t reverse, int32_t key_only,
                                              ebony_error_t *err);
 
-/* 归还快照句柄（必须先于 ebony_db_free）。 */
+/* 归还快照句柄（可晚于 ebony_db_free；见上文生命周期）。 */
 void ebony_snapshot_free(ebony_snapshot_t *snap);
+
+/* ------------------------------------------------------------------ */
+/* 变更游标 watch（带历史补齐，DD-131）                                  */
+/* ------------------------------------------------------------------ */
+
+/*
+ * 与 ebony_subscribe 的区别：**能补齐订阅之前的历史**。
+ *
+ *   since_seqno = u64::MAX：只看新写（等价订阅，不钉历史水位）；
+ *   其它值：先一次性补齐 (since_seqno, 当前] 的净变更，再切到实时流。
+ *
+ * 补齐批次的每个 op 只给 key + 增删（value 恒为 NULL）——历史 value 可能已被
+ * 覆盖或回收，语义上只承诺"这个 key 在窗口内变过"。实时批次的 value 按
+ * include_values 提供（ebony_watch_new 固定 include_values = 1）。
+ *
+ * 补齐窗口早于回收下界时返回 NULL 且 err->code = EBONY_ERR_SEQNO_TOO_OLD(16)：
+ * 调用方应从更近的 seqno 重来（比如重新记录 ebony_snapshot_seqno）。
+ *
+ * 生命周期：watch 句柄独立持引擎状态，**可以晚于 ebony_db_free 归还**；
+ * 存活期间钉住 since_seqno 的水位（见 stats JSON 的 watcher_count / min_retained_seqno）。
+ */
+typedef struct ebony_watch ebony_watch_t;
+
+ebony_watch_t *ebony_watch_new(const ebony_db_t *db, uint64_t since_seqno,
+                               ebony_error_t *err);
+
+/*
+ * 轮询一批变更。
+ *
+ *   返回值  1  = 回调了一批（此时 cb 的 seqno 参数 = 该批最后一笔的落盘 seqno）
+ *           0  = 超时（没有变更）
+ *           <0 = 错误码（负的 EBONY_ERR_*）
+ *
+ * timeout_ms = 0 表示只做一次非阻塞检查。ops 只在回调期间有效，要留存请自行拷贝。
+ *
+ * 回调里禁止调用写接口（同 ebony_subscribe，返回 EBONY_ERR_STALLED），
+ * 也不要在回调里再调用 ebony_watch_poll（同一句柄不可重入）。
+ */
+int32_t ebony_watch_poll(ebony_watch_t *w, uint64_t timeout_ms, ebony_change_cb cb,
+                         void *ctx, ebony_error_t *err);
+
+/* 归还 watch 句柄（可晚于 ebony_db_free）。 */
+void ebony_watch_free(ebony_watch_t *w);
 
 #ifdef __cplusplus
 } /* extern "C" */

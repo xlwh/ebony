@@ -5,8 +5,8 @@
 //! 1. **单 flusher FIFO**（DD-015 R2）：同一时刻只有一个 memtable 在 flush，
 //!    且按"先 immutable 先 flush"的顺序。P1 用同步 flush 天然满足；P2 引入后台
 //!    线程时必须用单消费者队列保证。
-//! 2. **只写首版**：`iter_first_versions()` 每个 user_key 只取最新那条 ——
-//!    SST 不含 seqno（DD-015），旧版本在 flush 时被丢弃（其 vLog 垃圾由 GC 回收）。
+//! 2. **保留策略**（DD-130）：仍在活跃水位以上的版本全部写出（快照要读它们），
+//!    水位以下只额外保留最旧的 N 条兜底（防止更深的旧版本"复活"）。
 //! 3. **先落盘再改 manifest**：`SstWriter::finish` 内部已完成
 //!    `fdatasync → rename → fsync(dir)`，调用方此后才允许写 `AddFile`（06 篇）。
 
@@ -17,21 +17,47 @@ use std::path::Path;
 
 /// 把 `mem` 压成一个 L0 SST。
 ///
-/// 空 memtable 返回 `Ok(None)`（不写空文件，避免污染 L0 文件计数）。
+/// `min_seqno`：仍在活跃水位以上的版本下界（低于它的版本可以被回收）；
+/// `extra_old`：水位以下**额外保留**的最旧版本条数（默认 1 = 最新版本兜底）。
+///
+/// 空 memtable（或全部条目都被回收）返回 `Ok(None)`（不写空文件）。
 pub fn flush_memtable(
     io: &dyn IoBackend,
     dir: &Path,
     mem: &MemTable,
     sst_id: u64,
     opts: SstWriteOptions,
+    min_seqno: u64,
+    extra_old: usize,
 ) -> Result<Option<SstInfo>, SstError> {
     if mem.is_empty() {
         return Ok(None);
     }
     let mut w = SstWriter::create(io, dir, sst_id, opts)?;
-    for e in mem.iter_first_versions() {
+    let mut written = 0usize;
+    // `mem.iter()` 按 (user_key 升序, seqno 降序) 输出，因此同 key 的版本是连续的：
+    // 逐 key 分组截断即可，不需要额外缓冲。
+    let mut cur_key: Vec<u8> = Vec::new();
+    let mut old_kept = 0usize;
+    for e in mem.iter() {
+        let key = e.user_key();
+        if key != cur_key.as_slice() {
+            cur_key.clear();
+            cur_key.extend_from_slice(key);
+            old_kept = 0;
+        }
+        if e.seqno() < min_seqno {
+            if old_kept >= extra_old {
+                continue; // 水位以下且兜底额度已用完
+            }
+            old_kept += 1;
+        }
         // `e.inline` 与 `e.value_ref` 由 SkipList 的 flags 位严格区分（含 16B inline）。
-        w.add(e.user_key(), e.value_ref, e.inline, e.seqno())?;
+        w.add(key, e.value_ref, e.inline, e.seqno())?;
+        written += 1;
+    }
+    if written == 0 {
+        return Ok(None);
     }
     Ok(Some(w.finish()?))
 }
@@ -85,7 +111,7 @@ mod tests {
             .unwrap();
         m.delete(5, b"k3").unwrap();
 
-        let info = flush_memtable(&io, &d.path, &m, 1, SstWriteOptions::default())
+        let info = flush_memtable(&io, &d.path, &m, 1, SstWriteOptions::default(), u64::MAX, 1)
             .unwrap()
             .unwrap();
         assert_eq!(info.entry_count, 3, "每个 key 只留一条");
@@ -108,7 +134,7 @@ mod tests {
         let io = SyncIo::new();
         let m = MemTable::new(1);
         assert!(
-            flush_memtable(&io, &d.path, &m, 1, SstWriteOptions::default())
+            flush_memtable(&io, &d.path, &m, 1, SstWriteOptions::default(), u64::MAX, 1)
                 .unwrap()
                 .is_none()
         );
@@ -138,6 +164,8 @@ mod tests {
                 block_bytes: 4096,
                 ..SstWriteOptions::default()
             },
+            u64::MAX,
+            1,
         )
         .unwrap()
         .unwrap();

@@ -63,6 +63,11 @@ use std::fmt;
 /// restart 间隔。
 pub const RESTART_INTERVAL: usize = 16;
 
+/// 块内一次条目解码的结果：`(entry seqno, value 引用, inline 值)`。
+///
+/// v1 块的 seqno 恒为 0；`inline` 只有 `RefKind::Inline` 才有值。
+type DecodedEntry = (u64, ValueRef, Option<Vec<u8>>);
+
 /// trailer 长度：`n_restarts(4) + block_type(1) + compression(1) + uncompressed_len(4) + crc(4)`。
 pub const BLOCK_TRAILER_SIZE: usize = 14;
 
@@ -212,6 +217,8 @@ pub struct BlockBuilder {
     /// v2：payload 前置 9 字节头，entry 带 varint seqno delta。
     seqno_header: bool,
     base_seqno: u64,
+    /// 上一条 entry 的 seqno（v2 校验"同 key 的 seqno 严格递减"）。
+    last_seqno: u64,
 }
 
 impl BlockBuilder {
@@ -262,9 +269,18 @@ impl BlockBuilder {
             }
     }
 
+    /// 该 entry 能否作为 restart 点（`shared = 0`）。
+    ///
+    /// v2 允许同一 user_key 携带多个版本，而 restart 点**只能落在 key 组的首条**：
+    /// 否则 `locate_in_table` 的 restart 二分可能落到组中间，让点查先读到旧版本。
+    fn is_restart_point(&self, key: &[u8]) -> bool {
+        self.entries == 0
+            || (self.entries % RESTART_INTERVAL == 0 && self.last_key.as_slice() != key)
+    }
+
     /// 加上下一条 entry 后的估算大小（用于封块判定，01 篇 §6.3）。
     pub fn estimated_add_size(&self, key: &[u8], inline_len: usize) -> usize {
-        let shared = if self.entries % RESTART_INTERVAL == 0 {
+        let shared = if self.is_restart_point(key) {
             0
         } else {
             common_prefix_len(&self.last_key, key)
@@ -331,15 +347,31 @@ impl BlockBuilder {
             (_, None) => {}
         }
         if self.entries > 0 {
-            assert!(
-                self.last_key.as_slice() < key,
-                "SST key 必须严格递增：{:?} 之后不能是 {:?}",
-                self.last_key,
-                key
-            );
+            if self.seqno_header {
+                // v2：允许同 key 多版本（seqno 降序），组内 seqno 必须严格递减。
+                assert!(
+                    self.last_key.as_slice() <= key,
+                    "SST key 必须非递减：{:?} 之后不能是 {:?}",
+                    self.last_key,
+                    key
+                );
+                if self.last_key.as_slice() == key {
+                    assert!(
+                        seqno.expect("v2 block 必须提供 seqno") < self.last_seqno,
+                        "同 key 的 seqno 必须严格递减"
+                    );
+                }
+            } else {
+                assert!(
+                    self.last_key.as_slice() < key,
+                    "SST key 必须严格递增：{:?} 之后不能是 {:?}",
+                    self.last_key,
+                    key
+                );
+            }
         }
 
-        let is_restart = self.entries % RESTART_INTERVAL == 0;
+        let is_restart = self.is_restart_point(key);
         let shared = if is_restart {
             self.restarts.push(self.buf.len() as u32);
             0
@@ -375,6 +407,9 @@ impl BlockBuilder {
 
         self.last_key.clear();
         self.last_key.extend_from_slice(key);
+        if let Some(s) = seqno {
+            self.last_seqno = s;
+        }
         self.entries += 1;
     }
 
@@ -766,10 +801,7 @@ impl<'a> Block<'a> {
     /// 点查只取值：命中时不再复制 key（SST 的 key 恒等于 `target`）。
     ///
     /// 返回 `(entry seqno, 引用, inline)`；v1 块的 seqno 为 0。
-    pub fn get_value(
-        &self,
-        target: &[u8],
-    ) -> Result<Option<(u64, ValueRef, Option<Vec<u8>>)>, DecodeError> {
+    pub fn get_value(&self, target: &[u8]) -> Result<Option<DecodedEntry>, DecodeError> {
         if self.is_empty() {
             return Ok(None);
         }
@@ -788,6 +820,58 @@ impl<'a> Block<'a> {
             off = next;
         }
         Ok(None)
+    }
+
+    /// 快照点查（DD-130）：取 `seqno <= read_seq` 的最新版本。
+    ///
+    /// 同 key 的版本按 seqno 降序连续存放（写出侧保证同一 key 不跨块），
+    /// 因此第一条可见版本就是答案。返回 `(entry seqno, 引用, inline)`。
+    pub fn get_value_at(
+        &self,
+        target: &[u8],
+        read_seq: u64,
+    ) -> Result<Option<DecodedEntry>, DecodeError> {
+        if self.is_empty() {
+            return Ok(None);
+        }
+        let base = self.has_seqno.then_some(self.base_seqno);
+        let mut key = Vec::with_capacity(64);
+        let mut off = locate_in_table(self.data(), self.restart_table(), target, &mut key, base)?;
+        while off < self.data().len() {
+            let (seqno, r, inl, next) = decode_entry_impl(self.data(), off, &mut key, base)?;
+            if key.as_slice() == target {
+                if seqno <= read_seq {
+                    return Ok(Some((seqno, r, inl.map(|v| v.to_vec()))));
+                }
+            } else if key.as_slice() > target {
+                return Ok(None);
+            }
+            off = next;
+        }
+        Ok(None)
+    }
+
+    /// 取某个 key 的**全部版本**（DD-130 的 vLog 判活 / 扫描归并用）。
+    ///
+    /// 返回按 seqno 降序的 `(entry seqno, 引用, inline)`；v1 块逐条虚拟 seqno 为 0。
+    pub fn versions(&self, target: &[u8]) -> Result<Vec<DecodedEntry>, DecodeError> {
+        let mut out = Vec::new();
+        if self.is_empty() {
+            return Ok(out);
+        }
+        let base = self.has_seqno.then_some(self.base_seqno);
+        let mut key = Vec::with_capacity(64);
+        let mut off = locate_in_table(self.data(), self.restart_table(), target, &mut key, base)?;
+        while off < self.data().len() {
+            let (seqno, r, inl, next) = decode_entry_impl(self.data(), off, &mut key, base)?;
+            if key.as_slice() == target {
+                out.push((seqno, r, inl.map(|v| v.to_vec())));
+            } else if key.as_slice() > target {
+                break;
+            }
+            off = next;
+        }
+        Ok(out)
     }
 
     /// 二分 restart 表，返回线性扫描的起点偏移（最后一个 restart_key <= target 的 entry）。

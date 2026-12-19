@@ -59,9 +59,10 @@ fn layer_rank(module: &str) -> Option<u8> {
         "lock" | "lsm" | "vlog" | "verify" => 2,
         // 编排层（原 `ebony` crate 的顶层模块 + crate 根）
         // `backup` / `namespace` / `watch` 都是"在 `DB` 之上加一层语义"的模块，
-        // 只被 `db` 调用（M2/M4/M5），与 `db` 同层。
+        // 只被 `db` 调用（M2/M4/M5），与 `db` 同层。`watermark` 是快照/watch
+        // 共用的读水位注册表（DD-130），只被 `db` / `watch` 引用，同样在此层。
         "db" | "options" | "cost" | "metrics" | "loglimit" | "lib" | "backup" | "namespace"
-        | "watch" | "migrate" => 3,
+        | "watch" | "migrate" | "watermark" => 3,
         // C ABI 边界层（DD-081）：只在 `db` 之上，**不允许**被下层反向依赖。
         // 它是唯一允许 `extern "C"` 的模块，也是唯一做 `catch_unwind` 的地方。
         "capi" => 4,

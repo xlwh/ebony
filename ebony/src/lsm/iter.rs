@@ -122,6 +122,12 @@ impl<'a, I: Iterator<Item = Entry<'a>>> MemCursor<'a, I> {
         self.peeked.as_ref().map(|e| e.user_key())
     }
 
+    /// 当前条目的 seqno（无条目时 0）。
+    fn peek_seqno(&mut self) -> u64 {
+        self.ensure();
+        self.peeked.as_ref().map_or(0, |e| e.seqno())
+    }
+
     /// 吐掉当前条目；`mode` 决定值复制到什么程度（见 [`Take`]）。
     fn take_into(&mut self, out: &mut RowBuf, mode: Take) {
         self.ensure();
@@ -378,6 +384,12 @@ impl SstCursor {
         })
     }
 
+    /// 当前条目的 seqno（v1 块为文件级虚拟 seqno）。
+    fn peek_seqno(&mut self) -> Result<u64, SstError> {
+        self.ensure()?;
+        Ok(if self.ready { self.seqno } else { 0 })
+    }
+
     /// 吐掉当前条目；`mode` 决定值复制到什么程度（见 [`Take`]）。
     fn take_into(&mut self, out: &mut RowBuf, mode: Take) -> Result<(), SstError> {
         self.ensure()?;
@@ -500,6 +512,12 @@ impl SstCursorRev {
         Ok(self.block.last().map(|(k, _)| k.as_slice()))
     }
 
+    /// 当前条目的 seqno（v1 块为文件级虚拟 seqno）。
+    fn peek_seqno(&mut self) -> Result<u64, SstError> {
+        self.ensure()?;
+        Ok(self.block.last().map_or(0, |(_, v)| v.seqno))
+    }
+
     fn take_into(&mut self, out: &mut RowBuf, mode: Take) -> Result<(), SstError> {
         self.ensure()?;
         let Some((_, v)) = self.block.pop() else {
@@ -553,6 +571,16 @@ impl Cursor<'_> {
         }
     }
 
+    /// 当前条目的 seqno（DD-130 快照过滤用；v1 文件为虚拟 seqno）。
+    fn peek_seqno(&mut self) -> Result<u64, SstError> {
+        match self {
+            Cursor::Mem(c) => Ok(c.peek_seqno()),
+            Cursor::MemRev(c) => Ok(c.peek_seqno()),
+            Cursor::Sst(c) => c.peek_seqno(),
+            Cursor::SstRev(c) => c.peek_seqno(),
+        }
+    }
+
     fn take_into(&mut self, out: &mut RowBuf, mode: Take) -> Result<(), SstError> {
         match self {
             Cursor::Mem(c) => {
@@ -574,6 +602,13 @@ pub struct MergingIter<'a> {
     cursors: Vec<Cursor<'a>>,
     /// key-only 模式（DD-123）：只记录 `value_ref`，不复制值体。
     key_only: bool,
+    /// 快照读的可见性上界（DD-130）：`Some(r)` 只产出 `seqno <= r` 的版本，
+    /// `None` = 读最新（历史行为）。
+    read_seq: Option<u64>,
+    /// 是否把墓碑也作为一行产出（`watch(since_seqno)` 的窗口扫描要用）。
+    emit_tombstones: bool,
+    /// 最近一次产出行的赢家 seqno（`watch` 窗口扫描按它过滤窗口）。
+    last_seqno: u64,
 }
 
 impl<'a> MergingIter<'a> {
@@ -589,12 +624,31 @@ impl<'a> MergingIter<'a> {
         MergingIter {
             cursors,
             key_only: false,
+            read_seq: None,
+            emit_tombstones: false,
+            last_seqno: 0,
         }
+    }
+
+    /// 让墓碑也作为一行产出（默认跳过）。`watch(since_seqno)` 需要它才能把
+    /// 窗口内的删除表达成 `Delete` 变更。
+    pub fn set_emit_tombstones(&mut self, on: bool) {
+        self.emit_tombstones = on;
+    }
+
+    /// 最近一次产出行的赢家 seqno（配合 [`Self::set_emit_tombstones`] 使用）。
+    pub fn last_seqno(&self) -> u64 {
+        self.last_seqno
     }
 
     /// 打开 key-only 模式：跳过值体复制（TTL 行仍读 8 字节前缀）。
     pub fn set_key_only(&mut self, on: bool) {
         self.key_only = on;
+    }
+
+    /// 设置快照可见性上界（DD-130）：只产出 `seqno <= read_seq` 的版本。
+    pub fn set_read_seq(&mut self, read_seq: Option<u64>) {
+        self.read_seq = read_seq;
     }
 
     /// 在 memtable 之后、L0 之前插入一个**冻结 memtable** 来源（DD-125）。
@@ -651,29 +705,40 @@ impl<'a> MergingIter<'a> {
             out.value_ref = None;
             out.has_value = false;
             out.expires_at = None;
-            let mut winner = false;
+            // 快照读：同 key 的所有版本里，赢家 = `seqno <= read_seq` 的最大者；
+            // 平局时来源序靠前（更浅的层）优先。`read_seq = None` 时退化为
+            // "第一个来源的第一条"（与历史行为一致，因为来源按新鲜度排序）。
+            let read_seq = self.read_seq;
+            let mut best: Option<u64> = None;
             for c in self.cursors.iter_mut() {
                 loop {
                     let hit = matches!(c.peek_key()?, Some(k) if k == out.key.as_slice());
                     if !hit {
                         break;
                     }
-                    // 赢家按模式取值；其余同 key 条目都是旧版本，直接丢弃。
-                    let mode = if winner {
+                    let seq = c.peek_seqno()?;
+                    let visible = read_seq.map_or(true, |r| seq <= r);
+                    let mode = if !visible {
                         Take::Skip
-                    } else if self.key_only {
-                        Take::KeyOnly
+                    } else if best.map_or(true, |b| seq > b) {
+                        best = Some(seq);
+                        if self.key_only {
+                            Take::KeyOnly
+                        } else {
+                            Take::Full
+                        }
                     } else {
-                        Take::Full
+                        Take::Skip
                     };
                     c.take_into(&mut *out, mode)?;
-                    winner = true;
                 }
             }
-            if !winner {
+            if best.is_none() {
                 continue;
             }
-            if out.value_ref.map(|r| r.is_tombstone()).unwrap_or(true) {
+            self.last_seqno = best.expect("刚判定非空");
+            let is_tombstone = out.value_ref.map(|r| r.is_tombstone()).unwrap_or(true);
+            if is_tombstone && !self.emit_tombstones {
                 // 墓碑：该 key 不产出，继续下一个 key
                 continue;
             }
@@ -723,6 +788,8 @@ pub struct MergingIterRev<'a> {
     cursors: Vec<Cursor<'a>>,
     /// key-only 模式（DD-123）。
     key_only: bool,
+    /// 快照可见性上界（DD-130），语义同 [`MergingIter::set_read_seq`]。
+    read_seq: Option<u64>,
 }
 
 impl<'a> MergingIterRev<'a> {
@@ -740,12 +807,18 @@ impl<'a> MergingIterRev<'a> {
         MergingIterRev {
             cursors,
             key_only: false,
+            read_seq: None,
         }
     }
 
     /// 打开 key-only 模式：跳过值体复制（TTL 行仍读 8 字节前缀）。
     pub fn set_key_only(&mut self, on: bool) {
         self.key_only = on;
+    }
+
+    /// 设置快照可见性上界（DD-130）。
+    pub fn set_read_seq(&mut self, read_seq: Option<u64>) {
+        self.read_seq = read_seq;
     }
 
     /// 在 memtable 之后、L0 之前插入一个**冻结 memtable** 来源（DD-125）。
@@ -794,30 +867,34 @@ impl<'a> MergingIterRev<'a> {
             out.value_ref = None;
             out.has_value = false;
             out.expires_at = None;
-            let mut locked = false;
+            // 赢家 = `seqno <= read_seq` 的最大版本。反向迭代在同一 user_key 上
+            // 先吐旧版本、后吐新版本，因此"后来者 seqno 更大就覆盖"正好留下最新可见版本。
+            let read_seq = self.read_seq;
+            let mut best: Option<u64> = None;
             for c in self.cursors.iter_mut() {
-                let mut got_any = false;
                 loop {
                     let hit = matches!(c.peek_key()?, Some(k) if k == out.key.as_slice());
                     if !hit {
                         break;
                     }
-                    // 未锁定时每次覆盖 ⇒ 循环结束时留下的正是该游标的最后一条（最新版本）
-                    let mode = if locked {
+                    let seq = c.peek_seqno()?;
+                    let visible = read_seq.map_or(true, |r| seq <= r);
+                    let mode = if !visible {
                         Take::Skip
-                    } else if self.key_only {
-                        Take::KeyOnly
+                    } else if best.map_or(true, |b| seq > b) {
+                        best = Some(seq);
+                        if self.key_only {
+                            Take::KeyOnly
+                        } else {
+                            Take::Full
+                        }
                     } else {
-                        Take::Full
+                        Take::Skip
                     };
                     c.take_into(&mut *out, mode)?;
-                    got_any = true;
-                }
-                if got_any {
-                    locked = true;
                 }
             }
-            if !locked {
+            if best.is_none() {
                 continue;
             }
             if out.value_ref.map(|r| r.is_tombstone()).unwrap_or(true) {
@@ -961,7 +1038,10 @@ mod tests {
         let d = TempDir::new("memwins");
         let io = SyncIo::new();
         let mem = MemTable::new(1);
-        mem.put(10, b"k", MemPayload::Inline(b"from-mem")).unwrap();
+        // v2 的胜出规则是"同 key 取 seqno 最大者"，所以 memtable 的 seqno
+        // 必须比 SST 新（真实写路径天然满足：seqno 全局单调递增）。
+        mem.put(1000, b"k", MemPayload::Inline(b"from-mem"))
+            .unwrap();
         let sst = make_sst(&io, &d.path, 1, &[("k", Some("from-sst"))]);
 
         let got = MergingIter::new(Some(mem.iter()), vec![sst])
@@ -1001,7 +1081,7 @@ mod tests {
         let d = TempDir::new("tomb");
         let io = SyncIo::new();
         let mem = MemTable::new(1);
-        mem.delete(10, b"b").unwrap();
+        mem.delete(1000, b"b").unwrap();
         let sst = make_sst(
             &io,
             &d.path,
@@ -1051,8 +1131,8 @@ mod tests {
         let d = TempDir::new("alltomb");
         let io = SyncIo::new();
         let mem = MemTable::new(1);
-        mem.delete(10, b"a").unwrap();
-        mem.delete(11, b"b").unwrap();
+        mem.delete(1000, b"a").unwrap();
+        mem.delete(1001, b"b").unwrap();
         let sst = make_sst(&io, &d.path, 1, &[("a", Some("x")), ("b", Some("y"))]);
         let got = MergingIter::new(Some(mem.iter()), vec![sst])
             .collect_all()
@@ -1104,7 +1184,7 @@ mod tests {
         let d = TempDir::new("revtomb");
         let io = SyncIo::new();
         let mem = MemTable::new(1);
-        mem.delete(20, b"c").unwrap();
+        mem.delete(1000, b"c").unwrap();
         let sst = make_sst(
             &io,
             &d.path,

@@ -55,6 +55,7 @@ worker 与手动维护（`compact_range` / `drop_range` / `drop_prefix` / `backu
 | L6 | `vlog-read` | `ebony/src/vlog/reader.rs` | vLog 段句柄缓存与读计数 |
 | L7 | `rate-limit` | `ebony/src/io/rate_limit.rs` | 令牌桶 |
 | L8 | `uring` | `ebony/src/io/uring.rs` | io_uring 提交/完成队列 |
+| L9 | `read-watermark` | `ebony/src/watermark.rs` | 快照/watch 的读水位注册表（DD-130/DD-131）：`db-core` 内只做一次计数表的增删查，临界区为纳秒级。与 `watch` 同层但**互不嵌套**；它不反向取 `db-core` |
 | L9 | `watch` | `ebony/src/watch.rs` | 订阅注册表 L9a（`Registry::lock`）与每订阅队列 L9b（`Inner::push`）：写路径持 `db-core` 时只做非阻塞入队。**固定先 L9a 后 L9b** —— `subscribe` / `publish` / `Subscription::drop` 都是"先拿注册表再拿队列"，反过来（drop 先 `close()` 再摘注册表）会与它们形成 ABBA |
 | L10 | `test-sink` | `*/mod tests` 内的计数器 | 测试专用，不参与生产路径 |
 

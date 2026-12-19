@@ -160,6 +160,22 @@ impl MemTable {
         }
     }
 
+    /// 点查（快照读，DD-130）：返回 `seqno <= read_seq` 的**最新**版本。
+    ///
+    /// 跳表里同 key 按 seqno 降序排列，因此找到第一条可见版本即可返回；
+    /// 全部版本的 seqno 都大于 `read_seq`（快照早于该 key 的首次写入）时返回 `None`。
+    pub fn get_at(&self, user_key: &[u8], read_seq: u64) -> Option<Entry<'_>> {
+        for e in self.iter_from(user_key) {
+            if e.user_key() != user_key {
+                return None;
+            }
+            if e.seqno() <= read_seq {
+                return Some(e);
+            }
+        }
+        None
+    }
+
     /// 从 `user_key` 起顺序迭代（含所有版本）。
     pub fn iter(&self) -> SkipIter<'_> {
         self.list.iter()

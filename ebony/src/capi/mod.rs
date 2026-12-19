@@ -90,7 +90,8 @@ pub struct EbonyDb {
 /// [`DB::scan_page_from`] 重新定位 —— 因此**没有生命周期问题**，也不需要
 /// 在 FFI 层做 transmute（那是最容易写出 UB 的地方）。
 pub struct EbonyCursor {
-    db: *const EbonyDb,
+    /// 独立读句柄（DD-130）：游标不借 `db`，因此**可以比 `ebony_db_t` 活得久**。
+    reader: crate::db::ReadHandle,
     /// 创建游标时的扫描快照：文件集合与 memtable 身份都冻结（DD-083）。
     snapshot: crate::ScanSnapshot,
     lo: Option<Vec<u8>>,
@@ -851,8 +852,11 @@ unsafe fn make_cursor(
         // SAFETY: 上面已判 `db` 非空；游标创建时立即取快照，
         // 之后即使有 flush/compaction 也不会改变本次扫描的文件集合。
         let snapshot = unsafe { (*db).db.scan_snapshot() };
+        // SAFETY: 上面已判 `db` 非空；`read_handle` 只是 clone 一个 Arc，
+        // 之后游标可以比 db 活得久（DD-130）。
+        let reader = unsafe { (*db).db.read_handle() };
         Ok(Box::into_raw(Box::new(EbonyCursor {
-            db,
+            reader,
             snapshot,
             lo: lo_v,
             hi: hi_v,
@@ -946,11 +950,9 @@ pub unsafe extern "C" fn ebony_cursor_next_n(
             }
             return Ok(());
         }
-        // SAFETY: 游标创建时保证 `db` 有效，且文档要求 cursor 先于 db 释放。
-        let h = unsafe { &*c.db };
         let limit = n.max(1);
         let (rows, has_more) = if c.reverse {
-            h.db.scan_page_rev_key_only_with(
+            c.reader.scan_page_rev_key_only_with(
                 &c.snapshot,
                 c.lo.as_deref(),
                 c.after.as_deref(),
@@ -966,7 +968,7 @@ pub unsafe extern "C" fn ebony_cursor_next_n(
                 (None, Some(l)) => Some(l.clone()),
                 (None, None) => None,
             };
-            h.db.scan_page_key_only_with(
+            c.reader.scan_page_key_only_with(
                 &c.snapshot,
                 lo_eff.as_deref(),
                 c.after.as_deref(),
@@ -1052,8 +1054,6 @@ pub unsafe extern "C" fn ebony_cursor_next_buf(
         if c.done {
             return Ok(());
         }
-        // SAFETY: 游标创建时保证 `db` 有效，且文档要求 cursor 先于 db 释放。
-        let h = unsafe { &*c.db };
         let limit = n.max(1);
         // seek 的含起点与 `lo` 取较大者（seek 不能把游标带出区间）。
         let lo_eff: Option<Vec<u8>> = if c.reverse {
@@ -1072,7 +1072,7 @@ pub unsafe extern "C" fn ebony_cursor_next_buf(
             c.buf = Vec::with_capacity(16 * 1024);
         }
         let mut last_key: Vec<u8> = Vec::new();
-        let (count, has_more) = h.db.scan_serialize_with(
+        let (count, has_more) = c.reader.scan_serialize_with(
             &c.snapshot,
             lo_eff.as_deref(),
             c.after.as_deref(),
@@ -1137,8 +1137,6 @@ pub unsafe extern "C" fn ebony_cursor_next_buf_v2(
         if c.done {
             return Ok(());
         }
-        // SAFETY: 游标创建时保证 `db` 有效，且文档要求 cursor 先于 db 释放。
-        let h = unsafe { &*c.db };
         let limit = n.max(1);
         let lo_eff: Option<Vec<u8>> = if c.reverse {
             c.lo.clone()
@@ -1154,7 +1152,7 @@ pub unsafe extern "C" fn ebony_cursor_next_buf_v2(
             c.buf = Vec::with_capacity(16 * 1024);
         }
         let mut last_key: Vec<u8> = Vec::new();
-        let (count, has_more) = h.db.scan_serialize_v2(
+        let (count, has_more) = c.reader.scan_serialize_v2(
             &c.snapshot,
             lo_eff.as_deref(),
             c.after.as_deref(),
@@ -1446,6 +1444,104 @@ pub unsafe extern "C" fn ebony_subscription_free(sub: *mut EbonySubscription) {
     }
 }
 
+/// 带历史补齐的变更游标句柄（DD-131）。
+pub struct EbonyWatch {
+    w: crate::Watcher,
+}
+
+/// 创建带历史补齐的变更游标。
+///
+/// `since_seqno` 为起始位置（`u64::MAX` = 只看新写）；早于回收下界返回
+/// `EBONY_ERR_SEQNO_TOO_OLD`(16)。
+///
+/// # Safety
+///
+/// `db` 有效；`err` 可为 null。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_watch_new(
+    db: *mut EbonyDb,
+    since_seqno: u64,
+    err: *mut EbonyError,
+) -> *mut EbonyWatch {
+    let r = guard(err, || {
+        // SAFETY: 调用方契约保证 `db` 有效（null 会被拒绝）。
+        let h = unsafe { db_ref(db)? };
+        Ok(Box::into_raw(Box::new(EbonyWatch {
+            w: h.db.watch(since_seqno)?,
+        })))
+    });
+    match r {
+        Ok(p) => p,
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+/// 轮询一批变更。
+///
+/// 返回 `1` = 已回调一批；`0` = 超时无变更；负值 = 错误码。
+/// `ops` 只在回调期间有效；补齐批次的 `value` 恒为空（只给 key + 增删）。
+///
+/// # Safety
+///
+/// `w` 来自 [`ebony_watch_new`] 且未归还；`cb` 在回调期间可调用。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_watch_poll(
+    w: *mut EbonyWatch,
+    timeout_ms: u64,
+    cb: EbonyChangeCb,
+    ctx: *mut c_void,
+    err: *mut EbonyError,
+) -> c_int {
+    let r = guard(err, || {
+        if w.is_null() {
+            return Err(Error::InvalidOptions("watch 句柄为 null".into()));
+        }
+        let cb = cb.ok_or_else(|| Error::InvalidOptions("ebony_watch_poll 需要回调函数".into()))?;
+        // SAFETY: 调用方契约保证 `w` 有效。
+        let h = unsafe { &mut *w };
+        let Some(batch) = h.w.poll(Duration::from_millis(timeout_ms)) else {
+            return Ok(0);
+        };
+        let ops: Vec<EbonyOp> = batch
+            .changes
+            .iter()
+            .map(|c| EbonyOp {
+                key: c.key.as_ptr(),
+                key_len: c.key.len(),
+                value: c
+                    .value
+                    .as_deref()
+                    .map_or(ptr::null(), |v: &[u8]| v.as_ptr()),
+                value_len: c.value.as_ref().map_or(0, |v| v.len()),
+                is_delete: u8::from(c.kind == crate::ChangeKind::Delete),
+            })
+            .collect();
+        IN_CALLBACK.with(|f| f.set(true));
+        // SAFETY: 调用方契约保证 `cb` 可调用；`ops` 在调用期间有效。
+        unsafe { cb(ctx, ops.as_ptr(), ops.len(), batch.seqno) };
+        IN_CALLBACK.with(|f| f.set(false));
+        Ok(1)
+    });
+    match r {
+        Ok(v) => v,
+        Err(c) => c,
+    }
+}
+
+/// 归还变更游标句柄。
+///
+/// # Safety
+///
+/// `w` 必须来自 [`ebony_watch_new`]，且只能归还一次。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_watch_free(w: *mut EbonyWatch) {
+    if w.is_null() {
+        return;
+    }
+    // SAFETY: 调用方契约保证 `w` 来自 `Box::into_raw` 且只归还一次。
+    drop(unsafe { Box::from_raw(w) });
+}
+
 // ---------------------------------------------------------------------------
 // 维护
 // ---------------------------------------------------------------------------
@@ -1516,12 +1612,13 @@ pub struct EbonyOptions {
     opts: Options,
 }
 
-/// 不透明快照句柄（M0.4）：冻结创建时刻的 Version + memtable 身份。
+/// 不透明快照句柄（M0.4 / DD-130）：冻结创建时刻的读视图。
 ///
-/// 语义与 [`DB::scan_snapshot`] 一致：**当前视图**快照，不是时间点读
-/// （时间点读需要 SST entry 带 seqno，属格式 v2）。
+/// 只持 [`ReadHandle`](crate::db::ReadHandle) + [`ScanSnapshot`](crate::ScanSnapshot)：
+/// `ebony_snapshot_new_at` 取到的是**时间点快照**（格式 v2 起支持），
+/// 且句柄**可以比 `ebony_db_t` 活得久**（各自归还即可，无需先归还 db）。
 pub struct EbonySnapshot {
-    db: *const EbonyDb,
+    reader: crate::db::ReadHandle,
     snap: crate::ScanSnapshot,
 }
 
@@ -1907,14 +2004,18 @@ fn stats_json(db: &DB) -> String {
     out.push_str(",\"level_bytes\":");
     out.push_str(&json_u64_slice(&s.level_bytes));
     out.push_str(&format!(
-        ",\"sst_bytes\":{},\"memtable_bytes\":{},\"vlog_live_bytes\":{},\"vlog_garbage_bytes\":{},\"vlog_segments\":{},\"open_tables\":{},\"seqno\":{}",
+        ",\"sst_bytes\":{},\"memtable_bytes\":{},\"vlog_live_bytes\":{},\"vlog_garbage_bytes\":{},\"vlog_segments\":{},\"open_tables\":{},\"seqno\":{},\"snapshot_count\":{},\"min_retained_seqno\":{},\"retained_versions\":{},\"watcher_count\":{}",
         s.sst_bytes,
         s.memtable_bytes,
         s.vlog_live_bytes,
         s.vlog_garbage_bytes,
         s.vlog_segments,
         s.open_tables,
-        s.seqno
+        s.seqno,
+        s.snapshot_count,
+        s.min_retained_seqno,
+        s.retained_versions,
+        s.watcher_count
     ));
     out.push_str(&format!(
         ",\"block_cache\":{{\"hits\":{},\"misses\":{},\"ratio\":{},\"used_bytes\":{},\"inserts\":{},\"evictions\":{}}}",
@@ -2486,7 +2587,7 @@ pub unsafe extern "C" fn ebony_snapshot_new(
         // SAFETY: 上面已判非空。
         let h = unsafe { &*db };
         Ok(Box::into_raw(Box::new(EbonySnapshot {
-            db,
+            reader: h.db.read_handle(),
             snap: h.db.scan_snapshot(),
         })))
     });
@@ -2496,6 +2597,50 @@ pub unsafe extern "C" fn ebony_snapshot_new(
     }
 }
 
+/// 在指定 seqno 上创建历史快照（DD-130）。
+///
+/// `seqno >= 当前` 取当前；早于回收下界返回 `EBONY_ERR_SNAPSHOT_TOO_OLD`(14)。
+///
+/// # Safety
+///
+/// `db` 有效；`err` 可为 null。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_snapshot_new_at(
+    db: *const EbonyDb,
+    seqno: u64,
+    err: *mut EbonyError,
+) -> *mut EbonySnapshot {
+    let r = guard(err, || {
+        if db.is_null() {
+            return Err(Error::InvalidOptions("db 句柄为 null".into()));
+        }
+        // SAFETY: 上面已判非空。
+        let h = unsafe { &*db };
+        Ok(Box::into_raw(Box::new(EbonySnapshot {
+            reader: h.db.read_handle(),
+            snap: h.db.snapshot_at(seqno)?,
+        })))
+    });
+    match r {
+        Ok(p) => p,
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+/// 快照读位置（创建时的 `read_seq`）。
+///
+/// # Safety
+///
+/// `snap` 有效。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_snapshot_seqno(snap: *const EbonySnapshot) -> u64 {
+    if snap.is_null() {
+        return 0;
+    }
+    // SAFETY: 调用方契约保证 `snap` 有效。
+    unsafe { (&*snap).snap.read_seq }
+}
+
 /// 快照上的点查。命中时 `*out_value` 非空，需用 [`ebony_bytes_free`] 归还。
 ///
 /// 实现上借用扫描路径（区间 `[key, key||0x00)` 恰好只含该 key），因此与
@@ -2503,7 +2648,7 @@ pub unsafe extern "C" fn ebony_snapshot_new(
 ///
 /// # Safety
 ///
-/// `snap` 有效（其 `db` 仍有效）；`err` 可为 null。
+/// `snap` 有效（句柄独立持 `core`，db 已归还也安全）；`err` 可为 null。
 #[no_mangle]
 pub unsafe extern "C" fn ebony_snapshot_get(
     snap: *const EbonySnapshot,
@@ -2524,9 +2669,10 @@ pub unsafe extern "C" fn ebony_snapshot_get(
         let mut hi = Vec::with_capacity(k.len() + 1);
         hi.extend_from_slice(k);
         hi.push(0);
-        // SAFETY: 快照创建时保证 `db` 有效，且文档要求 snapshot 先于 db 释放。
-        let h = unsafe { &*s.db };
-        let (rows, _) = h.db.scan_page_with(&s.snap, Some(k), None, Some(&hi), 1)?;
+        // SAFETY: 句柄独立持 `core`，不借 db。
+        let (rows, _) = s
+            .reader
+            .scan_page_with(&s.snap, Some(k), None, Some(&hi), 1)?;
         // SAFETY: 调用方契约保证出参可写。
         unsafe {
             match rows.into_iter().next() {
@@ -2573,17 +2719,17 @@ pub unsafe extern "C" fn ebony_snapshot_multi_get(
         let ks = unsafe { std::slice::from_raw_parts(keys, n) };
         // SAFETY: 同上。
         let os = unsafe { std::slice::from_raw_parts_mut(out, n) };
-        // SAFETY: 快照创建时保证 `db` 有效。
+        // SAFETY: 调用方契约保证 `snap` 有效。
         let s = unsafe { &*snap };
-        // SAFETY: 同上。
-        let h = unsafe { &*s.db };
         for (i, ksl) in ks.iter().enumerate() {
             // SAFETY: 调用方契约保证每个 slice 可读。
             let k = unsafe { slice_ref(ksl) };
             let mut hi = Vec::with_capacity(k.len() + 1);
             hi.extend_from_slice(k);
             hi.push(0);
-            let (rows, _) = h.db.scan_page_with(&s.snap, Some(k), None, Some(&hi), 1)?;
+            let (rows, _) = s
+                .reader
+                .scan_page_with(&s.snap, Some(k), None, Some(&hi), 1)?;
             os[i].key = ptr::null_mut();
             os[i].key_len = 0;
             match rows.into_iter().next() {
@@ -2696,7 +2842,7 @@ unsafe fn make_snapshot_cursor(
             }
         };
         Ok(Box::into_raw(Box::new(EbonyCursor {
-            db: s.db,
+            reader: s.reader.clone(),
             snapshot: s.snap.clone(),
             lo: lo_v,
             hi: hi_v,
@@ -2714,7 +2860,11 @@ unsafe fn make_snapshot_cursor(
     }
 }
 
-/// 归还快照句柄。**必须先于 `ebony_db_free`**。
+/// 归还快照句柄。
+///
+/// 顺序无关：句柄独立持 `core`（[`ReadHandle`](crate::db::ReadHandle)），
+/// **可以晚于 `ebony_db_free` 归还**，只是晚归还期间水位一直钉着（见
+/// `ebony_stats` JSON 的 `snapshot_count`）。
 ///
 /// # Safety
 ///

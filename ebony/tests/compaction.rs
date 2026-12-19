@@ -2,7 +2,8 @@
 //!
 //! 覆盖 04 篇的关键语义：
 //!
-//! - 同 key 多版本在 compaction 后**只留最新**（靠来源 rank，而非 entry 里的 seqno —— DD-015）；
+//! - 同 key 多版本在 compaction 后**只留 seqno 最大的那个**（格式 v2 起由 entry
+//!   里的 seqno 决定，取代了 DD-015 的来源 rank）；
 //! - `trivial move` 零字节重写，只改 manifest；
 //! - 墓碑只在最底层被丢弃（DD-012），否则保留；
 //! - 输出按 `target_file_bytes` 在 key 边界切分；
@@ -40,7 +41,9 @@ fn make_sst(
         },
     )
     .unwrap();
-    let mut seq = sst_id * 100;
+    // 格式 v2 的胜出规则是"同 key 取 seqno 最大者"，所以测试数据必须满足真实
+    // 写路径的不变量：层越浅越新（L0 的写一定晚于 L1）。
+    let mut seq = (9 - u64::from(level.min(9))) * 1_000_000 + sst_id * 100;
     for (k, v) in entries {
         seq += 1;
         match v {

@@ -27,6 +27,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::db::WriteOp;
+use crate::watermark::{WatermarkPin, WatermarkRegistry};
 
 /// 一条变更的类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,14 +42,22 @@ pub struct Change {
     pub key: Vec<u8>,
     pub kind: ChangeKind,
     /// 仅当订阅时 `include_values = true` 才带值（delete 恒为 `None`）。
+    ///
+    /// `watch(since_seqno)` 的**窗口补齐**批次恒为 `None`：补齐只给"净变更"
+    /// （key + 增删），需要值请按 key 再点查。
     pub value: Option<Vec<u8>>,
+    /// 该 op 的落盘 seqno（格式 v2 起每个版本都带 seqno）。
+    pub seqno: u64,
 }
 
 /// 一批变更（= 一次写调用产生的全部 op，顺序与调用方给的一致）。
 #[derive(Debug)]
 pub struct ChangeBatch {
-    /// 本进程内的投递批次号（从 1 开始；**不是**落盘 seqno）。
+    /// 本批**最后一条** op 的落盘 seqno（也是实时投递的批次序号）。
     pub seqno: u64,
+    /// 本批覆盖到的最大 seqno：批内 op 的 seqno 落在 `(seqno - len + 1, seqno]`。
+    /// 消费方用它推进"已读位置"，窗口补齐与实时队列以它分界。
+    pub up_to_seqno: u64,
     pub changes: Vec<Change>,
 }
 
@@ -130,7 +139,9 @@ impl Registry {
     }
 
     /// 写路径调用：把一批变更推进每个订阅的队列。**不回调、不阻塞**。
-    pub(crate) fn publish(&self, seqno: u64, ops: &[WriteOp]) {
+    ///
+    /// `first_seqno`/`last_seqno` 是本批 op 的落盘 seqno 区间（闭区间，长度 = `ops.len()`）。
+    pub(crate) fn publish(&self, first_seqno: u64, last_seqno: u64, ops: &[WriteOp]) {
         // LOCK-ORDER: L9a registry
         let subs = self.lock();
         if subs.is_empty() {
@@ -144,7 +155,9 @@ impl Registry {
             let batch = match cache.iter().find(|(k, _)| *k == key) {
                 Some((_, b)) => Arc::clone(b),
                 None => {
-                    let Some(built) = build_batch(seqno, ops, key.0, key.1.as_deref()) else {
+                    let Some(built) =
+                        build_batch(first_seqno, last_seqno, ops, key.0, key.1.as_deref())
+                    else {
                         continue; // 本批没有命中该前缀的变更：不投递、不占队列
                     };
                     let b = Arc::new(built);
@@ -165,15 +178,17 @@ impl Registry {
 /// 按订阅需求构建变更批次；`with_values = false` 时不克隆 value。
 /// `prefix` 非空时只保留命中前缀的 op；一个都没有则返回 `None`（不投递空批次）。
 fn build_batch(
-    seqno: u64,
+    first_seqno: u64,
+    last_seqno: u64,
     ops: &[WriteOp],
     with_values: bool,
     prefix: Option<&[u8]>,
 ) -> Option<ChangeBatch> {
     let changes: Vec<Change> = ops
         .iter()
-        .filter(|(k, _)| prefix.map_or(true, |p| k.starts_with(p)))
-        .map(|(k, v)| Change {
+        .enumerate()
+        .filter(|(_, (k, _))| prefix.map_or(true, |p| k.starts_with(p)))
+        .map(|(i, (k, v))| Change {
             key: k.clone(),
             kind: if v.is_some() {
                 ChangeKind::Put
@@ -181,12 +196,17 @@ fn build_batch(
                 ChangeKind::Delete
             },
             value: if with_values { v.clone() } else { None },
+            seqno: first_seqno + i as u64,
         })
         .collect();
     if changes.is_empty() {
         return None;
     }
-    Some(ChangeBatch { seqno, changes })
+    Some(ChangeBatch {
+        seqno: last_seqno,
+        up_to_seqno: last_seqno,
+        changes,
+    })
 }
 
 /// 变更订阅句柄。`Drop` 时自动注销（写路径不再为它构造批次）。
@@ -298,5 +318,130 @@ impl Drop for Subscription {
         }
         // 即便已经不在表里也要关：唤醒可能正阻塞在 `recv_timeout` 的消费者。
         self.close();
+    }
+}
+
+/// 带**历史补齐**的变更游标（DD-131，`DB::watch(since_seqno)`）。
+///
+/// `Subscription` 只从订阅时刻起投递；`Watcher` 把它补成"从 `since_seqno` 起的
+/// 完整变更流"：
+///
+/// 1. 创建时先注册实时订阅（保证不漏后续写），再扫描 `(since, now]` 的**净变更**
+///    窗口（同 key 取窗口内最大版本；墓碑 = `Delete`）；`now` 即补齐与实时的分界
+///    `up_to_seqno`。
+/// 2. `poll` 先交付补齐批次，再交付实时批次（只收 `seqno > up_to_seqno` 的，
+///    避免重叠）。
+/// 3. 每交付一批，水位前移（`_pin` 重新钉到最新位置），旧版本从此可被回收。
+///
+/// 补齐上限由 `Options::watch_max_catchup_bytes` 控制：窗口内数据量超限时
+/// `DB::watch` 直接返回 [`crate::Error::SeqnoTooOld`]，不返回半份结果。
+pub struct Watcher {
+    /// 实时订阅（窗口补齐完成之后的新写）。
+    sub: Subscription,
+    /// 水位注册表：`poll` 前移时重新 `pin`。
+    reg: Arc<WatermarkRegistry>,
+    /// 当前水位凭证（钉住"还没交付完的最小位置"）。
+    pin: WatermarkPin,
+    /// 已经交付到的 seqno（含）。
+    since_seqno: u64,
+    /// 补齐与实时队列的分界：实时队列只交付 `seqno > up_to_seqno` 的批次。
+    up_to_seqno: u64,
+    /// 待交付的补齐批次。
+    pending: VecDeque<Arc<ChangeBatch>>,
+    /// 存活的 Watcher 计数（`stats` 用）：Drop 时减一。
+    count: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Watcher {
+    /// 由 `Core::watch` 构造（补齐批次已算好）。
+    pub(crate) fn new(
+        sub: Subscription,
+        reg: Arc<WatermarkRegistry>,
+        pin: WatermarkPin,
+        since_seqno: u64,
+        up_to_seqno: u64,
+        pending: VecDeque<Arc<ChangeBatch>>,
+        count: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Self {
+        Watcher {
+            sub,
+            reg,
+            pin,
+            since_seqno,
+            up_to_seqno,
+            pending,
+            count,
+        }
+    }
+
+    /// 已经交付到的 seqno（含）。下次 `poll` 从这里之后继续。
+    pub fn since_seqno(&self) -> u64 {
+        self.since_seqno
+    }
+
+    /// 当前钉住的水位（低于它的版本已可回收）。
+    pub fn min_retained_seqno(&self) -> u64 {
+        self.pin.seqno()
+    }
+
+    /// 取下一批变更（最多等 `timeout`）；`None` = 超时或无新变更。
+    pub fn poll(&mut self, timeout: Duration) -> Option<Arc<ChangeBatch>> {
+        // 补齐批次优先：它们覆盖 `(since, up_to_seqno]`，必须早于实时批次交付。
+        if let Some(b) = self.pending.pop_front() {
+            self.advance(b.up_to_seqno);
+            return Some(b);
+        }
+        // 实时队列：跳过与补齐重叠的批次（seqno <= up_to_seqno）。
+        while let Some(b) = self.sub.try_recv() {
+            if b.seqno > self.up_to_seqno {
+                self.advance(b.up_to_seqno);
+                return Some(b);
+            }
+        }
+        let b = self.sub.recv_timeout(timeout)?;
+        if b.seqno > self.up_to_seqno {
+            self.advance(b.up_to_seqno);
+            Some(b)
+        } else {
+            // 极少数情况下 recv_timeout 抢先取到一条重叠批次：下一次 poll 继续。
+            None
+        }
+    }
+
+    /// 交付位置前移：`since_seqno` 与水位一起推进（旧位置从此可回收）。
+    fn advance(&mut self, up_to: u64) {
+        if up_to <= self.since_seqno {
+            return;
+        }
+        self.since_seqno = up_to;
+        if up_to > self.up_to_seqno {
+            self.up_to_seqno = up_to;
+        }
+        if up_to > self.pin.seqno() {
+            self.pin = self.reg.pin(up_to);
+        }
+    }
+
+    /// 队列满而丢弃的批次数（透传底层订阅）。
+    pub fn dropped_events(&self) -> u64 {
+        self.sub.dropped_events()
+    }
+}
+
+impl std::fmt::Debug for Watcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Watcher")
+            .field("since_seqno", &self.since_seqno)
+            .field("up_to_seqno", &self.up_to_seqno)
+            .field("pending", &self.pending.len())
+            .field("dropped", &self.sub.dropped_events())
+            .finish()
+    }
+}
+
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        self.count
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
 }

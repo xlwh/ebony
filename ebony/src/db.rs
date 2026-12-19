@@ -59,6 +59,9 @@ use crate::types::wal_record::{WalOp, WalValue, WriteBatch as WalBatch};
 use crate::vlog::gc::{GcOptions, GcOutcome};
 use crate::vlog::stats::VlogStats;
 use crate::vlog::{VlogError, VlogReader, VlogWriter};
+use crate::watch::{Change, ChangeBatch, ChangeKind, Watcher};
+use crate::watermark::{WatermarkPin, WatermarkRegistry};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -185,6 +188,14 @@ pub struct DbStats {
     pub block_cache: BlockCacheStats,
     /// 已提交的最大 seqno。
     pub seqno: u64,
+    /// 存活的扫描快照 / watch 水位数（DD-130）。
+    pub snapshot_count: usize,
+    /// 最小保留水位：低于它的历史版本可被回收。
+    pub min_retained_seqno: u64,
+    /// 近似保留版本数（存活 SST 条目总数 + memtable 条目数，至少 1）。
+    pub retained_versions: u64,
+    /// 存活的 [`crate::Watcher`] 数。
+    pub watcher_count: usize,
 }
 
 /// 可注入的毫秒时钟（DD-095）：TTL 判定统一走它，测试才能不 sleep 地验证过期。
@@ -389,11 +400,12 @@ pub struct Options {
     pub vlog_gc_min_bytes: u64,
     /// 自动 vLog GC（S5）：后台 worker 在**空闲窗口**里自己跑一轮 GC。
     ///
-    /// 触发条件：开关打开 + 只读库除外 + 距最近一次写入 ≥ [`Self::vlog_gc_idle_ms`]
-    /// + 没有任务（flush / compaction）正在读 vLog + 且满足其一：vLog 总增长量
-    /// （相对上次自动 GC）≥ [`Self::vlog_gc_min_bytes`]，或全局垃圾量
-    /// ≥ 同一阈值。GC 仍是**整库写锁内的长操作**（扫段 + 拷活 value + 回写 ref），
-    /// 只有"没有写者在等"时做才不伤尾延迟。
+    /// 触发条件：开关打开 + 只读库除外 + 距最近一次写入 ≥
+    /// [`Self::vlog_gc_idle_ms`] + 没有任务（flush / compaction）正在读 vLog +
+    /// 且满足其一：vLog 总增长量（相对上次自动 GC）≥
+    /// [`Self::vlog_gc_min_bytes`]，或全局垃圾量 ≥ 同一阈值。GC 仍是
+    /// **整库写锁内的长操作**（扫段 + 拷活 value + 回写 ref），只有"没有写者在等"时做
+    /// 才不伤尾延迟。
     ///
     /// **默认关**：它会在读空闲时改变磁盘状态（回收段），需要 A/B 与文档跟得上。
     /// 只读库 / 纯内存库不启线程，自然也不会触发。
@@ -453,6 +465,21 @@ pub struct Options {
     /// compaction 串行锁，必须由调用方分批。
     /// `0` = 不限制。
     pub drop_range_max_bytes: u64,
+    /// 快照最长存活时间（毫秒，默认 `None` = 不限制，DD-130）。
+    ///
+    /// 超龄快照的读一律返回 `SNAPSHOT_TOO_OLD`(14)：宁可报错，也不静默返回
+    /// "比请求更新的值"。这是忘记释放快照导致磁盘无限增长时的兜底闸门。
+    pub max_snapshot_age: Option<u64>,
+    /// `watch(since_seqno)` 窗口补齐的扫描字节上限（默认 256MiB，DD-131）。
+    ///
+    /// 补齐成本与"窗口内数据量"成正比；超过上限直接报 `SEQNO_TOO_OLD`(16)，
+    /// 不返回半份结果。
+    pub watch_max_catchup_bytes: u64,
+    /// 是否允许**非当前**的历史快照（`snapshot_at(seqno)`，默认 `true`，DD-130）。
+    ///
+    /// 关掉后 `snapshot_at` 只接受"当前"位置（等价 M0 的 snapshot 语义），
+    /// 任何更旧的 seqno 一律返回 `SNAPSHOT_TOO_OLD`(14)。
+    pub snapshot_enabled: bool,
     /// 毫秒时钟注入点（DD-095）：`None` = 系统时钟。可在测试里注入假时钟。
     pub clock: Option<Clock>,
 }
@@ -560,6 +587,10 @@ impl Options {
             // 默认 fail-fast：拿到锁就开，拿不到立刻报 LOCKED。
             lock_timeout: std::time::Duration::ZERO,
             drop_range_max_bytes: 8 * 1024 * 1024 * 1024,
+            // 默认不设硬上限：靠 docs + stats() 提醒调用方及时释放快照。
+            max_snapshot_age: None,
+            watch_max_catchup_bytes: 256 * 1024 * 1024,
+            snapshot_enabled: true,
             clock: None,
         }
     }
@@ -699,6 +730,14 @@ pub enum Error {
     ///
     /// **不可重试**（重试不会变好），也不是数据损坏：需要升级引擎才能打开。
     FormatUnsupported(String),
+    /// 请求的快照序号过旧：需要的历史版本已被 flush / compaction 丢弃（DD-130）。
+    ///
+    /// 调用方应重新取 `snapshot()` 或从头扫全量；这不是数据损坏。
+    SnapshotTooOld(String),
+    /// `watch(since_seqno)` 的起点早于当前保留水位（DD-131），无法补齐窗口内的变更。
+    ///
+    /// 调用方应改用 `snapshot()` 做一次全量对齐后再订阅。
+    SeqnoTooOld(String),
     /// 在既有错误上补充**进度上下文**（如"已提交到第 3/7 组"）。
     ///
     /// 只改 [`Display`](std::fmt::Display)；[`Error::code`] 与"是否致命写错误"的
@@ -721,6 +760,8 @@ impl std::fmt::Display for Error {
             Error::Stalled(m) => write!(f, "写入被水位拒绝（可重试）: {m}"),
             Error::Locked(m) => write!(f, "目录被占用（可重试）: {m}"),
             Error::FormatUnsupported(m) => write!(f, "格式版本不受支持（需要升级引擎）: {m}"),
+            Error::SnapshotTooOld(m) => write!(f, "快照序号过旧（历史版本已回收）: {m}"),
+            Error::SeqnoTooOld(m) => write!(f, "watch 起点过旧（变更窗口不可补齐）: {m}"),
             Error::Context(ctx, inner) => write!(f, "{ctx}；{inner}"),
         }
     }
@@ -785,6 +826,10 @@ pub enum ErrorCode {
     Locked = 12,
     /// 磁盘格式版本高于本引擎支持（DD-102）。**不可重试**，需要升级引擎。
     FormatUnsupported = 13,
+    /// 快照序号早于保留水位，历史版本已被回收（DD-130）。**可重试**（重取快照）。
+    SnapshotTooOld = 14,
+    /// `watch` 的起点序号早于保留水位（DD-131）。**需要全量对齐**，不能重试原参数。
+    SeqnoTooOld = 16,
 }
 
 impl ErrorCode {
@@ -809,6 +854,8 @@ impl ErrorCode {
             11 => ErrorCode::InternalPanic,
             12 => ErrorCode::Locked,
             13 => ErrorCode::FormatUnsupported,
+            14 => ErrorCode::SnapshotTooOld,
+            16 => ErrorCode::SeqnoTooOld,
             _ => return None,
         })
     }
@@ -830,6 +877,8 @@ impl Error {
             Error::Stalled(_) => ErrorCode::Stalled,
             Error::Locked(_) => ErrorCode::Locked,
             Error::FormatUnsupported(_) => ErrorCode::FormatUnsupported,
+            Error::SnapshotTooOld(_) => ErrorCode::SnapshotTooOld,
+            Error::SeqnoTooOld(_) => ErrorCode::SeqnoTooOld,
             Error::Context(_, inner) => inner.code(),
         }
     }
@@ -941,11 +990,18 @@ struct Core {
     pending_sst_sync: Vec<u64>,
     /// 正在执行 checkpoint（防止 flush 提交在 WAL 热时递归触发 checkpoint）。
     in_checkpoint: bool,
-    /// 存活的扫描快照数（DD-108）。
+    /// 存活的扫描快照 / watch 的水位注册表（DD-130）。
     ///
     /// 不能用 `Arc::strong_count(&self.version)` 判断：`Arc::make_mut` 在有无快照
     /// 两种情况下都会让 `self.version` 变成唯一引用，事后看不出"还有读者"。
-    snapshot_pins: Arc<AtomicUsize>,
+    watermarks: Arc<WatermarkRegistry>,
+    /// 已被物理回收的版本下界（DD-130）：`seqno < reclaim_floor` 的历史版本可能
+    /// 已被 compaction / vLog GC 丢弃，不能再作为快照 / watch 的起点。
+    ///
+    /// 只增不减（`fetch_max`）。没有跑过任何 compaction/GC 时保持 0。
+    reclaim_floor: Arc<AtomicU64>,
+    /// 存活的 [`crate::Watcher`] 数（stats 用）。
+    watcher_pins: Arc<AtomicUsize>,
     block_cache: Arc<BlockCache>,
     /// 已转只读（分配失败等不可恢复的写侧故障）。
     read_only: bool,
@@ -980,8 +1036,6 @@ struct Core {
     _lock: Option<crate::lock::DirLock>,
     /// 变更订阅者注册表（M5，DD-110）。写路径在**写锁内**非阻塞投递。
     watchers: crate::watch::Registry,
-    /// 投递批次号（仅本进程内有效，重启归零；不是落盘 seqno）。
-    change_seqno: u64,
     /// 最近一次写入的时刻（unix 毫秒，S5）：自动 GC 的"空闲窗口"判据。
     last_write_ms: u64,
     /// 正在**锁外读 vLog** 的长 IO 数（flush/compaction，S5）。
@@ -1046,6 +1100,10 @@ struct FlushTask {
     segments: Vec<SegmentMeta>,
     /// 读 vLog 的计数守卫（S5）：任务活多久，计数就 +1 多久。
     _vlog_read: VlogReadGuard,
+    /// 仍在活跃水位以上的版本下界（DD-130）；flush 只为快照保留这么多历史。
+    min_seqno: u64,
+    /// 水位以下额外保留的最旧版本条数（默认 1）。
+    extra_old: usize,
 }
 
 /// 一次 staged compaction 的全部输入：`compact_prepare` 在写锁内产出，`compact_run`
@@ -1064,8 +1122,21 @@ struct CompactTask {
     now: u64,
     /// 归并并行度（S5，`Options::compaction_threads`）；写锁内取一次。
     merge_threads: usize,
+    /// 仍在活跃水位以上的版本下界（DD-130）；写锁内取一次。
+    min_retained_seqno: u64,
     /// 读 vLog 的计数守卫（S5）。
     _vlog_read: VlogReadGuard,
+}
+
+/// 一个 vLog 实体在 GC 眼里的角色（DD-130）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RefRole {
+    /// 没有任何保留版本引用它 ⇒ 可回收。
+    Dead,
+    /// 被 key 的**最新**版本引用 ⇒ 可搬移（GC 以新 seqno 回写 put，语义不变）。
+    Movable,
+    /// 只被锚点或更老的保留版本引用 ⇒ 不能回收，也不能搬移；所在段只能跳过。
+    Pinned,
 }
 
 impl Core {
@@ -1319,7 +1390,9 @@ impl Core {
             pending_edits: Vec::new(),
             pending_sst_sync: Vec::new(),
             in_checkpoint: false,
-            snapshot_pins: Arc::new(AtomicUsize::new(0)),
+            watermarks: Arc::new(WatermarkRegistry::new()),
+            reclaim_floor: Arc::new(AtomicU64::new(0)),
+            watcher_pins: Arc::new(AtomicUsize::new(0)),
             block_cache,
             read_only,
             vlog_writer,
@@ -1336,7 +1409,6 @@ impl Core {
             last_vlog_seg: None,
             _lock: lock,
             watchers: crate::watch::Registry::default(),
-            change_seqno: 0,
             last_write_ms: open_ms,
             vlog_readers: Arc::new(AtomicUsize::new(0)),
         };
@@ -1736,9 +1808,10 @@ impl Core {
         //
         // 放在最后：只有整批都真正进了 WAL + memtable（即调用方会拿到 Ok）才
         // 产生事件。失败路径不能发事件 —— 否则订阅方会看到"从未发生"的写。
-        self.change_seqno += 1;
-        let seqno = self.change_seqno;
-        self.watchers.publish(seqno, ops);
+        //
+        // `seqno` 是**落盘序号**（DD-130）：订阅方可以把它记下来当 `watch(since)`
+        // 的起点，重启后仍成立。
+        self.watchers.publish(base, self.seqno, ops);
         Ok(())
     }
 
@@ -1893,10 +1966,11 @@ impl Core {
             }
         };
         let mut out = Vec::with_capacity(keys.len());
+        let read_seq = self.seqno;
         for k in keys {
             Counters::inc(&self.counters.gets);
             let r = self
-                .lookup_inner_via(k, &resolve)
+                .lookup_inner_via(k, read_seq, &resolve)
                 .and_then(|(found, probed)| {
                     self.counters.get_levels.record(probed);
                     match found {
@@ -2176,7 +2250,25 @@ impl Core {
             open_tables: self.tables.open_count(),
             block_cache: self.block_cache.stats(),
             seqno: self.seqno,
+            snapshot_count: self.watermarks.count(),
+            min_retained_seqno: self.min_retained_seqno(),
+            retained_versions: self.retained_versions(),
+            watcher_count: self.watcher_pins.load(AtomicOrdering::Relaxed),
         }
+    }
+
+    /// 近似保留版本数（DD-130）：存活 SST 的条目总数 + memtable 条目数，至少 1。
+    ///
+    /// 不精确（compaction 后未重算、忽略已冻结 imm），只用于观测"历史版本堆了
+    /// 多少"，不参与任何正确性判定。
+    fn retained_versions(&self) -> u64 {
+        let mut n: u64 = self.mem.count();
+        for level in 0..=self.opts.levels.max_level {
+            for f in self.version.files_at_level(level) {
+                n = n.saturating_add(f.entry_count);
+            }
+        }
+        n.max(1)
     }
 
     // ------------------------------------------------------------------
@@ -2215,9 +2307,86 @@ impl Core {
         }
     }
 
+    /// 在给定快照上点查（DD-130）:与 [`Self::get`] 同语义，只是可见性上界是
+    /// `snapshot.read_seq`，因此能读到该 seqno 当时的值（含已被覆盖的旧版本）。
+    ///
+    /// 快照过期（早于回收下界且超过 `max_snapshot_age`）返回
+    /// [`crate::Error::SnapshotTooOld`]；返回"更新的值"是最坏的失败模式，所以宁可报错。
+    pub fn get_at(&self, snapshot: &ScanSnapshot, key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+        Counters::inc(&self.counters.gets);
+        self.check_snapshot_age(snapshot)?;
+        let (found, _) = self.lookup_inner_via(key, snapshot.read_seq, &|id, lv| {
+            Ok(self.tables.get(id, lv)?)
+        })?;
+        match found {
+            None => Ok(None),
+            Some(found) => self.resolve_found(found),
+        }
+    }
+
     /// 该 key 当前最新版本的引用（GC 判活用，不解析 value 实体）。
     pub fn current_ref(&self, key: &[u8]) -> Result<Option<ValueRef>, Error> {
         Ok(self.lookup(key)?.map(|f| f.value_ref))
+    }
+
+    /// `old` 这个 vLog 引用在 GC 眼里的角色（DD-130）。
+    ///
+    /// 保留版本与 compaction 的保留规则一一对应：
+    ///   - `seqno >= min_retained_seqno` 的全部版本；
+    ///   - **全局最新**那一条（每个 key 至少留一条）；
+    ///   - 水位视图可见的"锚点"（`seqno <= min` 的最大者）。
+    ///
+    /// 判活口径必须**严于等于** compaction 的保留口径，漏了锚点就会出现
+    /// "SST 里留着版本、vLog 却被回收"的悬空引用。
+    ///
+    /// 但"不能回收"不等于"可以搬移"：GC 搬移的收尾是 `write_refs_direct`，
+    /// 它把该值当成一次**新写**（新 seqno）回写，因此只有最新版本的引用能搬；
+    /// 锚点/更老的版本一旦搬移就等于把老值复活成最新值（io_throttle 用例抓到）。
+    /// 这类段只能整段跳过。
+    fn ref_role(&self, key: &[u8], old: ValueRef) -> Result<RefRole, Error> {
+        let min = self.retention_floor();
+        // 先收集全部版本的 (seqno, ref)：同 key 版本数很少（水位兜底 1 条 + 活跃水位
+        // 以上），一次收集不构成负担，换来"全局最新"判定的直白实现。
+        let mut versions: Vec<(u64, ValueRef)> = Vec::new();
+        // ① memtable + 冻结 imm（同 key 按 seqno 降序）。
+        for m in std::iter::once(&*self.mem).chain(self.imm.iter().map(|m| &**m)) {
+            for e in m.iter_from(key) {
+                if e.user_key() != key {
+                    break;
+                }
+                versions.push((e.seqno(), e.value_ref));
+            }
+        }
+        // ② 各层 SST。
+        for level in 0..=self.opts.levels.max_level {
+            for f in self.version.files_at_level(level) {
+                if key < f.smallest_key.as_slice() || key > f.largest_key.as_slice() {
+                    continue;
+                }
+                let reader = self.tables.get(f.sst_id, level)?;
+                for v in reader.versions(key)? {
+                    versions.push((v.seqno, v.value_ref));
+                }
+            }
+        }
+        let newest_seq = versions.iter().map(|(s, _)| *s).max().unwrap_or(0);
+        // 最新版本的引用：只有它能被 GC 搬移（搬移 = 以新 seqno 回写一次 put）。
+        if let Some((_, r)) = versions.iter().find(|(s, _)| *s == newest_seq) {
+            if *r == old && !old.is_tombstone() {
+                return Ok(RefRole::Movable);
+            }
+        }
+        // 水位视图的锚点：`seqno <= min` 的最大者（没有就与 newest 合并）。
+        let anchor = versions
+            .iter()
+            .map(|(s, _)| *s)
+            .filter(|s| *s < min)
+            .max()
+            .unwrap_or(newest_seq);
+        let live = versions
+            .iter()
+            .any(|(seq, r)| !r.is_tombstone() && *r == old && (*seq >= min || *seq == anchor));
+        Ok(if live { RefRole::Pinned } else { RefRole::Dead })
     }
 
     /// 点查并**同时返回过期时刻**（DD-122）：`Some((value, Some(unix_ms)))`
@@ -2245,18 +2414,27 @@ impl Core {
 
     /// [`Self::lookup`] 的本体：额外返回"实际打开过文件的层数"。
     fn lookup_inner(&self, key: &[u8]) -> Result<(Option<Found>, u64), Error> {
-        self.lookup_inner_via(key, &|sst_id, level| Ok(self.tables.get(sst_id, level)?))
+        let read_seq = self.seqno;
+        self.lookup_inner_via(key, read_seq, &|sst_id, level| {
+            Ok(self.tables.get(sst_id, level)?)
+        })
     }
 
-    /// [`Self::lookup_inner`] 的通用版：SST 句柄由 `resolve` 提供。
+    /// [`Self::lookup_inner`] 的通用版：`read_seq` 是快照可见性上界（DD-130），
+    /// SST 句柄由 `resolve` 提供。
     ///
     /// 点查传 `TableCache::get`；批量读传一张"本版本句柄表"，省掉每 key 每层的加锁。
-    fn lookup_inner_via<F>(&self, key: &[u8], resolve: &F) -> Result<(Option<Found>, u64), Error>
+    fn lookup_inner_via<F>(
+        &self,
+        key: &[u8],
+        read_seq: u64,
+        resolve: &F,
+    ) -> Result<(Option<Found>, u64), Error>
     where
         F: Fn(u64, u8) -> Result<Arc<SstReader>, Error>,
     {
-        // ① memtable
-        if let Some(e) = self.mem.get(key) {
+        // ① memtable：只认 `seqno <= read_seq` 的版本。
+        if let Some(e) = self.mem.get_at(key, read_seq) {
             let found = if e.is_deletion() {
                 None
             } else {
@@ -2269,7 +2447,7 @@ impl Core {
         }
         // ①' 已冻结的 memtable（DD-125）：比 L0 新、比 `mem` 旧，按冻结顺序（新→旧）找。
         for m in &self.imm {
-            if let Some(e) = m.get(key) {
+            if let Some(e) = m.get_at(key, read_seq) {
                 let found = if e.is_deletion() {
                     None
                 } else {
@@ -2297,7 +2475,7 @@ impl Core {
                 probed += 1;
             }
             let r = resolve(f.sst_id, f.level)?;
-            if let Some(v) = r.get(key)? {
+            if let Some(v) = r.get_at(key, read_seq)? {
                 let found = if v.value_ref.is_tombstone() {
                     None // R4：墓碑即终点
                 } else {
@@ -2322,7 +2500,7 @@ impl Core {
                     probed += 1;
                 }
                 let r = resolve(f.sst_id, f.level)?;
-                if let Some(v) = r.get(key)? {
+                if let Some(v) = r.get_at(key, read_seq)? {
                     let found = if v.value_ref.is_tombstone() {
                         None
                     } else {
@@ -2359,14 +2537,95 @@ impl Core {
         self.scan_inner(Some(lo), Some(hi))
     }
 
-    /// 取"此刻"的扫描快照（版本 + memtable 身份）。
+    /// 取"此刻"的扫描快照（版本 + memtable 身份 + 读序号）。
     fn snapshot_now(&self) -> ScanSnapshot {
+        let read_seq = self.seqno;
         ScanSnapshot {
             version: Arc::clone(&self.version),
             mem: Arc::clone(&self.mem),
             imm: self.imm.clone(),
-            _pin: SnapshotPin::acquire(&self.snapshot_pins),
+            read_seq,
+            _pin: self.watermarks.pin(read_seq),
+            expires_at: None,
+            historical: false,
         }
+    }
+
+    /// 快照存活期校验（DD-130）：超过 `max_snapshot_age` 后任何快照读都返回 14。
+    ///
+    /// 内部 `snapshot_now` 的 `expires_at` 恒为 `None`，因此普通读写不受影响。
+    /// 历史快照还要复核回收下界（见 [`ScanSnapshot::historical`]）。
+    fn check_snapshot_age(&self, snap: &ScanSnapshot) -> Result<(), Error> {
+        if let Some(exp) = snap.expires_at {
+            if self.opts.now_ms() > exp {
+                return Err(Error::SnapshotTooOld(format!(
+                    "快照已超过 max_snapshot_age（过期时刻 {exp}）"
+                )));
+            }
+        }
+        if snap.historical {
+            let floor = self.reclaim_floor.load(AtomicOrdering::Relaxed);
+            if snap.read_seq < floor {
+                return Err(Error::SnapshotTooOld(format!(
+                    "快照 seqno {} 已被回收（下界 {floor}）",
+                    snap.read_seq
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// 取指定 seqno 的历史快照（DD-130）。
+    ///
+    /// - `seqno >= 当前` ⇒ 取当前（没有任何新数据）；
+    /// - `seqno < reclaim_floor` ⇒ 其版本可能已被回收，返回 `SNAPSHOT_TOO_OLD`(14)；
+    /// - `snapshot_enabled=false` ⇒ 只接受"当前"，更旧的一律 14。
+    fn snapshot_at(&self, seqno: u64) -> Result<ScanSnapshot, Error> {
+        let now = self.seqno;
+        let read_seq = seqno.min(now);
+        if read_seq < now {
+            if !self.opts.snapshot_enabled {
+                return Err(Error::SnapshotTooOld(format!(
+                    "snapshot_enabled=false：只允许当前快照（请求 {seqno}，当前 {now}）"
+                )));
+            }
+            let floor = self.reclaim_floor.load(AtomicOrdering::Relaxed);
+            if read_seq < floor {
+                return Err(Error::SnapshotTooOld(format!(
+                    "seqno {read_seq} 早于回收下界 {floor}，历史版本可能已被丢弃"
+                )));
+            }
+        }
+        Ok(ScanSnapshot {
+            version: Arc::clone(&self.version),
+            mem: Arc::clone(&self.mem),
+            imm: self.imm.clone(),
+            read_seq,
+            _pin: self.watermarks.pin(read_seq),
+            expires_at: self
+                .opts
+                .max_snapshot_age
+                .map(|age| self.opts.now_ms().saturating_add(age)),
+            historical: read_seq < now,
+        })
+    }
+
+    /// 最小保留水位（DD-130）：min(活跃快照/watch 的水位, 当前 seqno)。
+    ///
+    /// 没有读者时等于当前 seqno ⇒ `snapshot_at(seqno)` 仍合法（回收下界不能越过
+    /// 当前 seqno），但**保留版本的下界**必须用 [`Self::retention_floor`]。
+    fn min_retained_seqno(&self) -> u64 {
+        self.watermarks.min().unwrap_or(self.seqno).min(self.seqno)
+    }
+
+    /// 写侧必须保留的版本下界（`seqno >= floor` 全部保留，另加一条锚点）。
+    ///
+    /// 没有读者时是 `seqno + 1`（比所有已写版本都大）⇒ 只留最新版本一条，
+    /// 与 v1 的空间放大持平。不能直接用 [`Self::min_retained_seqno`]：无读者时它
+    /// 等于 `seqno`，会把"最新之外的所有版本"都当成锚点钉住，compaction 不回收、
+    /// vLog GC 也无从下手（io_throttle / cost_model 用例各抓到一次）。
+    fn retention_floor(&self) -> u64 {
+        self.watermarks.min().unwrap_or(self.seqno + 1)
     }
 
     fn scan_inner(&self, lo: Option<&[u8]>, hi: Option<&[u8]>) -> Result<Vec<KeyValue>, Error> {
@@ -2383,6 +2642,107 @@ impl Core {
         prefix: Option<&[u8]>,
     ) -> crate::Subscription {
         self.watchers.subscribe(buffer, include_values, prefix)
+    }
+
+    /// 建一个带历史补齐的变更游标（DD-131，`DB::watch`）。
+    ///
+    /// 顺序：先注册实时订阅（不漏后续写）→ 扫描 `(since, now]` 净变更 → 返回。
+    /// `since == u64::MAX` 或大于当前 seqno 视为"只看新写"。
+    fn watch(
+        &self,
+        since_seqno: u64,
+        buffer: usize,
+        include_values: bool,
+    ) -> Result<Watcher, Error> {
+        // 1) 先订阅：扫描窗口期间的写也会进队列（之后按 up_to_seqno 去重）。
+        let sub = self.watchers.subscribe(buffer, include_values, None);
+        let now = self.seqno;
+        let since = if since_seqno == u64::MAX || since_seqno > now {
+            now
+        } else {
+            since_seqno
+        };
+        // 2) 过旧检查：窗口内的墓碑可能已因"更深的旧版本早被回收"而丢失。
+        let floor = self.reclaim_floor.load(AtomicOrdering::Relaxed);
+        if since < floor {
+            return Err(Error::SeqnoTooOld(format!(
+                "watch 起始 seqno {since} 早于回收下界 {floor}，窗口内历史版本可能已被丢弃"
+            )));
+        }
+        // 3) 窗口补齐。
+        let (pending, up_to) = self.watch_catchup(since, now)?;
+        let pin = self.watermarks.pin(since);
+        self.watcher_pins.fetch_add(1, AtomicOrdering::Relaxed);
+        Ok(Watcher::new(
+            sub,
+            Arc::clone(&self.watermarks),
+            pin,
+            since,
+            up_to,
+            pending,
+            Arc::clone(&self.watcher_pins),
+        ))
+    }
+
+    /// 扫描 `(since, now]` 的净变更：同 key 取窗口内最大版本；墓碑 ⇒ `Delete`。
+    ///
+    /// 只读"当前文件集合 + seqno 过滤"，因此**不依赖历史版本保留**（除墓碑判定，
+    /// 见 `watch` 的回收下界检查）。返回 `(补齐批次, up_to=now)`，批次里 `value`
+    /// 恒为 `None`（只给 key + 增删）。
+    fn watch_catchup(
+        &self,
+        since: u64,
+        now: u64,
+    ) -> Result<(VecDeque<Arc<ChangeBatch>>, u64), Error> {
+        if now <= since {
+            return Ok((VecDeque::new(), now));
+        }
+        let snap = self.snapshot_now();
+        let ssts = self.scan_ssts(&snap, None, None, None)?;
+        let mut it = MergingIter::new(Some(snap.mem.iter()), ssts);
+        for m in &snap.imm {
+            it.add_mem(m.iter());
+        }
+        it.set_read_seq(Some(now));
+        // 墓碑也要吐出来（否则"窗口内被删掉的 key"会从补齐里消失）。
+        it.set_emit_tombstones(true);
+        let mut buf = RowBuf::default();
+        let mut out: Vec<Change> = Vec::new();
+        let mut scanned: u64 = 0;
+        while let Some(row) = it.next_row(&mut buf)? {
+            let seq = it.last_seqno();
+            if seq <= since {
+                continue;
+            }
+            scanned += row.key.len() as u64 + 16;
+            if scanned > self.opts.watch_max_catchup_bytes {
+                return Err(Error::SeqnoTooOld(format!(
+                    "watch 补齐窗口超过 {} 字节上限（up_to={now}）",
+                    self.opts.watch_max_catchup_bytes
+                )));
+            }
+            let kind = if row.value_ref.is_tombstone() {
+                ChangeKind::Delete
+            } else {
+                ChangeKind::Put
+            };
+            out.push(Change {
+                key: row.key.to_vec(),
+                kind,
+                value: None,
+                seqno: seq,
+            });
+        }
+        if out.is_empty() {
+            return Ok((VecDeque::new(), now));
+        }
+        let mut q = VecDeque::new();
+        q.push_back(Arc::new(ChangeBatch {
+            seqno: now,
+            up_to_seqno: now,
+            changes: out,
+        }));
+        Ok((q, now))
     }
 
     /// 分页扫描：`lo` 含、`after` **不含**、`hi` 不含；`limit=None` 表示不限。
@@ -2404,6 +2764,7 @@ impl Core {
         key_only: bool,
     ) -> Result<(Vec<KeyValue>, bool), Error> {
         Counters::inc(&self.counters.scans);
+        self.check_snapshot_age(snap)?;
         // 续扫起点：`after`（不含）优先于 `lo`（含）—— 游标续扫时 after 恒 ≥ lo。
         let start = after.or(lo);
         let ssts = self.scan_ssts(snap, lo, after, hi)?;
@@ -2425,6 +2786,7 @@ impl Core {
                 None => m.iter(),
             });
         }
+        it.set_read_seq(Some(snap.read_seq));
         it.set_key_only(key_only);
         // 物化 API 也走归并行（`next_row`）：值只往输出里落**一次**
         // （`next_entry` 会先在 `RowBuf` 装一遍、再拷进结果集，等于每行多一次 memcpy）。
@@ -2488,6 +2850,7 @@ impl Core {
         mut last_key: Option<&mut Vec<u8>>,
     ) -> Result<(usize, bool), Error> {
         Counters::inc(&self.counters.scans);
+        self.check_snapshot_age(snap)?;
         // 续扫起点：`after`（不含）优先于 `lo`（含）—— 游标续扫时 after 恒 ≥ lo。
         let start = after.or(lo);
         let ssts = self.scan_ssts(snap, lo, after, hi)?;
@@ -2508,6 +2871,7 @@ impl Core {
                 None => m.iter(),
             });
         }
+        it.set_read_seq(Some(snap.read_seq));
         it.set_key_only(key_only);
         let mut buf = RowBuf::default();
         let mut stage = Vec::new();
@@ -2786,6 +3150,7 @@ impl Core {
         mut last_key: Option<&mut Vec<u8>>,
     ) -> Result<(usize, bool), Error> {
         Counters::inc(&self.counters.scans);
+        self.check_snapshot_age(snap)?;
         let upper = before.or(hi);
         let ssts = self.scan_ssts_rev(snap, lo, before, hi)?;
         // 归并（降序）。memtable 反向迭代器在构造时定位，SST 用 `seek_before`。
@@ -2802,6 +3167,7 @@ impl Core {
                 None => m.iter_rev(),
             });
         }
+        it.set_read_seq(Some(snap.read_seq));
         it.set_key_only(key_only);
         let mut buf = RowBuf::default();
         let mut stage = Vec::new();
@@ -2902,6 +3268,7 @@ impl Core {
         key_only: bool,
     ) -> Result<(Vec<KeyValue>, bool), Error> {
         Counters::inc(&self.counters.scans);
+        self.check_snapshot_age(snap)?;
         let upper = before.or(hi);
         let ssts = self.scan_ssts_rev(snap, lo, before, hi)?;
         // 归并（降序）。memtable 反向迭代器在构造时定位，SST 用 `seek_before`。
@@ -2918,6 +3285,7 @@ impl Core {
                 None => m.iter_rev(),
             });
         }
+        it.set_read_seq(Some(snap.read_seq));
         it.set_key_only(key_only);
         let mut buf = RowBuf::default();
         let mut value = Vec::new();
@@ -3093,13 +3461,23 @@ impl Core {
             dir: self.opts.dir.clone(),
             segments,
             _vlog_read: VlogReadGuard::new(&self.vlog_readers),
+            min_seqno: self.retention_floor(),
+            extra_old: 1,
         }))
     }
 
     /// **锁外**执行：把冻结的 memtable 写成 SST（最长的 IO 不持写锁）。
     fn flush_run(task: &FlushTask) -> Result<SstInfo, Error> {
-        flush_memtable(&*task.io, &task.dir, &task.mem, task.sst_id, task.wopts)?
-            .ok_or_else(|| Error::Corrupt("空 memtable 不应 flush".into()))
+        flush_memtable(
+            &*task.io,
+            &task.dir,
+            &task.mem,
+            task.sst_id,
+            task.wopts,
+            task.min_seqno,
+            task.extra_old,
+        )?
+        .ok_or_else(|| Error::Corrupt("空 memtable 不应 flush".into()))
     }
 
     /// 提交一次 flush：写 manifest（单次 fsync）、发布内存版本、删旧 WAL、换新 WAL。
@@ -3336,9 +3714,7 @@ impl Core {
 
     /// 回收被延迟删除的 SST（DD-108）：快照全部释放（`strong_count == 1`）后才动手。
     fn reap_pending_sst_deletes(&mut self) {
-        if self.pending_sst_deletes.is_empty()
-            || self.snapshot_pins.load(AtomicOrdering::SeqCst) > 0
-        {
+        if self.pending_sst_deletes.is_empty() || self.watermarks.count() > 0 {
             return;
         }
         for (id, path) in std::mem::take(&mut self.pending_sst_deletes) {
@@ -3394,6 +3770,10 @@ impl Core {
             // compaction 提交 manifest 是**立即**的，输出文件必须自己先落盘。
             sync: true,
         };
+        let floor = self.min_retained_seqno();
+        // 只要这次 compaction 真的会动文件，就把回收下界推到当前保留水位：
+        // 水位以下的历史版本可能被丢弃，之后 `snapshot_at` / `watch` 不能再从那里起。
+        self.note_reclaim_floor(floor);
         Ok(Some(CompactTask {
             plan,
             ids: Arc::clone(&self.sst_ids),
@@ -3404,8 +3784,14 @@ impl Core {
             target_file_bytes: self.opts.target_file_bytes,
             now: self.opts.now_ms(),
             merge_threads: self.opts.compaction_threads,
+            min_retained_seqno: self.retention_floor(),
             _vlog_read: VlogReadGuard::new(&self.vlog_readers),
         }))
+    }
+
+    /// 推进"历史版本回收下界"（只增不减，DD-130）。
+    fn note_reclaim_floor(&self, floor: u64) {
+        self.reclaim_floor.fetch_max(floor, AtomicOrdering::Relaxed);
     }
 
     /// 从原子分配器取一个 SST 号（DD-127）。
@@ -3447,6 +3833,7 @@ impl Core {
             crate::lsm::compaction::CompactHooks {
                 keep: None,
                 expired: Some(&expired),
+                min_retained_seqno: task.min_retained_seqno,
             },
             task.merge_threads,
         )?)
@@ -3545,6 +3932,8 @@ impl Core {
             };
             now >= expire
         };
+        let min_retained = self.retention_floor();
+        self.note_reclaim_floor(self.min_retained_seqno());
         let outcome = run_compaction_parallel(
             &*self.io,
             &self.opts.dir,
@@ -3566,6 +3955,7 @@ impl Core {
             crate::lsm::compaction::CompactHooks {
                 keep: filter,
                 expired: Some(&expired),
+                min_retained_seqno: min_retained,
             },
             self.opts.compaction_threads,
         )?;
@@ -3617,7 +4007,7 @@ impl Core {
     /// 有扫描快照活着时必须延后（DD-108）：快照持有的旧 `Arc<Version>` 仍引用
     /// 这些文件，立刻删会让长扫描在批间报 `manifest 未引用 sst N`。
     fn delete_sst_files(&mut self, sst_ids: impl IntoIterator<Item = u64>) {
-        let pinned = self.snapshot_pins.load(AtomicOrdering::SeqCst) > 0;
+        let pinned = self.watermarks.count() > 0;
         for sst_id in sst_ids {
             let path = self.opts.dir.join(format!("{sst_id:08}.sst"));
             if pinned {
@@ -3756,7 +4146,7 @@ impl Core {
         let mut live = 0u64;
         for (off, total, key, vlen) in metas {
             let old = ValueRef::vlog(seg_id, *off, *vlen as u32);
-            if self.current_ref(key)? == Some(old) {
+            if self.ref_role(key, old)? != RefRole::Dead {
                 live += *total as u64;
             }
         }
@@ -3793,6 +4183,8 @@ impl Core {
 
     pub fn gc_once(&mut self) -> Result<Option<GcOutcome>, Error> {
         self.ensure_writable("vlog_gc")?;
+        // vLog 实体一旦回收，更早的快照就可能缺值：把回收下界推到当前保留水位。
+        self.note_reclaim_floor(self.min_retained_seqno());
         let gc_opts = GcOptions {
             threshold_ratio: self.opts.vlog_gc_threshold,
             min_garbage_bytes: self.opts.vlog_gc_min_bytes,
@@ -3852,9 +4244,14 @@ impl Core {
             // 系统性偏低 → 探测模式会误拒本该回收的段。
             let mut live: Vec<bool> = Vec::with_capacity(metas.len());
             let mut garbage_bytes = 0u64;
+            let mut has_pinned = false;
             for (off, total, key, vlen) in &metas {
                 let old = ValueRef::vlog(seg_id, *off, *vlen as u32);
-                let alive = self.current_ref(key)? == Some(old);
+                let role = self.ref_role(key, old)?;
+                let alive = role != RefRole::Dead;
+                if role == RefRole::Pinned {
+                    has_pinned = true;
+                }
                 live.push(alive);
                 if !alive {
                     garbage_bytes += *total as u64;
@@ -3862,6 +4259,11 @@ impl Core {
             }
             // 实测垃圾量回写计量：即使这一段这轮不回收，下一轮 select 也有据可依。
             self.vlog_stats.set_discardable(seg_id, garbage_bytes);
+            // 段里有锚点/更老的保留版本：搬不动（搬移 = 以新 seqno 回写，等于复活
+            // 老值），也删不得（老快照要读），只能整段跳过（DD-130）。
+            if has_pinned {
+                continue;
+            }
             // 探测模式要用**实测**垃圾率把关，否则会白搬一遍数据。
             if from_probe {
                 let ratio = if committed == 0 {
@@ -4249,37 +4651,33 @@ pub struct ScanSnapshot {
     /// 快照必须把它一起钉住：否则 flush 的 SST 落盘窗口里（数据既不在 `mem`、
     /// 也还不在 `version` 的任何 SST 里）创建的快照会**看不到这批键**。
     pub imm: Vec<Arc<MemTable>>,
-    /// 存活期引脚：写侧据此决定 SST 能不能立即删（DD-108）。
-    _pin: SnapshotPin,
+    /// 读序号（DD-130）：只返回 `seqno <= read_seq` 的版本。
+    ///
+    /// 这是快照读一致性的核心 —— 文件集合与 memtable 冻结只保证"键不丢"，
+    /// 不保证"看到的版本不变"。冻结 `read_seq` 后，后来写入的新版本（seqno 更大）
+    /// 一律被读路径过滤掉。
+    pub read_seq: u64,
+    /// 存活期引脚：钉住 `read_seq` 这把水位，compaction / vLog GC 据此保留历史版本。
+    pub(super) _pin: WatermarkPin,
+    /// 快照过期时刻（unix 毫秒，`None` = 不过期，DD-130）。
+    ///
+    /// 仅由 `snapshot_at` 按 `Options::max_snapshot_age` 设置；内部 `snapshot_now`
+    /// 恒为 `None`。所有走快照的读（`scan_page*` / `scan_rows*`）都会先查它：
+    /// 超过就不读，直接返回 `SNAPSHOT_TOO_OLD`(14)。
+    pub expires_at: Option<u64>,
+    /// 是否为"历史时点"快照（`read_seq` 早于创建时刻的 seqno，DD-130）。
+    ///
+    /// 历史快照的每次读都要复核回收下界：并发 compaction 可能在"检查下界 →
+    /// 钉水位"之间完成一轮回收（它算 `min_retained` 时还没有这把水位）。
+    /// 一旦发现 `read_seq < reclaim_floor`，立即返回 14 —— **宁可报错，也不返回
+    /// 更新的值**（静默读到新值是最坏的失败模式）。
+    pub historical: bool,
 }
 
-/// 扫描快照的存活计数（DD-108）。
-///
-/// `Clone` 会**增计数**、`Drop` 会减计数 —— 因此快照的每个副本都算一个引脚。
-/// 只有在计数归零时，写侧的 compaction 才能安全删除旧版本引用的 SST。
-#[derive(Debug)]
-struct SnapshotPin {
-    count: Arc<AtomicUsize>,
-}
-
-impl SnapshotPin {
-    fn acquire(count: &Arc<AtomicUsize>) -> Self {
-        count.fetch_add(1, AtomicOrdering::SeqCst);
-        SnapshotPin {
-            count: Arc::clone(count),
-        }
-    }
-}
-
-impl Clone for SnapshotPin {
-    fn clone(&self) -> Self {
-        SnapshotPin::acquire(&self.count)
-    }
-}
-
-impl Drop for SnapshotPin {
-    fn drop(&mut self) {
-        self.count.fetch_sub(1, AtomicOrdering::SeqCst);
+impl ScanSnapshot {
+    /// 快照可见性上界（DD-130）：之后写入的版本（`seqno > 本值`）一律不可见。
+    pub fn seqno(&self) -> u64 {
+        self.read_seq
     }
 }
 
@@ -4444,6 +4842,153 @@ impl<'a> RevScanCursor<'a> {
 ///
 /// 某线程 panic 导致锁中毒时，本层用 `into_inner()` **继续工作**而不是永久报错：
 /// 数据在磁盘上、重启可恢复；把整个库变成"永久不可用"比继续服务更糟。
+/// 快照 / 游标持有的**独立读句柄**（DD-130）。
+///
+/// 只持 `core` 的一个 `Arc`，不再借 `DB`：因此 C ABI 的快照与游标可以比
+/// `ebony_db_t` 活得久（`ebony_db_free` 只关后台线程与 WAL；已打开的 SST 句柄、
+/// 版本链与 memtable 仍在 `core` 里，直到最后一个句柄释放）。这样 C 侧只需要
+/// 记住一条规则：**快照/游标各自归还，不必先归还 db**。
+#[derive(Clone)]
+pub struct ReadHandle {
+    core: Arc<RwLock<Core>>,
+}
+
+impl ReadHandle {
+    fn r(&self) -> std::sync::RwLockReadGuard<'_, Core> {
+        // LOCK-ORDER: L3 db-core
+        self.core.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 见 [`DB::get_at`]。
+    pub fn get_at(&self, snapshot: &ScanSnapshot, key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+        self.r().get_at(snapshot, key)
+    }
+
+    /// 见 [`DB::scan_page_with`]。
+    pub fn scan_page_with(
+        &self,
+        snapshot: &ScanSnapshot,
+        lo: Option<&[u8]>,
+        after: Option<&[u8]>,
+        hi: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<(Vec<KeyValue>, bool), Error> {
+        self.r()
+            .scan_page(snapshot, lo, after, hi, Some(limit.max(1)), false)
+    }
+
+    /// 见 [`DB::scan_page_rev_with`]。
+    pub fn scan_page_rev_with(
+        &self,
+        snapshot: &ScanSnapshot,
+        lo: Option<&[u8]>,
+        before: Option<&[u8]>,
+        hi: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<(Vec<KeyValue>, bool), Error> {
+        self.r()
+            .scan_page_rev(snapshot, lo, before, hi, Some(limit.max(1)), false)
+    }
+
+    /// 见 [`DB::scan_page_key_only_with`]。
+    pub fn scan_page_key_only_with(
+        &self,
+        snapshot: &ScanSnapshot,
+        lo: Option<&[u8]>,
+        after: Option<&[u8]>,
+        hi: Option<&[u8]>,
+        limit: usize,
+        key_only: bool,
+    ) -> Result<(Vec<KeyValue>, bool), Error> {
+        self.r()
+            .scan_page(snapshot, lo, after, hi, Some(limit.max(1)), key_only)
+    }
+
+    /// 见 [`DB::scan_page_rev_key_only_with`]。
+    pub fn scan_page_rev_key_only_with(
+        &self,
+        snapshot: &ScanSnapshot,
+        lo: Option<&[u8]>,
+        before: Option<&[u8]>,
+        hi: Option<&[u8]>,
+        limit: usize,
+        key_only: bool,
+    ) -> Result<(Vec<KeyValue>, bool), Error> {
+        self.r()
+            .scan_page_rev(snapshot, lo, before, hi, Some(limit.max(1)), key_only)
+    }
+
+    /// 流式一批扫描并**直接序列化**进 `out`（C ABI 批量游标的底层）。
+    ///
+    /// 布局（小端）：`[u32 n_rows]` + 每行 `[u32 klen][u32 vlen][key…][value…]`。
+    /// `out` 由调用方跨批复用（只做一次 `clear`），因此每批的开销是
+    /// "值从 vLog/SST 直接落到 `out`"这一次拷贝，没有中转缓冲、没有逐行分配。
+    ///
+    /// 返回 `(行数, has_more)`；`last_key` 若给出则被覆写为**最后一行**的 key
+    /// （游标据此续扫，省掉解析整批缓冲）。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn scan_serialize_with(
+        &self,
+        snapshot: &ScanSnapshot,
+        lo: Option<&[u8]>,
+        after: Option<&[u8]>,
+        hi: Option<&[u8]>,
+        limit: usize,
+        reverse: bool,
+        out: &mut Vec<u8>,
+        last_key: Option<&mut Vec<u8>>,
+    ) -> Result<(usize, bool), Error> {
+        let limit = Some(limit.max(1));
+        out.clear();
+        out.extend_from_slice(&0u32.to_le_bytes()); // 行数占位
+        let (count, has_more) = if reverse {
+            self.r()
+                .scan_rows_rev(snapshot, lo, after, hi, limit, false, false, out, last_key)
+        } else {
+            self.r()
+                .scan_rows(snapshot, lo, after, hi, limit, false, false, out, last_key)
+        }?;
+        out[0..4].copy_from_slice(&(count as u32).to_le_bytes());
+        Ok((count, has_more))
+    }
+
+    /// 流式一批扫描并按 **v2 帧**序列化（DD-122 / DD-123）。
+    ///
+    /// 布局（小端）：`[u32 n_rows]` + 每行
+    /// `[u32 klen][u32 vlen][u64 expires_at][key…][value…]`。
+    ///
+    /// - `expires_at = 0` 表示无 TTL；
+    /// - `key_only = true` 时 `vlen = 0`，值体不读（TTL 值在 vLog 里时仍需读一次判过期）。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn scan_serialize_v2(
+        &self,
+        snapshot: &ScanSnapshot,
+        lo: Option<&[u8]>,
+        after: Option<&[u8]>,
+        hi: Option<&[u8]>,
+        limit: usize,
+        reverse: bool,
+        key_only: bool,
+        out: &mut Vec<u8>,
+        last_key: Option<&mut Vec<u8>>,
+    ) -> Result<(usize, bool), Error> {
+        let limit = Some(limit.max(1));
+        out.clear();
+        out.extend_from_slice(&0u32.to_le_bytes());
+        let (count, has_more) = if reverse {
+            self.r().scan_rows_rev(
+                snapshot, lo, after, hi, limit, key_only, true, out, last_key,
+            )
+        } else {
+            self.r().scan_rows(
+                snapshot, lo, after, hi, limit, key_only, true, out, last_key,
+            )
+        }?;
+        out[0..4].copy_from_slice(&(count as u32).to_le_bytes());
+        Ok((count, has_more))
+    }
+}
+
 pub struct DB {
     /// 后台 flush worker（S5）。**同样必须声明在 `core` 之前**（Drop 顺序）。
     bg_flush: Option<bg_flush::Worker>,
@@ -4706,6 +5251,11 @@ impl DB {
         self.r().get(key)
     }
 
+    /// 在快照上点查（DD-130）：`snapshot_at` 取到的时间点视图 + [`Self::get`] 的语义。
+    pub fn get_at(&self, snapshot: &ScanSnapshot, key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+        self.r().get_at(snapshot, key)
+    }
+
     /// 点查并返回过期时刻（DD-122）：`Some((value, Some(unix_ms)))` = 带 TTL。
     ///
     /// 语义与 [`Self::get`] 完全一致：已过期的 key 返回 `None`，不暴露"已过期的
@@ -4883,72 +5433,11 @@ impl DB {
             .scan_page(snapshot, lo, after, hi, Some(limit.max(1)), false)
     }
 
-    /// 流式一批扫描并**直接序列化**进 `out`（C ABI 批量游标的底层）。
-    ///
-    /// 布局（小端）：`[u32 n_rows]` + 每行 `[u32 klen][u32 vlen][key…][value…]`。
-    /// `out` 由调用方跨批复用（本方法只做一次 `clear`），因此每批的开销是
-    /// "值从 vLog/SST 直接落到 `out`"这一次拷贝，没有中转缓冲、没有逐行分配。
-    ///
-    /// 返回 `(行数, has_more)`；`last_key` 若给出则被覆写为**最后一行**的 key
-    /// （游标据此续扫，省掉解析整批缓冲）。
-    pub(crate) fn scan_serialize_with(
-        &self,
-        snapshot: &ScanSnapshot,
-        lo: Option<&[u8]>,
-        after: Option<&[u8]>,
-        hi: Option<&[u8]>,
-        limit: usize,
-        reverse: bool,
-        out: &mut Vec<u8>,
-        last_key: Option<&mut Vec<u8>>,
-    ) -> Result<(usize, bool), Error> {
-        let limit = Some(limit.max(1));
-        out.clear();
-        out.extend_from_slice(&0u32.to_le_bytes()); // 行数占位
-        let (count, has_more) = if reverse {
-            self.r()
-                .scan_rows_rev(snapshot, lo, after, hi, limit, false, false, out, last_key)
-        } else {
-            self.r()
-                .scan_rows(snapshot, lo, after, hi, limit, false, false, out, last_key)
-        }?;
-        out[0..4].copy_from_slice(&(count as u32).to_le_bytes());
-        Ok((count, has_more))
-    }
-
-    /// 流式一批扫描并按 **v2 帧**序列化（DD-122 / DD-123）。
-    ///
-    /// 布局（小端）：`[u32 n_rows]` + 每行
-    /// `[u32 klen][u32 vlen][u64 expires_at][key…][value…]`。
-    ///
-    /// - `expires_at = 0` 表示无 TTL；
-    /// - `key_only = true` 时 `vlen = 0`，值体不读（TTL 值在 vLog 里时仍需读一次判过期）。
-    pub(crate) fn scan_serialize_v2(
-        &self,
-        snapshot: &ScanSnapshot,
-        lo: Option<&[u8]>,
-        after: Option<&[u8]>,
-        hi: Option<&[u8]>,
-        limit: usize,
-        reverse: bool,
-        key_only: bool,
-        out: &mut Vec<u8>,
-        last_key: Option<&mut Vec<u8>>,
-    ) -> Result<(usize, bool), Error> {
-        let limit = Some(limit.max(1));
-        out.clear();
-        out.extend_from_slice(&0u32.to_le_bytes());
-        let (count, has_more) = if reverse {
-            self.r().scan_rows_rev(
-                snapshot, lo, after, hi, limit, key_only, true, out, last_key,
-            )
-        } else {
-            self.r().scan_rows(
-                snapshot, lo, after, hi, limit, key_only, true, out, last_key,
-            )
-        }?;
-        out[0..4].copy_from_slice(&(count as u32).to_le_bytes());
-        Ok((count, has_more))
+    /// 取快照/游标用的独立读句柄（DD-130）：句柄只持 `core`，可以比 `DB` 活得久。
+    pub fn read_handle(&self) -> ReadHandle {
+        ReadHandle {
+            core: Arc::clone(&self.core),
+        }
     }
 
     /// 扫描快照（O(1)：两次 `Arc` 引用计数 +1）。
@@ -4957,6 +5446,28 @@ impl DB {
     /// 不会让已存在的键消失（见 [`ScanSnapshot`]）。
     pub fn scan_snapshot(&self) -> ScanSnapshot {
         self.r().snapshot_now()
+    }
+
+    /// 取指定 seqno 的历史快照（DD-130）。
+    ///
+    /// `seqno >= 当前` 取当前；`seqno` 早于回收下界返回
+    /// [`crate::Error::SnapshotTooOld`]（C ABI 码 14）。持锁时间与 `scan_snapshot` 相同
+    /// （只克隆句柄 + 钉水位）。
+    pub fn snapshot_at(&self, seqno: u64) -> Result<ScanSnapshot, Error> {
+        self.r().snapshot_at(seqno)
+    }
+
+    /// 取当前 seqno（快照 / watch 的基准位置）。
+    pub fn snapshot_seqno(&self) -> u64 {
+        self.r().seqno
+    }
+
+    /// 带历史补齐的变更游标（DD-131）。
+    ///
+    /// `since_seqno == u64::MAX` 表示"只看新写"（等价 `subscribe`）。
+    /// 起始位置早于回收下界返回 [`crate::Error::SeqnoTooOld`]（码 16）。
+    pub fn watch(&self, since_seqno: u64) -> Result<crate::Watcher, Error> {
+        self.r().watch(since_seqno, 1024, true)
     }
 
     /// 订阅本库的变更（M5，DD-110）：只收**订阅之后**发生的写。
