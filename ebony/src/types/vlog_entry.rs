@@ -3,10 +3,14 @@
 //! ```text
 //! [0..4]   crc32c: u32   覆盖 [4 .. 4+body_len]（含 pad，不含 crc 自身）
 //! [4..5]   meta: u8      bit0 = "GC 拷贝产物"（仅诊断用，读路径忽略）
+//!                        bit1 = 1 → value 区是压缩载荷
+//!                        bit2..3 = codec（0 = zstd，其余保留）
 //! [5..7]   klen: u16
-//! [7..11]  vlen: u32
+//! [7..11]  vlen: u32     value 区的**物理**字节数（压缩时 = 4 + 载荷长度）
 //! [11..]   key bytes
 //! [..]     value bytes
+//!          未压缩：原样值，长度 = vlen
+//!          压缩：  [0..4] logical_len: u32（解压后长度）、[4..] zstd frame
 //! [..]     pad: 0x00，补齐到 4B 边界（长度不显式存储，由 klen/vlen 推出）
 //!
 //! body_len = 1 + 2 + 4 + klen + vlen + pad
@@ -18,6 +22,14 @@
 //! 偏 3 字节的坑（DD-025）。
 //!
 //! pad 字节被 CRC 覆盖，因此**必须是确定的 0x00**，否则同一逻辑 entry 会有多种合法编码。
+//!
+//! # 压缩：为什么 `vlen` 取物理长度
+//!
+//! `ValueRef::len` 直接等于 `vlen`，而它同时被用作**空间记账**（`compaction.rs` 的
+//! live-bytes、GC 的 `discardable_bytes`）与**读路径一次 pread 的覆盖长度**。让它与
+//! `vlen` 一样取"磁盘上占多少字节"，这两处语义天然保持正确；逻辑长度只存在于压缩
+//! 值区的 4 字节前缀里，由 [`decode_value_into`] 现取现校验。这样 11 字节头、
+//! `encoded_len` / `padding_for` 的推导、以及单次 pread 优化都不需要改动。
 
 use crate::types::coding::{crc32c, get_u16, get_u32, put_u16, put_u32, take, DecodeError};
 
@@ -29,6 +41,20 @@ pub const VLOG_ALIGN: usize = 4;
 
 /// `meta` bit0：本条是 GC 拷贝产物（诊断用）。
 pub const VLOG_META_GC_COPY: u8 = 0b0000_0001;
+
+/// `meta` bit1：value 区是压缩载荷（`[logical_len: u32][payload]`）。
+pub const VLOG_META_COMPRESSED: u8 = 0b0000_0010;
+
+/// `meta` bit2..3：codec。
+pub const VLOG_META_CODEC_SHIFT: u8 = 2;
+/// `meta` bit2..3 的掩码（未右移）。
+pub const VLOG_META_CODEC_MASK: u8 = 0b0000_1100;
+
+/// codec：zstd。
+pub const VLOG_CODEC_ZSTD: u8 = 0;
+
+/// 压缩值区里逻辑长度前缀的字节数。
+pub const VLOG_VALUE_LEN_PREFIX: usize = 4;
 
 /// 计算 `(klen, vlen)` 对应的 padding 字节数（补齐到 4B）。
 #[inline]
@@ -59,6 +85,80 @@ impl ParsedVlogEntry<'_> {
     pub fn is_gc_copy(&self) -> bool {
         self.meta & VLOG_META_GC_COPY != 0
     }
+
+    /// value 区是否为压缩载荷。
+    #[inline]
+    pub fn is_compressed(&self) -> bool {
+        self.meta & VLOG_META_COMPRESSED != 0
+    }
+
+    /// 压缩载荷的 codec（未压缩时无意义）。
+    #[inline]
+    pub fn codec(&self) -> u8 {
+        (self.meta & VLOG_META_CODEC_MASK) >> VLOG_META_CODEC_SHIFT
+    }
+}
+
+/// 把 entry 的 value 区解出**逻辑值**并追加进 `out`；未压缩时直接追加。
+///
+/// 压缩条目的 value 区 = `[logical_len: u32 LE][payload]`，解压后长度必须等于
+/// `logical_len`，否则按数据损坏处理（不猜、不裁剪）。
+pub fn decode_value_into(
+    parsed: &ParsedVlogEntry<'_>,
+    out: &mut Vec<u8>,
+) -> Result<(), DecodeError> {
+    if !parsed.is_compressed() {
+        out.extend_from_slice(parsed.value);
+        return Ok(());
+    }
+    let raw = parsed.value;
+    if raw.len() < VLOG_VALUE_LEN_PREFIX {
+        return Err(DecodeError::LengthMismatch {
+            declared: VLOG_VALUE_LEN_PREFIX as u64,
+            actual: raw.len() as u64,
+        });
+    }
+    let logical_len = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+    decompress_into(
+        parsed.codec(),
+        &raw[VLOG_VALUE_LEN_PREFIX..],
+        logical_len,
+        out,
+    )
+}
+
+#[cfg(feature = "zstd")]
+fn decompress_into(
+    codec: u8,
+    payload: &[u8],
+    logical_len: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), DecodeError> {
+    if codec != VLOG_CODEC_ZSTD {
+        return Err(DecodeError::CompressionUnavailable { compression: codec });
+    }
+    let start = out.len();
+    out.resize(start + logical_len, 0);
+    match zstd::bulk::decompress_to_buffer(payload, &mut out[start..]) {
+        Ok(n) if n == logical_len => Ok(()),
+        _ => {
+            out.truncate(start);
+            Err(DecodeError::DecompressFailed {
+                expected_len: logical_len as u64,
+            })
+        }
+    }
+}
+
+#[cfg(not(feature = "zstd"))]
+fn decompress_into(
+    codec: u8,
+    _payload: &[u8],
+    _logical_len: usize,
+    _out: &mut Vec<u8>,
+) -> Result<(), DecodeError> {
+    // 构建裁剪掉的二进制不是"数据损坏"，单独报，换带解码器的二进制就能读。
+    Err(DecodeError::CompressionUnavailable { compression: codec })
 }
 
 /// 追加一条 entry 到 `out`，返回写入的物理字节数。
@@ -158,6 +258,91 @@ fn parse_entry_impl(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 造一条压缩 entry 的 value 区（`[logical_len][zstd payload]`）。
+    fn compressed_zone(value: &[u8], logical_len: Option<u32>) -> Vec<u8> {
+        let payload = zstd::bulk::compress(value, 1).unwrap();
+        let mut zone = Vec::with_capacity(VLOG_VALUE_LEN_PREFIX + payload.len());
+        let n = logical_len.unwrap_or(value.len() as u32);
+        zone.extend_from_slice(&n.to_le_bytes());
+        zone.extend_from_slice(&payload);
+        zone
+    }
+
+    #[test]
+    fn compressed_value_roundtrip() {
+        let value = vec![0x5Au8; 4096];
+        let zone = compressed_zone(&value, None);
+        let mut buf = Vec::new();
+        append_entry(&mut buf, b"k1", &zone, VLOG_META_COMPRESSED);
+        let e = parse_entry(&buf, 0).unwrap();
+        assert!(e.is_compressed());
+        assert_eq!(e.codec(), VLOG_CODEC_ZSTD);
+        // vlen 是物理长度（含 4B 前缀），不是逻辑长度
+        assert_eq!(e.value.len(), zone.len());
+        assert!(e.value.len() < value.len());
+
+        let mut out = Vec::new();
+        decode_value_into(&e, &mut out).unwrap();
+        assert_eq!(out, value);
+    }
+
+    #[test]
+    fn uncompressed_value_passes_through() {
+        let value = vec![0x11u8; 32];
+        let mut buf = Vec::new();
+        append_entry(&mut buf, b"k", &value, VLOG_META_GC_COPY);
+        let e = parse_entry(&buf, 0).unwrap();
+        assert!(!e.is_compressed());
+        let mut out = Vec::new();
+        decode_value_into(&e, &mut out).unwrap();
+        assert_eq!(out, value);
+    }
+
+    #[test]
+    fn compressed_logical_len_mismatch_is_rejected() {
+        let value = vec![0x5Au8; 4096];
+        // 声明比真实解压结果更长：必须报错，不能把短板值交给调用方
+        let zone = compressed_zone(&value, Some(8192));
+        let mut buf = Vec::new();
+        append_entry(&mut buf, b"k", &zone, VLOG_META_COMPRESSED);
+        let e = parse_entry(&buf, 0).unwrap();
+        let mut out = Vec::new();
+        assert!(matches!(
+            decode_value_into(&e, &mut out),
+            Err(DecodeError::DecompressFailed { .. })
+        ));
+        // 失败时不能留下半截数据
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn compressed_value_shorter_than_prefix_is_rejected() {
+        let mut buf = Vec::new();
+        append_entry(&mut buf, b"k", &[0u8; 2], VLOG_META_COMPRESSED);
+        let e = parse_entry(&buf, 0).unwrap();
+        let mut out = Vec::new();
+        assert!(matches!(
+            decode_value_into(&e, &mut out),
+            Err(DecodeError::LengthMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn unknown_codec_is_reported_not_silently_wrong() {
+        let value = vec![0x5Au8; 4096];
+        let zone = compressed_zone(&value, None);
+        // codec 置 3（保留位）
+        let meta = VLOG_META_COMPRESSED | (3 << VLOG_META_CODEC_SHIFT);
+        let mut buf = Vec::new();
+        append_entry(&mut buf, b"k", &zone, meta);
+        let e = parse_entry(&buf, 0).unwrap();
+        let mut out = Vec::new();
+        assert!(matches!(
+            decode_value_into(&e, &mut out),
+            Err(DecodeError::CompressionUnavailable { compression: 3 })
+        ));
+    }
 
     #[test]
     fn padding_is_minimal_to_4b() {

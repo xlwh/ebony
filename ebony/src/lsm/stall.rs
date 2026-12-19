@@ -24,7 +24,7 @@
 
 use crate::lsm::picker::{LevelOptions, StallLevel};
 use crate::lsm::version::Version;
-use crate::runtime::RuntimeTunables;
+use crate::tunables::RuntimeTunables;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;

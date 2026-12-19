@@ -2661,9 +2661,8 @@ impl Core {
                 continue;
             }
             // 契约外（区间重叠）时的兜底：从候选位置向前多查几个，命中语义不变。
-            let mut pos = idxs.partition_point(|&i| {
-                self.version.file_at(i).smallest_key.as_slice() <= key
-            });
+            let mut pos =
+                idxs.partition_point(|&i| self.version.file_at(i).smallest_key.as_slice() <= key);
             let mut touched = false;
             while pos > 0 {
                 pos -= 1;
@@ -5936,7 +5935,10 @@ impl DB {
             ("l0_soft_files", rt.l0_soft() as u64),
             ("l0_slow_files", rt.l0_slow() as u64),
             ("l0_stop_files", rt.l0_stop() as u64),
-            ("slow_delay_us", rt.slow_delay_us.load(std::sync::atomic::Ordering::Relaxed)),
+            (
+                "slow_delay_us",
+                rt.slow_delay_us.load(std::sync::atomic::Ordering::Relaxed),
+            ),
             ("io_rate_limit_bytes_per_sec", rt.rate_bytes_per_sec()),
         ]
     }

@@ -22,7 +22,8 @@
 
 use crate::io::{IoBackend, IoErrorKind, MappedBytes, OpenOpts, UnifiedFile};
 use crate::types::vlog_entry::{
-    padding_for, parse_entry, parse_entry_verified, ParsedVlogEntry, VLOG_HEADER_SIZE,
+    decode_value_into, padding_for, parse_entry, parse_entry_verified, ParsedVlogEntry,
+    VLOG_HEADER_SIZE,
 };
 use crate::vlog::segment::{segment_file_name, SegmentPolicy};
 use crate::vlog::verified::{VerifiedSet, SKIP_CRC_MIN_LEN};
@@ -169,7 +170,8 @@ impl VlogReader {
         }
         self.reads.fetch_add(1, Ordering::Relaxed);
         self.read_bytes.fetch_add(total as u64, Ordering::Relaxed);
-        out.extend_from_slice(parsed.value);
+        // 压缩条目在这里解压回逻辑值（未压缩时只是 memcpy）。
+        decode_value_into(&parsed, out)?;
         if !already {
             self.verified.insert(seg_id, offset);
         }
@@ -243,7 +245,7 @@ impl VlogReader {
         let (parsed, already) = self.parse_entry_cached(entry, seg_id, offset, len)?;
         self.reads.fetch_add(1, Ordering::Relaxed);
         self.read_bytes.fetch_add(total as u64, Ordering::Relaxed);
-        out.extend_from_slice(parsed.value);
+        decode_value_into(&parsed, out)?;
         if !already {
             self.verified.insert(seg_id, offset);
         }
@@ -264,7 +266,9 @@ impl VlogReader {
         let total = 4 + 7 + klen + vlen + padding_for(klen, vlen);
         let buf = file.pread_all(offset, total)?;
         let parsed = parse_entry(&buf, 0)?;
-        Ok((parsed.key.to_vec(), parsed.value.to_vec()))
+        let mut value = Vec::new();
+        decode_value_into(&parsed, &mut value)?;
+        Ok((parsed.key.to_vec(), value))
     }
 
     /// 顺序遍历一个段（GC 的"收集 live offsets"阶段用）。
@@ -296,7 +300,11 @@ impl VlogReader {
             };
             match parse_entry(&buf, 0) {
                 Ok(e) => {
-                    out.push((off, e.key.to_vec(), e.value.to_vec()));
+                    let mut value = Vec::new();
+                    if decode_value_into(&e, &mut value).is_err() {
+                        break; // 解压失败：与 CRC 错同样处理，后续不可信
+                    }
+                    out.push((off, e.key.to_vec(), value));
                     off += total;
                 }
                 Err(_) => break, // CRC 错：后续不可信
@@ -325,6 +333,8 @@ impl VlogReader {
         let file = self.open_segment(seg_id)?;
         let mut count = 0u64;
         let mut off = 0u64;
+        // 跨条目复用：压缩条目解压到临时缓冲，避免每条一次分配。
+        let mut value = Vec::new();
         while off + VLOG_HEADER_SIZE as u64 <= committed_len {
             let header = match file.pread(off, VLOG_HEADER_SIZE) {
                 Ok(h) if h.len() == VLOG_HEADER_SIZE => h,
@@ -342,7 +352,11 @@ impl VlogReader {
             };
             match parse_entry(&buf, 0) {
                 Ok(e) => {
-                    f(off, e.key, e.value)?;
+                    value.clear();
+                    if decode_value_into(&e, &mut value).is_err() {
+                        break; // 解压失败：与 CRC 错同样处理，后续不可信
+                    }
+                    f(off, e.key, &value)?;
                     count += 1;
                     off += total;
                 }
@@ -371,7 +385,9 @@ impl VlogReader {
             )));
         }
         let e = parse_entry(&buf, 0)?;
-        Ok((e.key.to_vec(), e.value.to_vec()))
+        let mut value = Vec::new();
+        decode_value_into(&e, &mut value)?;
+        Ok((e.key.to_vec(), value))
     }
 
     /// 丢掉某个段的缓存句柄（段被删除后调用）。
@@ -469,4 +485,114 @@ pub fn list_segments(io: &dyn IoBackend, dir: &Path) -> Result<Vec<u32>, VlogErr
 /// 段状态是否允许读（供上层在打开前快速判断）。
 pub fn is_readable_state(state: crate::types::version_edit::SegmentState) -> bool {
     SegmentPolicy::is_readable(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::SyncIo;
+    use crate::types::vlog_entry::{append_entry, VLOG_META_COMPRESSED, VLOG_VALUE_LEN_PREFIX};
+    use crate::vlog::segment::segment_file_name;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static SEQ: AtomicU32 = AtomicU32::new(0);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "ebony-vlogr-{}-{}-{}",
+                std::process::id(),
+                tag,
+                n
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            TempDir { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    /// 压缩 entry 的 value 区：`[logical_len][zstd payload]`。
+    fn zstd_zone(value: &[u8]) -> Vec<u8> {
+        let payload = zstd::bulk::compress(value, 1).unwrap();
+        let mut zone = Vec::with_capacity(VLOG_VALUE_LEN_PREFIX + payload.len());
+        zone.extend_from_slice(&(value.len() as u32).to_le_bytes());
+        zone.extend_from_slice(&payload);
+        zone
+    }
+
+    #[test]
+    fn mixed_raw_and_compressed_entries_in_one_segment() {
+        let d = TempDir::new("mixed");
+        let value = vec![0x5Au8; 4096];
+
+        let mut buf = Vec::new();
+        append_entry(&mut buf, b"raw", b"value-raw", 0);
+        let raw_len = b"value-raw".len() as u32;
+        let z_off = buf.len() as u64;
+        let zone = zstd_zone(&value);
+        append_entry(&mut buf, b"zc", &zone, VLOG_META_COMPRESSED);
+        let z_len = zone.len() as u32;
+        assert!(z_len < value.len() as u32);
+        let total = buf.len() as u64;
+        std::fs::write(d.path.join(segment_file_name(7)), &buf).unwrap();
+
+        let r = VlogReader::new(Arc::new(SyncIo::new()), &d.path);
+        // 点查：同一段里新旧两种条目都能读
+        assert_eq!(r.get(7, 0, raw_len).unwrap(), b"value-raw");
+        assert_eq!(r.get(7, z_off, z_len).unwrap(), value);
+        // GC 路径：拿到的是逻辑 key/value，不是压缩载荷
+        let (k, v) = r.get_entry(7, z_off).unwrap();
+        assert_eq!(k, b"zc");
+        assert_eq!(v, value);
+        let (k, v) = r.get_entry(7, 0).unwrap();
+        assert_eq!(k, b"raw");
+        assert_eq!(v, b"value-raw");
+        // 顺序扫描
+        let all = r.scan_segment(7, total).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[1].2, value);
+        // 流式扫描
+        let mut seen = Vec::new();
+        let n = r
+            .scan_segment_streaming(7, total, |_off, _k, v| {
+                seen.push(v.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(seen[0], b"value-raw");
+        assert_eq!(seen[1], value);
+    }
+
+    #[test]
+    fn truncated_compressed_entry_is_corrupt_not_panic() {
+        let d = TempDir::new("trunc");
+        let value = vec![0x5Au8; 4096];
+        let zone = zstd_zone(&value);
+        let mut buf = Vec::new();
+        append_entry(&mut buf, b"zc", &zone, VLOG_META_COMPRESSED);
+        // 只落一半载荷
+        let cut = buf.len() / 2;
+        buf.truncate(cut);
+        std::fs::write(d.path.join(segment_file_name(3)), &buf).unwrap();
+
+        let r = VlogReader::new(Arc::new(SyncIo::new()), &d.path);
+        // 头里写的 vlen 超过文件长度 ⇒ 读不到完整 entry
+        assert!(r.get(3, 0, zone.len() as u32).is_err());
+        // 扫描到这里停住，不会把半条当成功
+        let all = r.scan_segment(3, cut as u64).unwrap();
+        assert!(all.is_empty());
+    }
 }

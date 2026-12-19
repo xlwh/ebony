@@ -332,6 +332,7 @@ fn all_edits(seed: u64) -> Vec<VersionEdit> {
             discardable_bytes: seed / 2,
             live_bytes: seed,
             state: SegmentState::Sealed,
+            vlog_format: 0,
         }),
         VersionEdit::UpdateSegment {
             seg_id: seed as u32,
@@ -374,6 +375,7 @@ proptest! {
                 discardable_bytes: i as u64,
                 live_bytes: (i as u64 + 1) * 1024 - i as u64,
                 state: SegmentState::Sealed,
+                vlog_format: 0,
             })
             .collect();
         let snap = ManifestSnapshot { seq: seed, files, segments };

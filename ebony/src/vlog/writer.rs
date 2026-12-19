@@ -22,7 +22,7 @@
 
 use crate::io::{IoBackend, OpenOpts, SyncKind, UnifiedFile};
 use crate::types::value_ref::ValueRef;
-use crate::types::version_edit::{SegmentMeta, SegmentState};
+use crate::types::version_edit::{SegmentMeta, SegmentState, VLOG_FORMAT_RAW};
 use crate::types::vlog_entry::{append_entry, encoded_len};
 use crate::vlog::segment::segment_file_name;
 use crate::vlog::VlogError;
@@ -224,6 +224,7 @@ impl VlogWriter {
             discardable_bytes: 0,
             live_bytes: a.reserved,
             state: SegmentState::Sealed,
+            vlog_format: VLOG_FORMAT_RAW,
         };
         self.sealed.push(meta);
         Ok(Some(meta))
@@ -238,6 +239,7 @@ impl VlogWriter {
             discardable_bytes: 0,
             live_bytes: a.reserved,
             state: SegmentState::Active,
+            vlog_format: VLOG_FORMAT_RAW,
         })
     }
 

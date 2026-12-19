@@ -30,15 +30,9 @@ use std::sync::Arc;
 
 use crate::db::{Error, Options};
 
-/// 可在运行时调整的参数集合（打开库时按 `Options` 初始化一次）。
-#[derive(Debug)]
-pub struct RuntimeTunables {
-    pub l0_soft_files: AtomicUsize,
-    pub l0_slow_files: AtomicUsize,
-    pub l0_stop_files: AtomicUsize,
-    pub slow_delay_us: AtomicU64,
-    pub io_rate_limit_bytes_per_sec: AtomicU64,
-}
+// 容器本身在 L1（`tunables`），`io` / `lsm` 直接读它；这里只保留需要
+// `Options` / `Error` 的两个方法，避免编排层被反向依赖。
+pub use crate::tunables::RuntimeTunables;
 
 impl RuntimeTunables {
     /// 按打开时的 `Options` 初始化（之后只经 [`Self::apply`] 变更）。
@@ -50,31 +44,6 @@ impl RuntimeTunables {
             slow_delay_us: AtomicU64::new(o.slow_delay_us),
             io_rate_limit_bytes_per_sec: AtomicU64::new(o.io_rate_limit_bytes_per_sec),
         })
-    }
-
-    #[inline]
-    pub fn l0_soft(&self) -> usize {
-        self.l0_soft_files.load(Ordering::Relaxed)
-    }
-
-    #[inline]
-    pub fn l0_slow(&self) -> usize {
-        self.l0_slow_files.load(Ordering::Relaxed)
-    }
-
-    #[inline]
-    pub fn l0_stop(&self) -> usize {
-        self.l0_stop_files.load(Ordering::Relaxed)
-    }
-
-    #[inline]
-    pub fn slow_delay(&self) -> std::time::Duration {
-        std::time::Duration::from_micros(self.slow_delay_us.load(Ordering::Relaxed))
-    }
-
-    #[inline]
-    pub fn rate_bytes_per_sec(&self) -> u64 {
-        self.io_rate_limit_bytes_per_sec.load(Ordering::Relaxed)
     }
 
     /// 批量应用，**先校验后写入**：任何一项非法则整批不改。
@@ -147,7 +116,8 @@ impl RuntimeTunables {
         self.l0_slow_files.store(slow, Ordering::Release);
         self.l0_stop_files.store(stop, Ordering::Release);
         self.slow_delay_us.store(delay_us, Ordering::Release);
-        self.io_rate_limit_bytes_per_sec.store(rate, Ordering::Release);
+        self.io_rate_limit_bytes_per_sec
+            .store(rate, Ordering::Release);
         Ok(())
     }
 }

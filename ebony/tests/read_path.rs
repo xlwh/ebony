@@ -51,7 +51,11 @@ fn compressed_blocks_read_back_after_cache_normalization() {
         for i in 0..600u32 {
             let k = format!("k{i:04}");
             let got = db.get(k.as_bytes()).unwrap();
-            assert_eq!(got.as_deref(), Some(val.as_slice()), "第 {round} 轮 {k} 值不一致");
+            assert_eq!(
+                got.as_deref(),
+                Some(val.as_slice()),
+                "第 {round} 轮 {k} 值不一致"
+            );
         }
     }
 

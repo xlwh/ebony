@@ -198,7 +198,7 @@ pub vlog_compression_min_len: u32, // 默认 1024，小值不值当
 | 阶段 | 内容 | 完成判据 |
 |---|---|---|
 | **P0 口径** | `dbcmp --value_pattern`、`run_compare.sh` 记录实测压缩率、重跑口径 C/D | ✅ 已完成：`mixed` 实测 2.13×（对齐 db_bench 2.10×），SA 仍 1.852×（§0.3） |
-| **P1 格式** | meta 位 + 物理/逻辑长度约定 + `SegmentMeta.reserved` 写 format/codec；**只实现读**，写仍不压 | 单测：构造压缩 entry 能读、混段能读、老 reserved 非零被拒；`cargo test` 全绿 |
+| **P1 格式** | meta 位 + 物理/逻辑长度约定 + `SegmentMeta.reserved` 写 format/codec；**只实现读**，写仍不压 | ✅ 已完成：`decode_value_into` 覆盖 4 条读路径（`get_into`/`read_mapped_into`/`get_entry`/`scan_*`）；单测 10 条（压缩 entry 能读、混段能读、老 reserved 非零被拒、`logical_len` 不符报 corrupt）；`cargo test -p ebony --features fault-inject` 全绿（389 lib + 全部集成） |
 | **P2 写路径** | `append` 压缩 + 三个新选项 + C ABI + `dbcmp` 开关 + 指标 | `vlog_compression=1` 下正确性回归全绿；abA2 同库法给出真实压/解成本 |
 | **P3 GC 与调优** | `append_raw` 原样拷贝、`--fast` 档位、`min_len` 默认值定档、报告 | GC 搬迁 CPU 下降可测；KPI 四口径重跑并更新报告 |
 

@@ -139,16 +139,18 @@ Put 的 value 段由 `value_ref.kind` 决定：
 
 ```
 [0..4]   crc32c: u32     覆盖 [4 .. 4+body_len]
-[4..5]   meta: u8        bit0=1 表示"GC 拷贝产物"（仅诊断用，读路径忽略）
+[4..5]   meta: u8        bit0=1 "GC 拷贝产物"（诊断用）；bit1=1 "值区已压缩"；
+                        bit2..3 = codec（0=zstd）；其余位必须为 0
 [5..7]   klen: u16
-[7..11]  vlen: u32
+[7..11]  vlen: u32       值区**物理**字节数（压缩时是密文长度，不是原始长度）
 [11..]   key bytes
-[..]     value bytes
+[..]     value bytes     bit1=0 时即原始值；bit1=1 时 = [logical_len:u32 LE][codec 密文]
 [..]     pad: 0x00，补齐到 4B 边界（padding 长度不显式存储，由 klen/vlen 推出）
 ```
 
 - `body_len = 1 + 2 + 4 + klen + vlen + pad`。
-- entry 起点由 `ValueRef.offset` 给出，`ValueRef.len == vlen`。读侧**必须**校验 `klen/vlen` 与 `ValueRef` 一致、crc 正确；不一致 → `Err(ValueCorrupt{ key, seg_id, offset })`（单键错误，不传染，§9.4）。
+- entry 起点由 `ValueRef.offset` 给出，`ValueRef.len == vlen`（**物理**长度）。读侧**必须**校验 `klen/vlen` 与 `ValueRef` 一致、crc 正确；不一致 → `Err(ValueCorrupt{ key, seg_id, offset })`（单键错误，不传染，§9.4）。
+- **压缩（bit1）的长度口径**：`vlen` 取密文长度，是为了让 `encoded_len` / `padding_for` / 单次 `pread` 的 `want` 计算 / crc 覆盖范围 / `live_bytes` 记账全部不需要为压缩分叉；逻辑长度写在值区头 4 B（小端），只有解压时用。`padding` 被 crc 覆盖，因此必须确定写 `0x00`。
 - entry 不跨 segment：若 active segment 剩余空间 < `最大单 entry 预估`（见 5.3），直接封段滚动。
 
 ### 5.2 segment 文件
@@ -386,10 +388,14 @@ tail  : crc32c u32（覆盖 header+body）
 
 ```
 [seg_id u32][committed_len u64][total_bytes u64][discardable_bytes u64]
-[live_bytes u64][state u8][reserved u8×7]
+[live_bytes u64][state u8][vlog_format u8][codec u8][reserved u8×5]
 ```
 
 - `state`：0=Active 1=Sealed 2=GcSource 3=PendingDrop 4=Dead（状态机与命名以 05 篇 §3 为准）。
+- `vlog_format`：0=`RAW`（段内全是未压缩 entry）1=`ENTRY_ZSTD`（**可能**含压缩 entry，按 entry 的 `meta` bit1 判断）。
+  `codec` 预留为整段默认 codec（当前恒 0）。**降级门禁**：读到 `vlog_format > 1` 或 `reserved` 尾部非 0
+  → `DecodeError::BadPadding`，打开失败而不是静默误解析 —— 老二进制不认识这两个字节，
+  因此"新库可在老版本打开"这件事只对 `vlog_format=0` 且 `reserved` 全 0 的库成立。
 
 ## 8. 内存同构约束
 

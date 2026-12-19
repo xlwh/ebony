@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::runtime::RuntimeTunables;
+use crate::tunables::RuntimeTunables;
 
 /// IO 类别。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

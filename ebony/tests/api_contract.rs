@@ -53,7 +53,12 @@ fn layer_rank(module: &str) -> Option<u8> {
         // `simd` 与 `types` 同为 L0：它是"平台加速原语"，不依赖任何上层；
         // 唯一允许出现 `unsafe` 的 L0 模块（SSE4.2 CRC），见 DD-077。
         "types" | "simd" => 0,
-        "io" => 1,
+        // `perf` 是逐操作排障上下文（thread-local），不依赖任何上层模块 ⇒ L0。
+        "perf" => 0,
+        // 注：`tunables` 在 L1（见下），值是原子量，不依赖任何上层。
+        // `io` 与 `tunables` 同为 L1：热调水位的容器只被 `io`/`lsm` 读，
+        // 不含任何 `Options` 依赖 ⇒ 与 `io` 同层，`lsm`(L2) 可正向依赖。
+        "io" | "tunables" => 1,
         // `verify` 只读 manifest / SST / vLog，不碰编排层 ⇒ 与 lsm/vlog 同层。
         // `lock` 只依赖 `io`（`Error` 在 crate 根，不算模块）⇒ 也在此层。
         "lock" | "lsm" | "vlog" | "verify" => 2,
@@ -64,6 +69,8 @@ fn layer_rank(module: &str) -> Option<u8> {
         // `commit` 是组提交的共享状态（DD-132），只被 `db` 引用。
         "db" | "options" | "cost" | "metrics" | "loglimit" | "lib" | "backup" | "namespace"
         | "watch" | "migrate" | "watermark" | "commit" => 3,
+        // `runtime` 是后台线程/任务编排，直接用 `db::Options` 起线程 ⇒ 与 `db` 同层。
+        "runtime" => 3,
         // C ABI 边界层（DD-081）：只在 `db` 之上，**不允许**被下层反向依赖。
         // 它是唯一允许 `extern "C"` 的模块，也是唯一做 `catch_unwind` 的地方。
         "capi" => 4,
@@ -140,7 +147,10 @@ fn module_dependency_direction_matches_design() {
             "migrate".to_string(),
             "namespace".to_string(),
             "options".to_string(),
+            "perf".to_string(),
+            "runtime".to_string(),
             "simd".to_string(),
+            "tunables".to_string(),
             "types".to_string(),
             "verify".to_string(),
             "vlog".to_string(),

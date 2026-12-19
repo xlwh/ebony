@@ -19,9 +19,9 @@ use crate::types::sst_block::{
     normalize_uncompressed, strip_raw_block, BLOCK_TYPE_BLOOM, BLOCK_TYPE_META,
 };
 use crate::types::sst_index::{parse_index, upper_bound};
-use crate::types::DecodeError;
 use crate::types::sst_meta::{BlockHandle, Footer, MetaBlock, FOOTER_SIZE};
 use crate::types::value_ref::ValueRef;
+use crate::types::DecodeError;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -115,7 +115,6 @@ fn normalize_timed(raw: &[u8]) -> Result<Option<Vec<u8>>, DecodeError> {
     });
     r
 }
-
 
 impl SstReader {
     /// 打开并校验。
@@ -433,7 +432,7 @@ impl SstReader {
         hit
     }
 
-/// 点查。
+    /// 点查。
     pub fn get(&self, user_key: &[u8]) -> Result<Option<SstValue>, SstError> {
         if !self.may_contain(user_key) {
             return Ok(None);

@@ -163,6 +163,7 @@ mod tests {
                 discardable_bytes: 100,
                 live_bytes: 900,
                 state: SegmentState::Sealed,
+                vlog_format: 0,
             },
             SegmentMeta {
                 seg_id: 2,
@@ -171,6 +172,7 @@ mod tests {
                 discardable_bytes: 500,
                 live_bytes: 500,
                 state: SegmentState::Active,
+                vlog_format: 0,
             },
         ];
         let s = SegmentSummary::from_metas(&metas);

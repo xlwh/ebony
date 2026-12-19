@@ -26,6 +26,7 @@ pub mod lock;
 #[doc(hidden)]
 pub mod lsm;
 pub mod simd;
+pub mod tunables;
 pub mod types;
 pub mod vlog;
 

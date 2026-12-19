@@ -418,6 +418,7 @@ mod tests {
             discardable_bytes: 10,
             live_bytes: 90,
             state: SegmentState::Sealed,
+            vlog_format: 0,
         };
         v.apply(&VersionEdit::AddSegment(s));
         assert_eq!(v.segments.len(), 1);

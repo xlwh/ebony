@@ -101,7 +101,8 @@ fn tightening_stop_watermark_still_serves_reads() {
     let dir = tmp("tighten");
     let db = open(&dir, (8, 20, 36));
     for i in 0..500u32 {
-        db.put(format!("k{i:04}").as_bytes(), &vec![b'v'; 256]).unwrap();
+        db.put(format!("k{i:04}").as_bytes(), &vec![b'v'; 256])
+            .unwrap();
     }
     // 收紧到 1/2/3：写侧从此更容易被拖慢，但已经写入的数据必须照常可读
     db.set_options(&[

@@ -228,6 +228,15 @@ impl FileMeta {
     }
 }
 
+/// vLog 段内 entry 的存储格式，写在 `SegmentMeta` 的 reserved 首字节。
+///
+/// 这是**降级门禁**：老二进制要求 reserved 全零，因此"含压缩 entry 的段"会让老版本
+/// 在 decode manifest 时显式报错，而不是把压缩载荷当成值静默返回。不含压缩 entry 的段
+/// （格式仍是 `RAW`）reserved 保持全零，老版本照旧可读。
+pub const VLOG_FORMAT_RAW: u8 = 0;
+/// 段内含逐条 zstd 压缩的 entry（见 `types::vlog_entry` 的值区格式）。
+pub const VLOG_FORMAT_ENTRY_ZSTD: u8 = 1;
+
 /// 一个 vLog 段的元数据。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SegmentMeta {
@@ -237,6 +246,8 @@ pub struct SegmentMeta {
     pub discardable_bytes: u64,
     pub live_bytes: u64,
     pub state: SegmentState,
+    /// 段内 entry 的存储格式（[`VLOG_FORMAT_RAW`] / [`VLOG_FORMAT_ENTRY_ZSTD`]）。
+    pub vlog_format: u8,
 }
 
 impl SegmentMeta {
@@ -249,7 +260,9 @@ impl SegmentMeta {
         out.extend_from_slice(&self.discardable_bytes.to_le_bytes());
         out.extend_from_slice(&self.live_bytes.to_le_bytes());
         out.push(self.state.as_u8());
-        out.extend_from_slice(&[0u8; 7]); // reserved
+        // reserved: [0] = vlog_format，[1] = codec（当前恒 0 = zstd），[2..7] 必须为 0。
+        out.push(self.vlog_format);
+        out.extend_from_slice(&[0u8; 6]);
     }
 
     pub fn decode_from(buf: &[u8], off: usize) -> Result<(Self, usize), DecodeError> {
@@ -267,8 +280,12 @@ impl SegmentMeta {
         let state = SegmentState::from_u8(get_u8(buf, cur)?)?;
         cur += 1;
         let reserved = take(buf, cur, 7)?;
-        if reserved.iter().any(|&x| x != 0) {
-            return Err(DecodeError::BadPadding { byte: reserved[0] });
+        let vlog_format = reserved[0];
+        if vlog_format > VLOG_FORMAT_ENTRY_ZSTD {
+            return Err(DecodeError::BadPadding { byte: vlog_format });
+        }
+        if reserved[1..].iter().any(|&x| x != 0) {
+            return Err(DecodeError::BadPadding { byte: reserved[1] });
         }
         cur += 7;
         Ok((
@@ -279,6 +296,7 @@ impl SegmentMeta {
                 discardable_bytes,
                 live_bytes,
                 state,
+                vlog_format,
             },
             cur - off,
         ))
@@ -615,6 +633,7 @@ mod tests {
             discardable_bytes: 4096,
             live_bytes: (1 << 20) - 4096,
             state: SegmentState::Sealed,
+            vlog_format: VLOG_FORMAT_RAW,
         }
     }
 
@@ -760,6 +779,42 @@ mod tests {
             assert_eq!(n, buf.len());
             assert_eq!(got, s);
         }
+    }
+
+    #[test]
+    fn segment_vlog_format_roundtrip() {
+        let mut s = segment_meta(5);
+        s.vlog_format = VLOG_FORMAT_ENTRY_ZSTD;
+        let mut buf = Vec::new();
+        s.encode_into(&mut buf);
+        assert_eq!(buf.len(), SegmentMeta::ENCODED_LEN);
+        assert_eq!(&buf[SegmentMeta::ENCODED_LEN - 7..][..2], &[1, 0]);
+        let (got, n) = SegmentMeta::decode_from(&buf, 0).unwrap();
+        assert_eq!(n, buf.len());
+        assert_eq!(got.vlog_format, VLOG_FORMAT_ENTRY_ZSTD);
+        assert_eq!(got, s);
+    }
+
+    #[test]
+    fn segment_unknown_vlog_format_is_rejected() {
+        // 老版本靠这条拒绝"含压缩 entry 的新库"，避免把压缩字节当值读出来。
+        let mut buf = Vec::new();
+        segment_meta(5).encode_into(&mut buf);
+        let end = buf.len();
+        buf[end - 7] = 9;
+        assert!(matches!(
+            SegmentMeta::decode_from(&buf, 0),
+            Err(DecodeError::BadPadding { byte: 9 })
+        ));
+    }
+
+    #[test]
+    fn segment_nonzero_reserved_tail_is_rejected() {
+        let mut buf = Vec::new();
+        segment_meta(5).encode_into(&mut buf);
+        let end = buf.len();
+        buf[end - 1] = 1;
+        assert!(SegmentMeta::decode_from(&buf, 0).is_err());
     }
 
     #[test]
