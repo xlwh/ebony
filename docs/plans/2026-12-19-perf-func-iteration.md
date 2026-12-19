@@ -32,7 +32,7 @@
 |---|---|---|
 | S1 | `Options::flush_sync` 持久化开关（含 WAL 保留与 checkpoint 语义） | 性能（最大单项） |
 | S2 | 命中读去分配：restarts 借用、memtable probe 栈缓冲、inline `to_vec`、vLog 读取 | 性能（低风险） |
-| S3 | 冷读读放大：`MADV_WILLNEED` 策略 A/B、首访拷贝延后；外加 S2 暴露的固定成本（打开 + 映射首访） | 性能（需 A/B） |
+| S3 | 冷读读放大：`mmap_advice` 开关（默认不变）+ A/B 结论（读放大换并发度） | 性能（需 A/B） |
 | S4 | 运维/健壮性：zstd 缺 feature 不再 panic、C ABI `compact_range` / `recount_vlog`、Go 同步 | 功能（低成本） |
 | S5 | 规模化：flush 移出写线程、并行 compaction、vLog GC bitmap + 自动触发 | 性能（大库才显现） |
 | S6 | 地基：格式 v2（逐条 seqno）/时间点快照 + group commit 设计定稿 | 功能（设计先行） |
@@ -190,21 +190,42 @@ SST、fsync 占 1.1%，瓶颈是 vLog 顺序追加被内核按设备速率限流
 - `.93` 原始输出：`/root/bench/results-s2.txt`（A/B）、`/root/bench/perf-s2.data`
   （perf 采样）、`/root/bench/ab-s2.sh`（复现脚本）。
 
-## 4. S3：冷读读放大
+## 4. S3：冷读读放大（已实现开关，指标方向被证否，2026-12-19）
 
-1. `io/sync_io.rs:152` 的整文件 `MADV_WILLNEED` 改为按层/按文件大小分级：
-   L0/小文件保持 WILLNEED，L1+ 改 `MADV_RANDOM`；或改成首次访问后限定区间预读。
-2. [`sst/reader.rs:222`](../ebony/src/lsm/sst/reader.rs) 首访 `bytes.to_vec()` 延后
-   到第二次访问再入缓存（需给 `CachedBlock` 加"借用一次"路径）。
-3. 可选：`block_bytes` 按层配置（L0 4 KB、L1+ 16 KB），但 **seekrandom 5.16× 依赖
-   16 KB 顺序块**，必须同轮验证不回退。
-4. **S2 暴露的固定成本（2026-12-19 追加）**：20k 读口径里有约 6.5 ms 与读次数无关
-   （打开 50 个 SST + vLog 映射首次触页），`perf` 里 page fault 合计 5.5%。先量清楚
-   这 6.5 ms 的构成（索引加载 / bloom 读取 / 映射预读），再决定是否把打开路径也纳入
-   本片；`readrandom` 的 380k 目标在该项落地后按新证据重估。
+### 4.1 做了什么
 
-验收：冷读每次命中盘读 **≤20 KB**、`readrandom` ≥14,000 op/s、`seekrandom` 不退化；
-任一项回退则只保留第 2 条（首访拷贝延后）。
+1. 新增 `Options::mmap_advice`（[`io::MapAdvice`](../ebony/src/io/traits.rs)）：
+   `WillNeed`（默认，历史行为）/ `Random`（`MADV_RANDOM`）/ `None`。定义放在 `io` 层（L1），
+   `options` 再导出，避免 `io`/`lsm` 反向依赖 `options`（`api_contract` 的依赖方向用例）。
+   穿到 SST（`TableCache::with_mmap_advice` → `SstReader::open_with_cache_advised`）与
+   vLog（`VlogReader::set_map_advice`）两条映射路径；`dbcmp --mmap_advice` 可做 A/B。
+2. 原第 2 条"首访拷贝延后"**试过并回退**：冷读 99% 时间在等盘
+   （user+sys 0.24 s / 墙面 1.8 s），16 KB/读的 memcpy 无可见收益，按"无可测收益不加"
+   的规矩不合并。
+3. 原第 3 条（`block_bytes` 按层）**不做**：本机读路径瓶颈是 QD1 设备延迟，块大小
+   只影响放大率，不解决延迟；且 seekrandom 依赖 16 KB 顺序块。
+
+### 4.2 验收：与计划口径相反
+
+| 口径（真实盘冷读，3 轮中位） | `WillNeed` | `Random` | 结论 |
+|---|---|---|---|
+| readrandom ops/s | 11,790 | 3,917 | **−67%** |
+| readrandom p50 | 4.8 µs | 299.5 µs | 62× 慢 |
+| KB/读 | 37.3 | **7.7** | −79%（原定 ≤20 KB 达成） |
+| seekrandom ops/s | 1,012 | 194 | −81% |
+
+4 进程并发冷读同样是 `WillNeed` 赢（4,954 vs 1,971 聚合 op/s，代价是 10× 盘读字节）：
+**读放大买的是预读带来的并发度，不是浪费**。所以原定"≤20 KB 且 ≥14,000 op/s"
+在本机互斥，不放宽语义 —— 记为"提供开关 + 记录边界"，默认继续 `WillNeed`。
+
+详见 [`../bench/2026-12-19-s3-mmap-advice.md`](../bench/2026-12-19-s3-mmap-advice.md)
+（复现脚本 `/root/bench/ab-s3.sh`、`ab-s3-mt.sh`、`ab-s3-cpu.sh`，原始输出 `results-s3.txt`）。
+
+### 4.3 遗留
+
+- S2 里 20k 读口径的 ~6.5 ms 固定成本，在 1.8 s 真实盘立面里只占 0.4%，不值得再动；
+  `readrandom` 的 380k 目标**关闭**（依据：边际成本 1.704 µs 已接近本机 mmap 点查下限，
+  剩余差距来自设备延迟与 4 KB value 访存，不是分配或元数据开销）。
 
 ## 5. S4：运维/健壮性（低成本）
 
@@ -258,7 +279,7 @@ S6（设计）与 S1~S5 并行，评审通过后另开迭代实现。
 |---|---|
 | S1 checkpoint 漏同步导致 reopen 校验失败 | `flush_sync` 默认 true；出问题只改默认值即可回到当前行为 |
 | S2 借用生命周期改动引入 UB/编译失败 | 逐点提交，单点回滚；每点独立 A/B |
-| S3 fadvise 策略伤热读 | 保留开关 `Options::readahead`，默认回到当前行为 |
+| S3 fadvise 策略伤热读 | `Options::mmap_advice` 默认 `WillNeed`（等于历史行为），出问题只改配置 |
 | S5 后台 flush 改错崩溃边界 | 用 fault-inject 全崩点回归，未全绿不合入 |
 
 ## 11. 变更记录
@@ -268,3 +289,4 @@ S6（设计）与 S1~S5 并行，评审通过后另开迭代实现。
 | 2026-12-19 | 初版：按 12-18 三口径结论排定 S1~S6，S1 采用"WAL 保留 + checkpoint"方案 |
 | 2026-12-19 | S1 收尾：回写实测（目标未达成，根因改写），新增 §2.6 遗留项 |
 | 2026-12-19 | S2 收尾：四点改动保留；实测目标 380k 未达成、分配假设被推翻，读路径目标移入 §4 重估 |
+| 2026-12-19 | S3 收尾：落地 `mmap_advice` 开关（默认不变）；实测读放大 −79% 但吞吐 −67%，原验收方向证否，`readrandom` 380k 目标关闭 |

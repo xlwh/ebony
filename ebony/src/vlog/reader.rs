@@ -57,6 +57,8 @@ pub struct VlogReader {
     /// 用 `RwLock` 而不是 `Mutex`：点查命中的快路径只做 `get` + `Arc::clone`，
     /// 多读线程并发时不该互相串行（写入只发生在段首次被映射 / 被删除时）。
     maps: RwLock<HashMap<u32, Arc<dyn MappedBytes>>>,
+    /// 建映射时施加的预读建议（S3）。
+    map_advice: crate::io::MapAdvice,
     /// **已验证 entry 集合**（方案 1 的正确形态，见 DD-088）。
     verified: VerifiedSet,
 }
@@ -83,6 +85,7 @@ impl VlogReader {
             reads: AtomicU64::new(0),
             read_bytes: AtomicU64::new(0),
             maps: RwLock::new(HashMap::new()),
+            map_advice: crate::io::MapAdvice::WillNeed,
             verified: VerifiedSet::new(VERIFIED_CAPACITY),
         }
     }
@@ -193,6 +196,11 @@ impl VlogReader {
     /// 设置已验证集合的容量（0 = 关闭）。必须在开始读之前调用。
     pub fn set_verified_capacity(&mut self, capacity: usize) {
         self.verified = VerifiedSet::new(capacity);
+    }
+
+    /// 设置建映射时的预读建议（S3）。必须在开始读之前调用。
+    pub fn set_map_advice(&mut self, advice: crate::io::MapAdvice) {
+        self.map_advice = advice;
     }
 
     /// 因已校验而跳过 CRC 的次数。
@@ -408,7 +416,7 @@ impl VlogReader {
             }
         }
         let file = self.open_segment(seg_id).ok()?;
-        let m = file.map_readonly().ok().flatten()?;
+        let m = file.map_readonly_advised(self.map_advice).ok().flatten()?;
         // LOCK-ORDER: L6 vlog-read
         let mut maps = self.maps.write().expect("vlog maps 锁中毒");
         // 并发下可能已被别人插入，复用先到的那个。

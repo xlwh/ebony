@@ -103,7 +103,25 @@ impl SstReader {
         sst_id: u64,
         cache: Option<Arc<BlockCache>>,
     ) -> Result<Self, SstError> {
-        Self::open_inner(io, path, sst_id, cache, true)
+        Self::open_inner(
+            io,
+            path,
+            sst_id,
+            cache,
+            true,
+            crate::io::MapAdvice::WillNeed,
+        )
+    }
+
+    /// 同 [`open_with_cache`](Self::open_with_cache)，并指定映射的预读建议（S3）。
+    pub fn open_with_cache_advised(
+        io: &dyn IoBackend,
+        path: &Path,
+        sst_id: u64,
+        cache: Option<Arc<BlockCache>>,
+        advice: crate::io::MapAdvice,
+    ) -> Result<Self, SstError> {
+        Self::open_inner(io, path, sst_id, cache, true, advice)
     }
 
     /// 打开并校验，**不**建整文件映射。
@@ -113,7 +131,7 @@ impl SstReader {
     /// 比一次 `pread` 把 16KB 搬进缓冲更贵。实测 100B 写（flush/compaction 在写锁内）
     /// 因此慢约 10%，换回 `pread` 后回到基线（§14.3）。
     pub fn open_sequential(io: &dyn IoBackend, path: &Path) -> Result<Self, SstError> {
-        Self::open_inner(io, path, 0, None, false)
+        Self::open_inner(io, path, 0, None, false, crate::io::MapAdvice::WillNeed)
     }
 
     fn open_inner(
@@ -122,6 +140,7 @@ impl SstReader {
         sst_id: u64,
         cache: Option<Arc<BlockCache>>,
         want_map: bool,
+        advice: crate::io::MapAdvice,
     ) -> Result<Self, SstError> {
         let file = io.open(path, OpenOpts::read_only())?;
         let size = file.size()?;
@@ -160,7 +179,7 @@ impl SstReader {
 
         // 整文件映射：失败或后端不支持时返回 None，读路径自动回退 pread。
         // 这里**不**把失败当错误：内存后端/故障注入后端本来就不支持 mmap。
-        let map = match file.map_readonly() {
+        let map = match file.map_readonly_advised(advice) {
             Ok(m) if want_map => m,
             _ => None,
         };

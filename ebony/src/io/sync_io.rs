@@ -139,6 +139,19 @@ impl UnifiedFile for SyncFile {
     /// 已映射页仍有效直到 munmap）。因此本用法下不存在截断路径。
     /// 这一点在 [`crate::vlog::segment`] 的段状态机里有对应约束。
     fn map_readonly(&self) -> IoResult<Option<Arc<dyn MappedBytes>>> {
+        self.map_readonly_advised(crate::io::MapAdvice::WillNeed)
+    }
+
+    /// 建立映射并按 `advice` 施加预读建议（S3）。
+    ///
+    /// # Safety
+    ///
+    /// 同 [`map_readonly`](Self::map_readonly)：vLog 段只追加、不截断，
+    /// unlink 不影响已映射页。
+    fn map_readonly_advised(
+        &self,
+        advice: crate::io::MapAdvice,
+    ) -> IoResult<Option<Arc<dyn MappedBytes>>> {
         let len = self
             .file
             .metadata()
@@ -150,11 +163,22 @@ impl UnifiedFile for SyncFile {
         }
         // SAFETY: 见本方法文档 —— vLog 段只追加、不截断，unlink 不影响已映射页。
         let m = unsafe { memmap2::Mmap::map(&self.file) }.map_err(|e| self.err("mmap", &e))?;
-        // **预取页表**（关键）：随机访问大段时，若不预取，每次读都在触碰一个
-        // 尚未进入本进程页表的新页 ⇒ 每次一个 minor page fault（~0.5-1µs），
-        // 会把 mmap 相对 pread 的优势吃掉大半（实测只省下 291ns 而非 959ns）。
-        // `MADV_WILLNEED` 让内核异步预取，代价远低于逐页 touch。
-        let _ = m.advise(memmap2::Advice::WillNeed);
+        match advice {
+            // **预取页表**（关键）：随机访问大段时，若不预取，每次读都在触碰一个
+            // 尚未进入本进程页表的新页 ⇒ 每次一个 minor page fault（~0.5-1µs），
+            // 会把 mmap 相对 pread 的优势吃掉大半（实测只省下 291ns 而非 959ns）。
+            // `MADV_WILLNEED` 让内核异步预取，代价远低于逐页 touch。
+            crate::io::MapAdvice::WillNeed => {
+                let _ = m.advise(memmap2::Advice::WillNeed);
+            }
+            // 大文件（vLog 段）随机点查：整段预读会把 4KB 的读放大成几十 KB，
+            // `MADV_RANDOM` 让内核按单次请求取页（实测读放大 37.3KB → 7.7KB，
+            // 但单线程吞吐掉 63%，所以默认不用，见 `MapAdvice` 文档）。
+            crate::io::MapAdvice::Random => {
+                let _ = m.advise(memmap2::Advice::Random);
+            }
+            crate::io::MapAdvice::None => {}
+        }
         Ok(Some(Arc::new(SyncMapped { m })))
     }
 

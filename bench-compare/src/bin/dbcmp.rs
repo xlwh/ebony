@@ -46,6 +46,8 @@ struct Args {
     bg_compaction: bool,
     /// 已验证集合容量（DD-088）：>0 时跳过已校验 entry 的 CRC。默认 0=关闭。
     vlog_verify: usize,
+    /// mmap 预读建议（S3）：willneed（默认）/ random / none。
+    mmap_advice: ebony::options::MapAdvice,
 }
 
 impl Default for Args {
@@ -67,6 +69,7 @@ impl Default for Args {
             gc_threshold: 0.20,
             compression: 0,
             vlog_verify: 0,
+            mmap_advice: ebony::options::MapAdvice::WillNeed,
             sync: false,
             flush_sync: true,
             bg_compaction: true,
@@ -98,6 +101,16 @@ fn parse_args() -> Args {
             "--sync" => a.sync = v().parse::<u8>().unwrap_or(1) != 0,
             "--flush_sync" => a.flush_sync = v().parse::<u8>().unwrap_or(1) != 0,
             "--vlog_verify" => a.vlog_verify = v().parse().unwrap_or(a.vlog_verify),
+            "--mmap_advice" => {
+                let raw = v();
+                match ebony::options::MapAdvice::parse(&raw) {
+                    Some(m) => a.mmap_advice = m,
+                    None => {
+                        eprintln!("--mmap_advice 只接受 willneed|random|none，得到 {raw}");
+                        std::process::exit(2);
+                    }
+                }
+            }
             "--bg_compaction" => a.bg_compaction = v().parse::<u8>().unwrap_or(1) != 0,
             other => {
                 eprintln!("未知参数: {other}");
@@ -172,6 +185,7 @@ fn opts(a: &Args) -> Options {
     // 与 RocksDB 的 `--compression_type=none` 配平
     o.level_compression = vec![a.compression; 8];
     o.vlog_verify_entries = a.vlog_verify;
+    o.mmap_advice = a.mmap_advice;
     o.background_compaction = a.bg_compaction;
     o
 }

@@ -288,6 +288,61 @@ pub trait MappedBytes: Send + Sync {
     fn slice(&self, off: usize, len: usize) -> Option<&[u8]>;
 }
 
+/// 只读映射（mmap）建立后施加的预读建议（S3，2026-12-19）。
+///
+/// 定义在 `io` 层（L1）而不是 `options` 层（L3）：`io`/`lsm`/`vlog` 都要用它，
+/// 依赖方向只能自上而下（见 12 篇 §1.1）。对外仍从
+/// [`ebony::options::MapAdvice`](crate::options::MapAdvice) 再导出。
+///
+/// 只影响**内核预读策略**，不影响数据可见性与正确性；后端不支持映射时全部忽略。
+///
+/// | 取值 | 内核行为 | 适用场景 |
+/// |---|---|---|
+/// | [`WillNeed`](Self::WillNeed) | `MADV_WILLNEED`，异步把整个文件读进页缓存 | 热数据、小文件（SST） |
+/// | [`Random`](Self::Random) | `MADV_RANDOM`，关掉顺序预读 | 带宽受限、只碰少量 key |
+/// | [`None`](Self::None) | 不施加任何建议，走内核默认 | 排查/对比实验 |
+///
+/// # 为什么需要这个开关（以及为什么默认不改成 `Random`）
+///
+/// vLog 段默认 512MB，整段 `MADV_WILLNEED` 会在首次读时把整段读进来：实测
+/// （2026-12-19 口径 A，真实盘）4KB 点查每次从盘上读 37.3KB。改成 `MADV_RANDOM`
+/// 后降到 7.7KB，但 `readrandom` 4,370 op/s vs 11,957 op/s（**−63%**）、p50 245µs
+/// vs 4.8µs —— 单线程随机读时正是预读提供了并发度，关掉它等于把请求压成 QD1。
+/// 所以默认仍是 `WillNeed`，`Random` 留给"读带宽是硬约束"的场景。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MapAdvice {
+    /// 整文件 `MADV_WILLNEED`（默认，历史行为）。
+    #[default]
+    WillNeed,
+    /// `MADV_RANDOM`：关闭内核顺序预读。
+    Random,
+    /// 不做任何建议。
+    None,
+}
+
+impl MapAdvice {
+    /// 从字符串解析（`"willneed"` / `"random"` / `"none"`，大小写不敏感）。
+    ///
+    /// 给 `/api/options` 这类外部入口用；非法取值返回 `None`。
+    pub fn parse(s: &str) -> Option<MapAdvice> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "willneed" | "will_need" | "default" => Some(MapAdvice::WillNeed),
+            "random" => Some(MapAdvice::Random),
+            "none" | "off" => Some(MapAdvice::None),
+            _ => None,
+        }
+    }
+
+    /// 规范名字（与 [`parse`](Self::parse) 互逆）。
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            MapAdvice::WillNeed => "willneed",
+            MapAdvice::Random => "random",
+            MapAdvice::None => "none",
+        }
+    }
+}
+
 pub trait UnifiedFile: Send + Sync {
     /// 定位读。返回值长度可能小于 `len`（EOF），调用方用 [`Self::size`] 判断。
     fn pread(&self, off: u64, len: usize) -> IoResult<Vec<u8>>;
@@ -298,6 +353,15 @@ pub trait UnifiedFile: Send + Sync {
     /// 这样行为与性能退化都是显式可见的，不会静默绕过 IO 抽象。
     fn map_readonly(&self) -> IoResult<Option<Arc<dyn MappedBytes>>> {
         Ok(None)
+    }
+
+    /// 同 [`map_readonly`](Self::map_readonly)，但指定预读建议（S3）。
+    ///
+    /// 默认实现忽略建议，直接调用 `map_readonly` —— 后端要么本来就靠
+    /// `pread`，要么没有"预读"这个概念（内存后端），行为不变。
+    fn map_readonly_advised(&self, advice: MapAdvice) -> IoResult<Option<Arc<dyn MappedBytes>>> {
+        let _ = advice;
+        self.map_readonly()
     }
 
     /// 读满 `len` 字节，EOF 视为错误（`NotFound` 之外的 `Io`）。

@@ -351,6 +351,8 @@ pub struct TableCache {
     inner: Mutex<TableCacheInner>,
     /// 读路径的 data block 缓存；`None` 表示关闭（容量 0）。
     block_cache: Option<Arc<BlockCache>>,
+    /// SST 映射的预读建议（S3，默认 `WillNeed`）。
+    mmap_advice: crate::io::MapAdvice,
 }
 
 impl std::fmt::Debug for TableCache {
@@ -398,7 +400,14 @@ impl TableCache {
                 evictions: 0,
             }),
             block_cache: None,
+            mmap_advice: crate::io::MapAdvice::WillNeed,
         }
+    }
+
+    /// 设置 SST 映射的预读建议（S3）：对之后打开的 reader 生效。
+    pub fn with_mmap_advice(mut self, advice: crate::io::MapAdvice) -> Self {
+        self.mmap_advice = advice;
+        self
     }
 
     /// 接入 block cache（07 篇 §6）：之后打开的 reader 都会走缓存。
@@ -433,11 +442,12 @@ impl TableCache {
         }
         // 未命中：**不持锁**打开文件（open + 读 footer 是真实 IO）。
         let path = self.dir.join(format!("{sst_id:08}.sst"));
-        let reader = Arc::new(SstReader::open_with_cache(
+        let reader = Arc::new(SstReader::open_with_cache_advised(
             &*self.io,
             &path,
             sst_id,
             self.block_cache.clone(),
+            self.mmap_advice,
         )?);
         {
             let mut g = self.acquire()?;

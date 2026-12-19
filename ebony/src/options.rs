@@ -55,6 +55,10 @@ impl fmt::Display for OptionsError {
 
 impl std::error::Error for OptionsError {}
 
+/// 只读映射的预读建议（S3）。定义在 `io` 层（L1），这里再导出给调用方，
+/// 文档见 [`crate::io::MapAdvice`]。
+pub use crate::io::MapAdvice;
+
 const MB: u64 = 1024 * 1024;
 
 /// 校验一套 `Options`；`Ok(())` 表示可以安全打开。
@@ -411,6 +415,18 @@ mod tests {
             .base_level_bytes(256 * 1024 * 1024)
             .target_file_bytes(32 * 1024 * 1024)
             .vlog_segment_bytes(512 * 1024 * 1024)
+    }
+
+    #[test]
+    fn map_advice_parse_roundtrip() {
+        for a in [MapAdvice::WillNeed, MapAdvice::Random, MapAdvice::None] {
+            assert_eq!(MapAdvice::parse(a.as_str()), Some(a));
+        }
+        assert_eq!(MapAdvice::parse(" RANDOM "), Some(MapAdvice::Random));
+        assert_eq!(MapAdvice::parse(""), None);
+        assert_eq!(MapAdvice::parse("always"), None);
+        // 默认值必须保持历史行为（整文件 WILLNEED）。
+        assert_eq!(MapAdvice::default(), MapAdvice::WillNeed);
     }
 
     #[test]

@@ -30,7 +30,7 @@ pub use self::mem_io::MemIo;
 pub use self::rate_limit::{IoClass, IoRateLimiter, RateLimitConfig};
 pub use self::sync_io::SyncIo;
 pub use self::traits::{
-    Align, CrashPoint, IoBackend, IoError, IoErrorKind, IoResult, MappedBytes, OpenOpts, SyncKind,
-    UnifiedFile,
+    Align, CrashPoint, IoBackend, IoError, IoErrorKind, IoResult, MapAdvice, MappedBytes, OpenOpts,
+    SyncKind, UnifiedFile,
 };
 pub use self::uring::{fallback_count, open_backend, open_sync_backend, BackendKind};

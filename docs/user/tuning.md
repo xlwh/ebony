@@ -134,6 +134,30 @@ o.flush_sync = false;    // flush 也不同步，攒到 checkpoint
 db.sync()?;              // 一次性落盘（补 SST fsync + manifest + 轮转 WAL）
 ```
 
+### 2.7 `mmap_advice`（默认 `WillNeed`）：冷读的预读策略
+
+SST 与 vLog 都用只读 mmap，Open 时给内核一条预读建议：
+
+| 取值 | 内核建议 | 冷读 20k 随机读（4 KB 值，NVMe） |
+|---|---|---|
+| `WillNeed`（默认） | `MADV_WILLNEED`，打开即异步预读整文件 | 11,790 op/s，p50 4.8 µs，盘读 37.3 KB/读 |
+| `Random` | `MADV_RANDOM`，关预读 | 3,917 op/s，p50 300 µs，盘读 7.7 KB/读 |
+| `None` | 不加建议，走内核默认（≈`Random`，但不显式关） | 同上量级 |
+
+**默认不要在普通机器上改成 `Random`**：它把盘读降到 1/5，但每次缺页都要同步等盘
+（QD1 往返 ~300 µs），吞吐掉 2/3；4 进程并发也一样（4,954 → 1,971 聚合 op/s）。
+预读在这里买的是并发深度，不是浪费带宽。
+
+只有在这些前提下才考虑 `Random`：读带宽是硬约束（网络盘、限速盘、与写共享带宽）、
+且库远大于内存、单次只碰极少量 key，可以接受 p50 上升两个数量级。
+
+```rust
+let mut o = Options::new("/data/archive");
+o.mmap_advice = ebony::options::MapAdvice::Random;  // 仅上述场景
+```
+
+完整 A/B 数据见 [`docs/bench/2026-12-19-s3-mmap-advice.md`](../bench/2026-12-19-s3-mmap-advice.md)。
+
 ---
 
 ## 3. 按场景给的具体配置

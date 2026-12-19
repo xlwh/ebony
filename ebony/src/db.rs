@@ -354,6 +354,16 @@ pub struct Options {
     /// 就不会被发现。实测收益 4KB 读 1333 → 1083ns（1.23×），是否值得这笔
     /// 完整性折衷由调用方决定。
     pub vlog_verify_entries: usize,
+    /// **大文件只读映射的预读建议**（S3，默认 [`MapAdvice::WillNeed`]）。
+    ///
+    /// 对 vLog 段（默认 512MB）与 SST 都生效。默认值保持历史行为：建映射时
+    /// 整文件 `MADV_WILLNEED`。随机点查占主导的库改成 [`MapAdvice::Random`]
+    /// 后，内核不再整段预读，4KB 点查的实际盘读从 36.8KB 降到请求本身大小
+    /// （`docs/bench/2026-12-19-perf-func-iteration-s3.md`）。
+    ///
+    /// 注意：`WillNeed` 对**顺序扫描**更友好（整段一次读进来）；用
+    /// `Random` 时 seekrandom 这类顺序模式会退化为逐页取数，切换前请先 A/B。
+    pub mmap_advice: crate::io::MapAdvice,
     /// 该层及更浅层的 reader 常驻不淘汰。
     pub resident_max_level: u8,
     /// vLog 单段大小（05 篇：默认 512MB）。
@@ -472,6 +482,7 @@ impl Options {
             block_cache_bytes: 2 * 1024 * 1024 * 1024,
             // 默认关闭：默认路径保持"每次读都验 CRC"的完整性语义。
             vlog_verify_entries: 0,
+            mmap_advice: crate::io::MapAdvice::WillNeed,
             resident_max_level: 2,
             vlog_segment_bytes: 512 * 1024 * 1024,
             vlog_gc_threshold: 0.20,
@@ -1128,7 +1139,8 @@ impl Core {
             opts.table_cache_open_files,
             opts.resident_max_level,
         )
-        .with_block_cache(Arc::clone(&block_cache));
+        .with_block_cache(Arc::clone(&block_cache))
+        .with_mmap_advice(opts.mmap_advice);
         let limiter = IoRateLimiter::new(RateLimitConfig {
             bytes_per_sec: opts.io_rate_limit_bytes_per_sec,
             ..RateLimitConfig::default()
@@ -1166,6 +1178,7 @@ impl Core {
         );
         let mut vlog_reader = VlogReader::new(Arc::clone(&io), &opts.dir);
         vlog_reader.set_verified_capacity(opts.vlog_verify_entries);
+        vlog_reader.set_map_advice(opts.mmap_advice);
         let read_only = opts.read_only;
         // 先从版本取号起点，再把 `version` 移进 `Core`
         let sst_ids = Arc::new(AtomicU64::new(version.next_sst_id));
