@@ -31,4 +31,8 @@ pub use self::value_ref::{RefKind, ValueRef, MAX_OFFSET, VALUE_REF_SIZE};
 ///
 /// 版本递增规则见 01 篇 §1.3：只增不改语义；读取端遇到更高版本必须拒绝启动
 /// （`Error::FormatVersionTooNew`），不得猜测。
-pub const FORMAT_VERSION: u16 = 1;
+pub const FORMAT_VERSION: u16 = 2;
+
+/// v1 格式版本：SST entry 无逐条 seqno（DD-015），读侧按文件 `seqno_range.max`
+/// 赋一个**文件级虚拟 seqno**。v2 引擎仍可读（DD-128）。
+pub const FORMAT_VERSION_V1: u16 = 1;

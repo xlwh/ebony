@@ -14,9 +14,13 @@
 //! restart 间隔与 data block 一致（16），因此可以直接复用同一套"restart 二分 +
 //! 区间内线性扫描"的查找策略。
 
-use crate::types::coding::{crc32c, get_u16, get_u32, get_u8, put_u16, take, DecodeError};
+use crate::types::coding::{
+    crc32c, get_u16, get_u32, get_u8, get_varint64, put_u16, put_u64, put_varint64, take,
+    DecodeError,
+};
 use crate::types::sst_block::{
-    BLOCK_TRAILER_SIZE, BLOCK_TYPE_INDEX, COMPRESSION_NONE, RESTART_INTERVAL,
+    BLOCK_FLAG_ENTRIES_HAVE_SEQNO, BLOCK_HEADER_SIZE, BLOCK_TRAILER_SIZE, BLOCK_TYPE_INDEX,
+    BLOCK_TYPE_SEQNO_FLAG, COMPRESSION_NONE, RESTART_INTERVAL,
 };
 use crate::types::sst_meta::BlockHandle;
 
@@ -27,11 +31,22 @@ pub struct IndexBuilder {
     restarts: Vec<u32>,
     last_key: Vec<u8>,
     entries: usize,
+    /// v2：payload 前有 9B 头，每条 entry 带一个恒为 0 的 varint delta，
+    /// 以保持"data/index 共用同一套容器"（DD-128）。
+    seqno_header: bool,
 }
 
 impl IndexBuilder {
     pub fn new() -> Self {
         IndexBuilder::default()
+    }
+
+    /// v2 index block（带 9B 头 + 零 delta）。
+    pub fn new_with_seqno() -> Self {
+        IndexBuilder {
+            seqno_header: true,
+            ..IndexBuilder::default()
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -67,6 +82,9 @@ impl IndexBuilder {
         self.buf.resize(start + 4, 0);
         put_u16(&mut self.buf, start, shared as u16);
         put_u16(&mut self.buf, start + 2, unshared as u16);
+        if self.seqno_header {
+            put_varint64(&mut self.buf, 0);
+        }
         self.buf.extend_from_slice(&last_key[shared..]);
         self.buf.extend_from_slice(&handle.encode_compact());
 
@@ -77,13 +95,30 @@ impl IndexBuilder {
 
     /// 封块（index 强制不压缩：它本身小且需常驻，01 篇 §6.4）。
     pub fn finish(self) -> Vec<u8> {
-        let mut out = self.buf;
+        let mut out = if self.seqno_header {
+            let mut v = Vec::with_capacity(self.buf.len() + BLOCK_HEADER_SIZE);
+            let mut hdr = [0u8; BLOCK_HEADER_SIZE];
+            put_u64(&mut hdr, 0, 0); // base_seqno = 0
+            hdr[8] = BLOCK_FLAG_ENTRIES_HAVE_SEQNO;
+            v.extend_from_slice(&hdr);
+            v.extend_from_slice(&self.buf);
+            v
+        } else {
+            self.buf
+        };
         for off in &self.restarts {
             out.extend_from_slice(&off.to_le_bytes());
         }
         let payload_len = out.len();
         out.extend_from_slice(&(self.restarts.len() as u32).to_le_bytes());
-        out.push(BLOCK_TYPE_INDEX);
+        out.push(
+            BLOCK_TYPE_INDEX
+                | if self.seqno_header {
+                    BLOCK_TYPE_SEQNO_FLAG
+                } else {
+                    0
+                },
+        );
         out.push(COMPRESSION_NONE);
         out.extend_from_slice(&(payload_len as u32).to_le_bytes());
         let crc = crc32c(&out);
@@ -107,9 +142,11 @@ pub fn parse_index(raw: &[u8]) -> Result<Vec<(Vec<u8>, BlockHandle)>, DecodeErro
         return Err(DecodeError::BadCrc { expect, actual });
     }
     let n_restarts = get_u32(raw, raw.len() - BLOCK_TRAILER_SIZE)? as usize;
-    let block_type = get_u8(raw, raw.len() - 10)?;
+    let raw_type = get_u8(raw, raw.len() - 10)?;
+    let has_seqno = raw_type & BLOCK_TYPE_SEQNO_FLAG != 0;
+    let block_type = raw_type & !BLOCK_TYPE_SEQNO_FLAG;
     if block_type != BLOCK_TYPE_INDEX {
-        return Err(DecodeError::BadTag(block_type));
+        return Err(DecodeError::BadTag(raw_type));
     }
     let compression = get_u8(raw, raw.len() - 9)?;
     if compression != COMPRESSION_NONE {
@@ -124,7 +161,18 @@ pub fn parse_index(raw: &[u8]) -> Result<Vec<(Vec<u8>, BlockHandle)>, DecodeErro
         });
     }
     let entries_end = payload.len() - table_len;
-    let data = &payload[..entries_end];
+    let (entries_start, data) = if has_seqno {
+        if entries_end < BLOCK_HEADER_SIZE {
+            return Err(DecodeError::Truncated {
+                need: BLOCK_HEADER_SIZE,
+                have: entries_end,
+            });
+        }
+        (BLOCK_HEADER_SIZE, &payload[BLOCK_HEADER_SIZE..entries_end])
+    } else {
+        (0, &payload[..entries_end])
+    };
+    let entries_end = entries_end - entries_start;
 
     let mut out = Vec::new();
     let mut prev_key: Vec<u8> = Vec::new();
@@ -138,11 +186,16 @@ pub fn parse_index(raw: &[u8]) -> Result<Vec<(Vec<u8>, BlockHandle)>, DecodeErro
                 actual: prev_key.len() as u64,
             });
         }
-        let delta = take(data, off + 4, unshared)?;
+        let mut cur = off + 4;
+        if has_seqno {
+            // index 的 seqno delta 恒为 0，读出推进即可。
+            get_varint64(data, &mut cur)?;
+        }
+        let delta = take(data, cur, unshared)?;
         let mut key = Vec::with_capacity(shared + unshared);
         key.extend_from_slice(&prev_key[..shared]);
         key.extend_from_slice(delta);
-        let handle_off = off + 4 + unshared;
+        let handle_off = cur + unshared;
         let handle = BlockHandle::decode_compact(take(data, handle_off, 10)?)?;
         out.push((key.clone(), handle));
         prev_key = key;
@@ -220,6 +273,20 @@ mod tests {
         let payload = &raw[..raw.len() - BLOCK_TRAILER_SIZE];
         let second = 4 + 9 + 10; // 第一条 entry 长度
         assert_eq!(get_u16(payload, second).unwrap(), 8);
+    }
+
+    #[test]
+    fn v2_index_roundtrip() {
+        let mut b = IndexBuilder::new_with_seqno();
+        for i in 0..50 {
+            let key = format!("key{i:06}").into_bytes();
+            b.add(&key, BlockHandle::new((i as u64) * 4096, 4096));
+        }
+        let raw = b.finish();
+        let idx = parse_index(&raw).unwrap();
+        assert_eq!(idx.len(), 50);
+        assert_eq!(idx[49].0, b"key000049".to_vec());
+        assert_eq!(idx[49].1, BlockHandle::new(49 * 4096, 4096));
     }
 
     #[test]

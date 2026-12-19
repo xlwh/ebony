@@ -190,41 +190,62 @@ Put 的 value 段由 `value_ref.kind` 决定：
 | 偏移 | 大小 | 字段 |
 |---|---|---|
 | 0 | 4 | `magic = 0x45424E59` |
-| 4 | 2 | `format_version = 1` |
+| 4 | 2 | `format_version = 2`（DD-128；v1 文件为 1，读侧兼容） |
 | 6 | 2 | `flags`（bit0..3 保留，全 0） |
 
 ### 6.3 data block
 
 ```
+[block_head: 9B]      仅有 seqno 的块（v2 data/index）
 [entries...]
-[restart_offsets: u32 × n_restarts]   相对 block 起点
+[restart_offsets: u32 × n_restarts]   相对 entries 区起点
 [n_restarts: u32]
-[block_type: u8]      0=data 1=index 2=bloom 3=meta
+[block_type: u8]      bit7 = 存在 9B block 头（DD-128），低 7 位 0=data 1=index 2=bloom 3=meta
 [compression: u8]     0=none 1=zstd
 [payload_uncompressed_len: u32]
 [crc32c: u32]         覆盖 [0 .. 该字段起点)，含压缩后 payload 与前述 trailer 字段
 ```
 
-- 压缩作用于 `entries + restart 区`；`n_restarts/block_type/compression/uncompressed_len` 明文，便于不整块解压就能判断。
+- 压缩作用于 `block_head + entries + restart 区`；`n_restarts/block_type/compression/uncompressed_len` 明文，便于不整块解压就能判断。
 - `block_size`（默认 16KB）指 **压缩前 entries 区** 的目标大小；封块时机为"写入下一条 entry 会超过目标"。单条 entry 超过 block_size 时允许单条独块（避免撕裂写放大）。
+- **9B block 头（DD-128，格式 v2）**：
 
-entry 布局（prefix-compressed）：
+```
+[0..8]  base_seqno: u64   该块第 1 条 entry 的 seqno
+[8]     block_flags: u8   bit0 = entries_have_seqno（v2 写 1，其余保留）
+```
+
+- 头的存在性由 trailer 的 `block_type` bit7 自描述（`BLOCK_TYPE_SEQNO_FLAG = 0x80`）：
+  读侧先解析 trailer，再去掉 header 得到 entries 区。因此**不需要给 `Block::parse`
+  传文件版本**，同一个解析器同时吃 v1/v2 块。
+- v1 块没有头（bit7=0），entry 也不带 seqno；读侧用 `meta.seqno_range.max` 作
+  文件级虚拟 seqno（DD-128）。
+
+entry 布局（prefix-compressed，v2 在 `unshared` 后插 seqno delta）：
 
 ```
 [0..2]   shared: u16      与上一 entry 的 key 公共前缀长度
 [2..4]   unshared: u16    本条 key 剩余长度
-[4..4+unshared]  key_delta
+[..]     seqno_delta      zigzag varint(seqno - base_seqno)（仅 v2 块）
+[..]     key_delta        长度 = unshared
 [..]     ref: 16B         ValueRef（kind=Inline 时紧跟 value 本体）
 [..]     inline_value     ref.kind==Inline 时存在，长度 = ref.len
 ```
 
 - restart 间隔 **16**：每隔 16 条 entry，`shared=0` 且 key 完整编码，其起点记入 `restart_offsets`。
-- 查找：先解码 restart 区得到 `restart_offsets`；对 restart key 二分找到 `<= target` 的最大区间；区间内顺序线性扫描（≤16 条）比较完整 key。
-- **DD-005 连带**：entry 统一携带 16B `ValueRef`；Inline value 紧随其后。32B key + 16B ref + 4B 头 ≈ 52B/条，与 §3.4 的 48B 估算同量级，代价模型按 52B 校准。
+- 查找：先解码 restart 区得到 `restart_offsets`；对 restart key 二分找到 `<= target` 的最大区间；区间内顺序线性扫描（≤16 条）比较完整 key。restart 偏移仍相对 entries 区起点（v2 为 header 之后），二分/线性扫描算法不变。
+- **DD-128 的 delta 必须带符号（对设计草案的修正）**：seqno 与 key 顺序**无关**
+  ——同一块里 key 递增、seqno 可能忽大忽小。若按草案只允许非负 delta 并以首条
+  entry 的 seqno 为基准，遇到更小的 seqno 会下溢。落地为 **zigzag varint**：
+  |偏差| < 64 仍只占 1 字节，与草案的 +1.2B/条 预算一致；块内 seqno 单调时编码
+  与无符号写法逐字节相同。
+- **DD-005 连带**：entry 统一携带 16B `ValueRef`；Inline value 紧随其后。32B key + 16B ref + 4B 头 ≈ 52B/条，与 §3.4 的 48B 估算同量级，代价模型按 52B 校准；v2 再加约 1.2B/条（DD-128）。
 
 ### 6.4 index block
 
 - 结构同 `data block` 的通用 block 容器（`block_type=1`、`compression=0` 强制不压缩：index 本身小且需常驻）。
+- v2 的 index 块同样带 9B 头（`block_type` bit7=1）以统一读路径；entry 的
+  `seqno_delta` 恒为 0（index entry 不携带 seqno），只多 1B/条与 9B/块。
 - 每条 entry 的"key" = 对应 data block 的 **last_key**，"value" = `BlockHandle`：
 
 ```
@@ -269,7 +290,7 @@ meta 校验失败必须**显式报损坏**（不是降级）：区间/计数错�
 |---|---|---|
 | 1 | `min_key` | 文件最小 user key（含 tombstone） |
 | 2 | `max_key` | 文件最大 user key |
-| 3 | `seqno_range` | `[min u64][max u64]` |
+| 3 | `seqno_range` | `[min u64][max u64]`。v2 文件里**必须等于** entry seqno 的 `[min, max]`（`verify` 校验，DD-128）；v1 文件是文件级区间，读侧用其 `max` 作虚拟 seqno |
 | 4 | `counts` | `[put u32][delete u32][inline_bytes u64][ref_count u32]` |
 | 5 | `vlog_refs` | 用于 GC 计量的 per-seg 计数，`[seg_id u32][live_bytes u64][live_count u32] × n` |
 | 6 | `level_hint` | 产出该文件的层号（用于 trivial move 与校验） |
@@ -281,8 +302,8 @@ meta 校验失败必须**显式报损坏**（不是降级）：区间/计数错�
 | 偏移 | 大小 | 字段 | 校验 |
 |---|---|---|---|
 | 0 | 4 | `magic = 0x45424E59` | 必须匹配 |
-| 4 | 2 | `format_version = 1` | 必须 ≤ 支持版本 |
-| 6 | 1 | `flags` | 全 0 |
+| 4 | 2 | `format_version = 2` | 必须 ≤ 支持版本（v1 文件为 1） |
+| 6 | 1 | `flags` | bit0 = `entries_have_seqno`（v2 写 1）；其余位必须 0 |
 | 7 | 1 | `level: u8` | ≤ 最大值 |
 | 8 | 12 | `index_handle` | off u48 + len u32 |
 | 20 | 12 | `bloom_handle` | off u48 + len u32 |
@@ -292,6 +313,16 @@ meta 校验失败必须**显式报损坏**（不是降级）：区间/计数错�
 | 52 | 12 | `reserved: [u8;12]` | 全 0 |
 
 打开流程：`pread(文件长度-4096, 4096)` 一次 4KB 对齐读 → 取末 64B → 校验 magic/version/crc → 得到三个 handle。（§8.3 "1 次 4KB 对齐读"）
+
+**版本裁决（DD-128）**：
+
+- `format_version > FORMAT_VERSION` ⇒ `FORMAT_UNSUPPORTED=13`，错误信息提示用
+  `ebony-migrate --to-v2` 或升级引擎；**绝不尝试猜测解析**。
+- 文件头 `flags` 只允许 bit0（v3 及以后才可增位）；未知位 ⇒ `CORRUPT`。
+- `format_version >= 2 && flags.bit0 == 0` 是自相矛盾的文件 ⇒ `CORRUPT`。
+- 混合目录：v2 引擎**默认允许**目录里残留 v1 文件（逐文件按各自版本读，
+  `Options::allow_v1_files_in_v2_dir=true`）；显式关掉时打开阶段逐个 footer
+  检查，遇到 v1 文件即 `FORMAT_UNSUPPORTED`（DD-128）。
 
 ### 6.8 写出语义
 
@@ -389,7 +420,7 @@ tail  : crc32c u32（覆盖 header+body）
 - `format_version` 升级仅在**不兼容变更**时 +1；新增字段优先占用 `reserved`/`flags` 位。
 - 读侧规则：`flags` 中未知位为 0 → 可读；未知位为 1 → 拒绝（`UnsupportedFeature`）。
 - 写侧规则：新版本写旧格式时，必须置对应 `flags` 位而非静默改布局。
-- **P2**：`flags` bit0 预留给"block 级 varint key 长度"，bit1 预留"per-block 独立压缩算法"。
+- **P2**：文件头 `flags` bit0..3 仍全保留（bit0..1 曾计划给"block 级 varint key 长度"/"per-block 独立压缩算法"）；footer 的 `flags` bit0 已被 DD-128 用作 `entries_have_seqno`，P2 只能继续往上增位。
 
 ## 11. 自检清单
 
@@ -397,16 +428,17 @@ tail  : crc32c u32（覆盖 header+body）
 - [x] `ValueRef` 三种 kind 的非法组合共 6 条校验规则全部有明确返回。**已验证**：`ebony/tests/value_ref_rules.rs`（规则 1 kind>3、规则 2/3 Inline 带 seg_id/offset、规则 4 Delete 带 seg_id/offset/len、规则 5 vLog 引用 len=0、规则 6 pad≠0；另有反向用例确保合法编码不被误拒）。其中规则 5 原实现缺失，已补（**DD-054**）。
 - [x] WAL 记录不跨 32KB block 的规则可由"写入器"与"解析器"双向验证（构造 32767B 边界用例）。**已验证**：`format_spec.rs::wal_fragments_never_cross_block_boundary`（**计划侧**：遍历 `block_off ∈ {0,1,7,8,32760,32761,32767}` × `logical_len ∈ {1, 7, WAL_MAX_PAYLOAD, WAL_MAX_PAYLOAD+1, 100KB}`，逐片断言"`cur + 7 + payload ≤ 32768`"且各片 payload 之和等于逻辑长度）+ `wal_32767_boundary_round_trips_through_real_bytes`（**字节侧**：先占 1 字节使剩余恰为 32767，把"刚好填满"与"多 1 字节"两种逻辑记录**真的写出来**，再用 `parse_phys_record` 逐片解析拼回，与原始 payload 逐字节比对）。写这两条时发现测试自身的两处边界假设错误（恰好填满 block 后 `cur` 必须归零，计划里不会为"剩余 0 字节"发 `ZeroPad(0)`）—— 说明该边界确实容易写错，值得用例守住。
 - [x] SST 各 block 的 crc 覆盖域互不重叠、无未覆盖字节（有图示）。**已验证**：`ebony/tests/sst_coverage.rs` —— 对真实写出的 SST 逐字节校验：block 起点 4KB 对齐且无空洞、`header(4KB) + Σ对齐后 block + footer(64B) == 文件长度`、每个 block 的 crc 覆盖 `[off, off+len-4)` 且两两不重叠、对齐填充全 0、footer crc 覆盖 `[0,48)`。**该用例暴露了真问题**：§6.5/§6.6 的 bloom / meta 布局没有 trailer，即**完全没有 CRC** —— bloom 位翻转会变成假阴性（存在的 key 被判"一定不存在"→ 静默漏数据）。已按 §6.3 的 `block_type` 枚举补齐 trailer（**DD-057**），并用 `corrupted_bloom_degrades_instead_of_false_negative` / `corrupted_meta_block_is_detected` 锁定行为。
-- [x] footer 64B 字段总长 = 64 且 `footer_crc32c` 覆盖 [0,48)。**已验证**：`format_spec.rs::footer_layout_matches_spec` —— 按 §6.7 表格**逐字段断言偏移与宽度**：`[0..4)` magic、`[4..6)` version、`[6]` flags=0、`[7]` level、`[8..14)`+`[14..18)` index handle（off u48 + len u32）、`[20..26)`+`[26..30)` bloom、`[32..38)`+`[38..42)` meta、`[44..48)` entry_count、`[48..52)` crc（断言 `crc == crc32c(&bytes[..48])`）、`[52..64)` reserved 全 0；并反向 `Footer::decode` 校验字段一致。`sst_coverage.rs` 另有端到端断言（footer 位于文件末 64B 且 crc 自洽）。
+- [x] footer 64B 字段总长 = 64 且 `footer_crc32c` 覆盖 [0,48)。**已验证**：`format_spec.rs::footer_layout_matches_spec` —— 按 §6.7 表格**逐字段断言偏移与宽度**：`[0..4)` magic、`[4..6)` version=2、`[6]` flags=1（`entries_have_seqno`）、`[7]` level、`[8..14)`+`[14..18)` index handle（off u48 + len u32）、`[20..26)`+`[26..30)` bloom、`[32..38)`+`[38..42)` meta、`[44..48)` entry_count、`[48..52)` crc（断言 `crc == crc32c(&bytes[..48])`）、`[52..64)` reserved 全 0；并反向 `Footer::decode` 校验字段一致。`sst_coverage.rs` 另有端到端断言（footer 位于文件末 64B 且 crc 自洽）。
 - [x] index 用 `last_key` + `upper_bound` 能唯一定位任一 key 的 block（构造含 restart 边界的用例）。**已验证**：`format_spec.rs::index_upper_bound_locates_every_key_including_restart_boundaries` —— 三个 block 的 `last_key` 取在 restart 间隔（16）的整数倍（`k015`/`k031`/`k047`），逐条断言 `upper_bound` 的五种边界：① key **恰好等于**某块 last_key ⇒ 定位到该块（不是下一块）；② 落在两块之间 ⇒ 下一块；③ 小于第一块 ⇒ 0；④ 大于所有 ⇒ `None`（不在本文件）；⑤ 遍历 0..48 每个 key 都能定位到合法 block。block 内的 restart 边界二分由 `ebony/tests/read_path.rs::restart_boundary_keys_are_found` 覆盖，两者合起来是"index → block → 块内二分"的完整链路。
 - [x] manifest 追加 + snapshot 切换后，回放结果与原 edit 序列等价（差分测试）。**已验证**：`ebony/tests/manifest_recovery.rs::snapshot_roll_equals_continuous_appends` —— A 单 manifest 连续追加 1200 条 edit 不滚动；B 同一串 edit 在 `should_roll()`（1024 条）为真时滚动一次。断言两边 `Version` **完全相等**（`Version: PartialEq`），且 A/B 的 manifest 代数不同（确认 B 真的滚动过）。
-- [x] 所有 `[P2]` 标记项均落在 `reserved`/`flags` 上，不影响 v1 解析。**已验证**：`format_spec.rs::reserved_bits_reject_non_zero_values` —— ① footer `flags[6]` 非 0 ⇒ **拒绝**；② footer `reserved[52..64)` 非 0 ⇒ **拒绝**（§6.7 校验列写明"全 0"）；③ `ValueRef` 的 `pad` 非 0 ⇒ 拒绝（DD-054 规则 6）；④ vLog entry 的 `meta` 未定义位被 CRC 覆盖 ⇒ 改它必然被发现。**P2 的正确姿势由此确定**：预留字节必须保持 0，P2 扩展要**升 `format_version`**（打开层比对 `FORMAT_VERSION` 后拒绝高版本）。两条路都让 v1 永远不会**静默误解析** P2 数据 —— 这才是"不影响 v1 解析"的准确含义。附注：本篇目前**没有实际的 `[P2]` 条目**（只有 §1 的标注纪律声明），因此本项验的是"预留位契约"，未来新增 P2 条目时直接套用。
+- [x] 所有 `[P2]` 标记项均落在 `reserved`/`flags` 上，不影响 v1 解析。**已验证**：`format_spec.rs::reserved_bits_reject_non_zero_values` —— ① footer `flags[6]` 出现 bit0 之外的位 ⇒ **拒绝**；② footer `reserved[52..64)` 非 0 ⇒ **拒绝**（§6.7 校验列写明"全 0"）；③ `ValueRef` 的 `pad` 非 0 ⇒ 拒绝（DD-054 规则 6）；④ vLog entry 的 `meta` 未定义位被 CRC 覆盖 ⇒ 改它必然被发现。**P2 的正确姿势由此确定**：预留字节必须保持 0，P2 扩展要**升 `format_version`**（打开层比对 `FORMAT_VERSION` 后拒绝高版本）。两条路都让 v1 永远不会**静默误解析** P2 数据 —— 这才是"不影响 v1 解析"的准确含义。附注：本篇目前**没有实际的 `[P2]` 条目**（只有 §1 的标注纪律声明），因此本项验的是"预留位契约"，未来新增 P2 条目时直接套用。
 
 ## 12. 变更记录
 
 | 日期 | 版本 | 变更 |
 |---|---|---|
 | 2026-12-08 | v1.0 | 首版：确立 DD-001/003/004/005/006/007 |
+| 2026-12-19 | v1.1 | 格式 v2（DD-128~132）：§6.2/§6.7 版本号升 2、footer `flags` bit0 定名 `entries_have_seqno`；§6.3 增 9B block 头（`base_seqno` + `block_flags`，trailer `block_type` bit7 自描述）与 entry 的 zigzag varint `seqno_delta`（**对草案的修正**：seqno 与 key 顺序无关，非负 delta 会下溢）；§6.4 index 同步带 9B 头（delta 恒 0）；§6.6 `seqno_range` 在 v2 必须等于 entry 的 `[min,max]`；§6.7 补版本裁决与混合目录策略（`allow_v1_files_in_v2_dir`、`ebony-migrate --to-v2`） |
 | 2026-12-09 | v1.3 | §11 勾选剩余 6 项（字节序列可推导、WAL 不跨 block 双向验证、footer 布局、index 定位、manifest 回放等价、预留位契约）；新增 `ebony/tests/format_spec.rs`（7 用例） |
 | 2026-12-08 | v1.2 | §6.5/§6.6 补统一 trailer：bloom / meta 原来**完全没有 CRC**，bloom 位翻转会造成假阴性（静默漏数据）（**DD-057**）；§11 勾选 crc 覆盖域验收项 |
 | 2026-12-08 | v1.1 | 修正 §4.2 两处错误：CRC 覆盖域改为 `[4..7+payload_len]`、entry 范围标注 `[1..5]`→`[1..7]`（DD-025）；已在 `ebony-types::wal_record` 落地 |

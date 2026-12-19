@@ -247,7 +247,8 @@ fn wal_32767_boundary_round_trips_through_real_bytes() {
 #[test]
 fn footer_layout_matches_spec() {
     let footer = Footer {
-        format_version: 1,
+        format_version: 2,
+        flags: ebony::types::sst_meta::FOOTER_FLAG_ENTRIES_HAVE_SEQNO,
         level: 3,
         index: BlockHandle::new(0x1234, 100),
         bloom: BlockHandle::new(0x5678, 200),
@@ -266,10 +267,14 @@ fn footer_layout_matches_spec() {
     );
     assert_eq!(
         u16::from_le_bytes(bytes[4..6].try_into().unwrap()),
-        1,
+        2,
         "[4..6) format_version"
     );
-    assert_eq!(bytes[6], 0, "[6] flags 必须为 0");
+    assert_eq!(
+        bytes[6],
+        ebony::types::sst_meta::FOOTER_FLAG_ENTRIES_HAVE_SEQNO,
+        "[6] flags bit0 = entry 携带 seqno（v2）"
+    );
     assert_eq!(bytes[7], 3, "[7] level");
     // [8..20) index handle：off u48 + len u32
     let off = |b: &[u8], at: usize| -> u64 {
@@ -378,9 +383,10 @@ fn index_upper_bound_locates_every_key_including_restart_boundaries() {
 /// 这些字节非 0 时**显式拒绝**，否则"未来的 P2 写入者"会被 v1 静默误解析。
 #[test]
 fn reserved_bits_reject_non_zero_values() {
-    // ① footer 的 flags[6] 非 0 → 拒绝
+    // ① footer 的 flags[6] 出现未知位 → 拒绝（bit0 是 v2 已启用的 entry-seqno）
     let footer = Footer {
-        format_version: 1,
+        format_version: 2,
+        flags: 0,
         level: 0,
         index: BlockHandle::new(4096, 10),
         bloom: BlockHandle::new(8192, 10),
@@ -388,7 +394,7 @@ fn reserved_bits_reject_non_zero_values() {
         entry_count: 1,
     };
     let mut bytes = footer.encode();
-    bytes[6] = 0b0000_0001;
+    bytes[6] = 0b0000_0010;
     assert!(
         Footer::decode(&bytes).is_err(),
         "footer flags 非 0 必须被拒绝（P2 只能用显式版本号启用）"
@@ -422,8 +428,8 @@ fn reserved_bits_reject_non_zero_values() {
     );
     assert_eq!(
         ebony::types::FORMAT_VERSION,
-        1,
-        "§6.7 规定 v1 的 format_version = 1"
+        2,
+        "格式 v2 的 format_version = 2（DD-128）"
     );
 
     // ③ ValueRef 的 pad 非 0 → 拒绝（DD-054 规则 6）

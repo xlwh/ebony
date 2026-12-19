@@ -35,12 +35,12 @@ pub const MANIFEST_MAGIC: u32 = 0x4542_4D46;
 /// 文件格式版本（**能力序号，只增不复用**，DD-102）。
 ///
 /// `1` = v1 基线；`2` = 可能出现 `RefKind::ExpireInline/ExpireVLog`（TTL，DD-095）；
-/// `3` = SST entry 逐条带 seqno（格式 v2 立项，尚未落地）。
+/// `3` = SST entry 逐条带 seqno（格式 v2，DD-128）。
 ///
 /// 写入时恒写当前支持的最高版本；读取时接受 ≤ 自身的版本，更高版本报
 /// [`ManifestError::Unsupported`]（调用方映射成 `EBONY_ERR_FORMAT_UNSUPPORTED`），
 /// 而不是伪装成"数据损坏"。
-pub const MANIFEST_VERSION: u16 = 2;
+pub const MANIFEST_VERSION: u16 = 3;
 
 /// header 长度。
 pub const MANIFEST_HEADER: usize = 8;

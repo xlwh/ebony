@@ -50,6 +50,10 @@ criterion = "0.5"
 name = "ebony-inspect"
 path = "src/bin/ebony-inspect.rs"
 
+[[bin]]
+name = "ebony-migrate"
+path = "src/bin/ebony-migrate.rs"
+
 [[bench]]
 name = "encoding"
 harness = false

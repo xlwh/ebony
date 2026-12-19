@@ -47,6 +47,10 @@ const FOOTER_CRC_COVER: usize = 48;
 /// index block 内 `BlockHandle` 的紧凑长度。
 pub const HANDLE_COMPACT_SIZE: usize = 10;
 
+/// footer（与 header）的 flags bit0：data/index block 的 entry 携带逐条 seqno
+/// （格式版本 2，DD-128）。
+pub const FOOTER_FLAG_ENTRIES_HAVE_SEQNO: u8 = 0x01;
+
 /// footer 内 `BlockHandle` 的占位长度（含 2B padding，DD-026）。
 pub const HANDLE_FOOTER_SIZE: usize = 12;
 
@@ -118,6 +122,8 @@ fn get_u48_local(buf: &[u8], at: usize) -> Result<u64, DecodeError> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Footer {
     pub format_version: u16,
+    /// bit0 = [`FOOTER_FLAG_ENTRIES_HAVE_SEQNO`]；其余位保留（必须为 0）。
+    pub flags: u8,
     /// 产出该文件的层号（04 篇 trivial move 与校验用）。
     pub level: u8,
     pub index: BlockHandle,
@@ -132,7 +138,7 @@ impl Footer {
         let mut out = [0u8; FOOTER_SIZE];
         put_u32(&mut out, 0, SST_MAGIC);
         put_u16(&mut out, 4, self.format_version);
-        out[6] = 0; // flags
+        out[6] = self.flags;
         out[7] = self.level;
         self.index.encode_footer_into(&mut out, 8);
         self.bloom.encode_footer_into(&mut out, 20);
@@ -159,7 +165,8 @@ impl Footer {
         }
         let format_version = get_u16(b, 4)?;
         let flags = get_u8(b, 6)?;
-        if flags != 0 {
+        // 已知位只有 bit0；其余位必须为 0（未知能力位不得猜测）。
+        if flags & !FOOTER_FLAG_ENTRIES_HAVE_SEQNO != 0 {
             return Err(DecodeError::BadPadding { byte: flags });
         }
         let expect = get_u32(b, FOOTER_CRC_COVER)?;
@@ -173,6 +180,7 @@ impl Footer {
         }
         Ok(Footer {
             format_version,
+            flags,
             level: b[7],
             index: BlockHandle::decode_footer(b, 8)?,
             bloom: BlockHandle::decode_footer(b, 20)?,
@@ -346,6 +354,7 @@ mod tests {
     fn sample_footer() -> Footer {
         Footer {
             format_version: 1,
+            flags: 0,
             level: 3,
             index: BlockHandle::new(4096, 512),
             bloom: BlockHandle::new(4608, 128),
@@ -417,7 +426,8 @@ mod tests {
         assert_eq!(BlockHandle::decode_compact(&compact).unwrap(), h);
 
         let f = Footer {
-            format_version: 1,
+            format_version: 2,
+            flags: FOOTER_FLAG_ENTRIES_HAVE_SEQNO,
             level: 0,
             index: h,
             bloom: BlockHandle::INVALID,

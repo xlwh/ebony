@@ -520,16 +520,14 @@ fn merge_part(
             }
         }
         // 取出"要保留的条目"的引用信息（inline 值需要拥有，避免与 &mut 冲突）
-        let (value_ref, inline, max_seqno) = {
+        // v2：写回被保留条目**自己的 seqno**（v1 文件为文件级虚拟 seqno，
+        // 与迁移规则同构）；v1 输出文件不会再产生，因此不能用文件级 `max_seqno`。
+        let (value_ref, inline, entry_seqno) = {
             let entry = current[item.source]
                 .as_ref()
                 .expect("堆里有它就必须有当前条目");
             let v = &entry.1;
-            (
-                v.value_ref,
-                v.inline.clone(),
-                cursors[item.source].max_seqno,
-            )
+            (v.value_ref, v.inline.clone(), v.seqno)
         };
 
         // 同 key 的其余来源全部丢弃（它们是旧版本）
@@ -648,7 +646,7 @@ fn merge_part(
             writer = Some(SstWriter::create(io, dir, id, sst_opts)?);
         }
         let w = writer.as_mut().expect("刚创建");
-        w.add(&item.key, value_ref, inline.as_deref(), max_seqno)?;
+        w.add(&item.key, value_ref, inline.as_deref(), entry_seqno)?;
         written += 1;
     }
 
@@ -675,7 +673,6 @@ struct FileCursor {
     level: u8,
     seqno_max: u64,
     rank: u64,
-    max_seqno: u64,
     reader: SstReader,
     /// 下一个要读的 block 下标。
     block_idx: usize,
@@ -696,7 +693,6 @@ impl FileCursor {
             level: f.level,
             seqno_max: f.seqno_max,
             rank: 0,
-            max_seqno: f.seqno_max,
             reader,
             block_idx: 0,
             block_iter: Vec::new().into_iter(),

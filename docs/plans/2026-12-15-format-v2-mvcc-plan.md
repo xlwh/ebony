@@ -123,7 +123,12 @@ v2 entry:
 3. **没有 flags 字节**：v2 data block 里"每条都有 delta"是格式保证，不靠逐条标志位判定，
    少一次分支、少 1B/条。
 
-`base_seqno` 取该块**首条 entry 的 seqno**（不是文件最小值），使 delta 非负且最小。
+`base_seqno` 取该块**首条 entry 的 seqno**（不是文件最小值）。
+
+> **F1 落地修正（DD-128）**：首版写的"delta 非负"不成立 —— seqno 与 key 顺序无关，
+> 同一块里 key 递增、seqno 可能忽大忽小，以首条 entry 为基准会遇到更小的 seqno
+> 而下溢。实现改为 **zigzag varint**：|偏差| < 64 仍只占 1 字节，块内 seqno 单调时
+> 与无符号写法逐字节相同，上面的 +1.2B/条预算不变。
 
 ### 4.3 footer / manifest / ValueRef / vLog
 
@@ -552,3 +557,4 @@ manifest `version` 的编号（1/2/3）与"只增不复用"规则已登记为 **
 |---|---|---|
 | 2026-12-15 | v1.0 | 首版：确认三项（快照读/异步提交/流式迭代器）共用同一格式前置；给出 block 头 + varint delta 方案（+1.2B/条）、v1 可读兼容矩阵、迁移 seqno 分配规则、快照水位与 vLog 判活的运维风险，并把异步提交的组提交做成显式决策门 |
 | 2026-12-19 | v2.0 | 设计定稿（迭代 S6 交付）：①新增 §5.4 `watch(since_seqno)`（补齐语义、`SEQNO_TOO_OLD=16`、水位 pin、窗口成本上限）；②§6 重写为 G0/G1/G2 并给出 .93 实测 fsync 成本（p50 353µs、每批 fsync 压掉 282× 吞吐、物理写放大 35×），决策 **G1 落地、G2 不批准**；③§6.3 给出 7 条 G1 实现约束（含锁序 `db-write-mu → wal-sync-mu`、轮转 drain、失败广播）；④§6.4 澄清与 S1 `flush_sync` 正交；⑤§8/§9 补 `watch` 与组提交的 DoD 与验收行；⑥§11 新增 4 条风险；⑦新增 §12 失败与回滚方案（每个阶段一个开关，格式断代不可逆）；⑧DD 编号从空号 `099~101` 改为 `DD-128~132`（含 2 条新增） |
+| 2026-12-19 | v2.1 | F1 落地：①§4.2 delta 改 **zigzag varint**（seqno 与 key 顺序无关，非负 delta 会下溢）；②块头存在性由 trailer `block_type` bit7 自描述，一个解析器吃 v1/v2；③v1 文件读侧虚拟 seqno = `meta.seqno_range.max`；④`verify` 增 "SST seqno 区间自洽" 检查；⑤`ebony-migrate --to-v2` + `Options::allow_v1_files_in_v2_dir`（默认 true，关掉则在打开阶段拒绝 v1 文件）；⑥DD-128/129 落库，DD-130~132 待 F2/F3 |

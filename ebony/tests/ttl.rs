@@ -207,7 +207,7 @@ fn vlog_values_support_ttl() {
 }
 
 #[test]
-fn manifest_version_is_two_and_newer_is_unsupported() {
+fn manifest_version_is_three_and_newer_is_unsupported() {
     let d_td = TempDir::new("manifest");
     let d = d_td.path().to_path_buf();
     {
@@ -222,21 +222,21 @@ fn manifest_version_is_two_and_newer_is_unsupported() {
     let mut head = std::fs::read(&mpath).unwrap();
     assert_eq!(
         u16::from_le_bytes([head[4], head[5]]),
-        2,
-        "新库 manifest version 必须是 2（DD-102）"
+        3,
+        "新库 manifest version 必须是 3（DD-102 TTL + DD-128 entry seqno）"
     );
 
-    // 模拟"未来引擎"写出的库：版本号 3。
-    head[4..6].copy_from_slice(&3u16.to_le_bytes());
+    // 模拟"未来引擎"写出的库：版本号 4。
+    head[4..6].copy_from_slice(&4u16.to_le_bytes());
     std::fs::write(&mpath, &head).unwrap();
     match DB::open(Options::new(&d)) {
         Err(Error::FormatUnsupported(m)) => {
-            assert!(m.contains('3'), "错误信息应指明磁盘版本：{m}")
+            assert!(m.contains('4'), "错误信息应指明磁盘版本：{m}")
         }
         other => panic!("版本过高必须报 FormatUnsupported，实际 {other:?}"),
     }
 
-    // 老库（version=1）新引擎照读，并在可写打开时把版本升到 2。
+    // 老库（version=1）新引擎照读，并在可写打开时把版本升到 3。
     head[4..6].copy_from_slice(&1u16.to_le_bytes());
     std::fs::write(&mpath, &head).unwrap();
     {
@@ -246,7 +246,7 @@ fn manifest_version_is_two_and_newer_is_unsupported() {
     let head = std::fs::read(&mpath).unwrap();
     assert_eq!(
         u16::from_le_bytes([head[4], head[5]]),
-        2,
-        "可写打开应把 v1 manifest 升到 v2"
+        3,
+        "可写打开应把 v1 manifest 升到 v3"
     );
 }

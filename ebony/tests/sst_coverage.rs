@@ -17,6 +17,7 @@ use ebony::lsm::sst::{SstWriteOptions, SstWriter};
 use ebony::types::coding::crc32c;
 use ebony::types::sst_block::{
     BLOCK_TRAILER_SIZE, BLOCK_TYPE_BLOOM, BLOCK_TYPE_DATA, BLOCK_TYPE_INDEX, BLOCK_TYPE_META,
+    BLOCK_TYPE_SEQNO_FLAG,
 };
 use ebony::types::sst_index::parse_index;
 use ebony::types::sst_meta::{BlockHandle, Footer, FOOTER_SIZE, SST_BLOCK_ALIGN, SST_MAGIC};
@@ -43,9 +44,18 @@ fn parse_block(file: &[u8], h: BlockHandle) -> (&[u8], u8, bool) {
     let crc_off = len - 4;
     let stored = u32::from_le_bytes(block[crc_off..].try_into().unwrap());
     let actual = crc32c(&block[..crc_off]);
-    let ty = block[len - BLOCK_TRAILER_SIZE + 4];
+    let ty_raw = block[len - BLOCK_TRAILER_SIZE + 4];
     let comp = block[len - BLOCK_TRAILER_SIZE + 5];
     assert_eq!(comp, 0, "本用例只写不压缩的块");
+    // v2（DD-128）：data/index 块靠 trailer 的 bit7 标记 9B block 头；
+    // bloom/meta 不带头，bit7 必须为 0。
+    let ty = ty_raw & !BLOCK_TYPE_SEQNO_FLAG;
+    let has_head = ty_raw & BLOCK_TYPE_SEQNO_FLAG != 0;
+    assert_eq!(
+        has_head,
+        matches!(ty, BLOCK_TYPE_DATA | BLOCK_TYPE_INDEX),
+        "block_type=0b{ty_raw:08b} 的 9B 头标记与块类型不匹配"
+    );
     (block, ty, stored == actual)
 }
 

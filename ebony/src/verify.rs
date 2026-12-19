@@ -128,6 +128,10 @@ pub fn verify_dir(io: &dyn IoBackend, dir: &Path) -> VerifyReport {
     let mut open_fail = Vec::new();
     let mut block_fail = Vec::new();
     let mut bloom_bad = Vec::new();
+    // 9) 逐条 seqno 与 meta.seqno_range 自洽（DD-128）：v2 文件里
+    //    `seqno_range` 必须恰好是条目 seqno 的 [min, max]。
+    let mut seqno_bad = Vec::new();
+    let mut v1_files = 0usize;
     let mut total_entries = 0u64;
     for f in &version.files {
         let p = dir.join(format!("{:08}.sst", f.sst_id));
@@ -141,10 +145,41 @@ pub fn verify_dir(io: &dyn IoBackend, dir: &Path) -> VerifyReport {
                 if !reader.bloom_verified() {
                     bloom_bad.push(f.sst_id);
                 }
+                let mut entry_min = u64::MAX;
+                let mut entry_max = 0u64;
                 for idx in 0..reader.block_count() {
-                    if reader.read_block_entries(idx).is_err() {
-                        block_fail.push((f.sst_id, idx));
-                        break;
+                    match reader.read_block_entries(idx) {
+                        Ok(entries) => {
+                            for (_, v) in &entries {
+                                entry_min = entry_min.min(v.seqno);
+                                entry_max = entry_max.max(v.seqno);
+                            }
+                        }
+                        Err(_) => {
+                            block_fail.push((f.sst_id, idx));
+                            break;
+                        }
+                    }
+                }
+                let meta = reader.meta();
+                if reader.entries_have_seqno() {
+                    // 空文件（entry_count=0）没有条目可校验，跳过。
+                    if entry_min != u64::MAX
+                        && (entry_min != meta.seqno_min || entry_max != meta.seqno_max)
+                    {
+                        seqno_bad.push((
+                            f.sst_id,
+                            meta.seqno_min,
+                            meta.seqno_max,
+                            entry_min,
+                            entry_max,
+                        ));
+                    }
+                } else {
+                    // v1 文件：entry 无逐条 seqno，meta 只做区间合法性检查。
+                    v1_files += 1;
+                    if meta.seqno_min > meta.seqno_max {
+                        seqno_bad.push((f.sst_id, meta.seqno_min, meta.seqno_max, 0, 0));
                     }
                 }
             }
@@ -171,6 +206,23 @@ pub fn verify_dir(io: &dyn IoBackend, dir: &Path) -> VerifyReport {
         r.fail(
             "SST bloom 完整",
             format!("bloom 损坏（已降级为可能存在，性能受损）{bloom_bad:?}"),
+        );
+    }
+
+    // 9) seqno 区间自洽（v2 逐条 seqno；v1 文件按文件级虚拟 seqno 兼容读取）
+    if seqno_bad.is_empty() {
+        r.pass(
+            "SST seqno 区间自洽",
+            if v1_files == 0 {
+                "全部 v2 文件：seqno_range = [min(entry), max(entry)]".to_string()
+            } else {
+                format!("v2 逐条校验通过，另有 {v1_files} 个 v1 文件（文件级虚拟 seqno）")
+            },
+        );
+    } else {
+        r.fail(
+            "SST seqno 区间自洽",
+            format!("(sst, meta_min, meta_max, entry_min, entry_max) = {seqno_bad:?}"),
         );
     }
 

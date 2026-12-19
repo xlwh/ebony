@@ -246,8 +246,11 @@ fn run_sst(dir: &Path, sst_id: u64) -> ExitCode {
             println!("  块数: {}", r.block_count());
             let f = r.footer();
             println!(
-                "  footer: version={} level={} index=({}, {}) bloom=({}, {}) meta=({}, {})",
+                "  footer: version={} flags=0b{:04b} entries_have_seqno={} level={} \
+                 index=({}, {}) bloom=({}, {}) meta=({}, {})",
                 f.format_version,
+                f.flags,
+                r.entries_have_seqno(),
                 f.level,
                 f.index.offset,
                 f.index.len,

@@ -400,6 +400,13 @@ pub struct Options {
     pub vlog_gc_auto: bool,
     /// 自动 GC 的"空闲"判据：距最近一次写入的毫秒数（S5）。
     pub vlog_gc_idle_ms: u64,
+    /// 是否允许在 v2 目录里继续读 v1 SST 文件（格式 v2，**默认 `true`**）。
+    ///
+    /// 混合目录读出的结果与"迁移后再读"完全同构：v1 文件的每条 entry 都赋
+    /// `meta.seqno_range.max` 作为文件级虚拟 seqno（DD-128）。设为 `false`
+    /// 时打开含 v1 文件的目录直接报 `FORMAT_UNSUPPORTED`，主要给测试用来
+    /// 强制"目录纯净"。
+    pub allow_v1_files_in_v2_dir: bool,
     /// compaction 的归并并行度（S5）：按 key 区间把一个 compaction 拆成
     /// 最多 N 个分片并行归并，一次提交。
     ///
@@ -533,6 +540,8 @@ impl Options {
             // 默认关：自动回收会改变磁盘状态，先给开关做 A/B（S5）。
             vlog_gc_auto: false,
             vlog_gc_idle_ms: 3000,
+            // 混合目录：v1 文件的虚拟 seqno 与迁移规则同构，默认可读（DD-128）。
+            allow_v1_files_in_v2_dir: true,
             // 默认单线程归并：并行分片是显式开启的优化（S5）。
             compaction_threads: 1,
             io_rate_limit_bytes_per_sec: 256 * 1024 * 1024,
@@ -1161,14 +1170,30 @@ impl Core {
             }
         };
 
-        // 2) 清理 `.tmp` 与 manifest 未引用的孤儿 `.sst`（01 篇 §6.8）
+        // 2) 混合目录策略（DD-128）：默认允许 v2 目录里残留 v1 文件（迁移可分批），
+        //    但显式关掉时必须当场拒绝，避免"以为在读纯 v2、实际混着 v1"。
+        if !opts.allow_v1_files_in_v2_dir && !version.files.is_empty() {
+            for f in &version.files {
+                let p = opts.dir.join(format!("{:08}.sst", f.sst_id));
+                let (fv, _) = crate::lsm::sst::SstReader::read_format_version(&*io, &p)?;
+                if fv < crate::types::FORMAT_VERSION {
+                    return Err(Error::FormatUnsupported(format!(
+                        "目录不允许 v1 文件（allow_v1_files_in_v2_dir=false）：\
+                         SST {} 的 format_version={fv}，请先 ebony-migrate --to-v2",
+                        f.sst_id
+                    )));
+                }
+            }
+        }
+
+        // 3) 清理 `.tmp` 与 manifest 未引用的孤儿 `.sst`（01 篇 §6.8）
         //
         // 只读打开跳过：清理是写操作（删文件），而只读库的承诺是"目录字节不变"。
         if !opts.read_only {
             cleanup_dir(&*io, &opts.dir, &version)?;
         }
 
-        // 3) 重放 WAL：只应用 seqno > 已持久化上界的批
+        // 4) 重放 WAL：只应用 seqno > 已持久化上界的批
         let log_number = version.log_number.max(1);
         let min = if version.seqno == 0 {
             None

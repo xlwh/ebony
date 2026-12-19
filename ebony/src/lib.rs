@@ -35,6 +35,7 @@ pub mod cost;
 pub mod db;
 pub mod loglimit;
 pub mod metrics;
+pub mod migrate;
 pub mod namespace;
 pub mod options;
 pub mod verify;
@@ -58,6 +59,7 @@ mod tests {
     #[test]
     fn version_is_not_empty() {
         assert!(!super::VERSION.is_empty());
-        assert_eq!(super::FORMAT_VERSION, 1);
+        // 格式断代必须显式改这个断言：v2 = data block 逐条 seqno（DD-128）。
+        assert_eq!(super::FORMAT_VERSION, 2);
     }
 }

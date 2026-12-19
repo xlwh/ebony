@@ -94,8 +94,8 @@ impl<'a> SstWriter<'a> {
             sst_id,
             opts,
             physical: 0,
-            data: BlockBuilder::with_capacity(opts.block_bytes),
-            index: IndexBuilder::new(),
+            data: BlockBuilder::with_capacity_and_seqno(opts.block_bytes),
+            index: IndexBuilder::new_with_seqno(),
             bloom: BloomBuilder::new(opts.bloom_bits_per_key),
             block_last_key: Vec::new(),
             prev_key: Vec::new(),
@@ -146,13 +146,17 @@ impl<'a> SstWriter<'a> {
         // 封块判定：加上这条会超过目标大小（单条超大时独占一块）。
         let inline_len = inline.map_or(0, |v| v.len());
         if !self.data.is_empty()
-            && self.data.entries_len() + self.data.estimated_add_size(user_key, inline_len)
+            && self.data.entries_len()
+                + self
+                    .data
+                    .estimated_add_size_with_seqno(user_key, inline_len, seqno)
                 > self.opts.block_bytes
         {
             self.flush_data_block()?;
         }
 
-        self.data.add(user_key, &value_ref, inline);
+        self.data
+            .add_with_seqno(user_key, &value_ref, inline, seqno);
         self.bloom.add(user_key);
         self.block_last_key.clear();
         self.block_last_key.extend_from_slice(user_key);
@@ -202,6 +206,7 @@ impl<'a> SstWriter<'a> {
             bloom: bloom_handle,
             meta: meta_handle,
             entry_count: self.entry_count as u32,
+            flags: crate::types::sst_meta::FOOTER_FLAG_ENTRIES_HAVE_SEQNO,
         };
         let fbytes = footer.encode();
         self.file.pwrite_all(self.physical, &fbytes)?;
@@ -266,7 +271,8 @@ impl<'a> SstWriter<'a> {
         let mut buf = vec![0u8; BLOCK_ALIGN];
         buf[0..4].copy_from_slice(&SST_MAGIC.to_le_bytes());
         buf[4..6].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
-        // flags 全 0
+        // 偏移 6 是 header 的 flags：bit0 = entry 携带 seqno（v2 恒置位）。
+        buf[6] = crate::types::sst_meta::FOOTER_FLAG_ENTRIES_HAVE_SEQNO;
         self.file.pwrite_all(0, &buf)?;
         self.physical = BLOCK_ALIGN as u64;
         Ok(())
@@ -275,7 +281,7 @@ impl<'a> SstWriter<'a> {
     fn flush_data_block(&mut self) -> Result<(), SstError> {
         let block = std::mem::replace(
             &mut self.data,
-            BlockBuilder::with_capacity(self.opts.block_bytes),
+            BlockBuilder::with_capacity_and_seqno(self.opts.block_bytes),
         );
         let bytes = block.finish_with(self.opts.compression, self.opts.compression_level)?;
         let handle = self.write_block(bytes, "data")?;

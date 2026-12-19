@@ -61,7 +61,7 @@ fn layer_rank(module: &str) -> Option<u8> {
         // `backup` / `namespace` / `watch` 都是"在 `DB` 之上加一层语义"的模块，
         // 只被 `db` 调用（M2/M4/M5），与 `db` 同层。
         "db" | "options" | "cost" | "metrics" | "loglimit" | "lib" | "backup" | "namespace"
-        | "watch" => 3,
+        | "watch" | "migrate" => 3,
         // C ABI 边界层（DD-081）：只在 `db` 之上，**不允许**被下层反向依赖。
         // 它是唯一允许 `extern "C"` 的模块，也是唯一做 `catch_unwind` 的地方。
         "capi" => 4,
@@ -134,6 +134,7 @@ fn module_dependency_direction_matches_design() {
             "lsm".to_string(),
             "lock".to_string(),
             "metrics".to_string(),
+            "migrate".to_string(),
             "namespace".to_string(),
             "options".to_string(),
             "simd".to_string(),

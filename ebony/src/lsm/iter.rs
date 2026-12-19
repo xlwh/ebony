@@ -24,7 +24,7 @@
 use crate::lsm::memtable::{Entry, SkipIter, SkipIterRev};
 use crate::lsm::sst::reader::RawBlock;
 use crate::lsm::sst::{SstError, SstReader, SstValue};
-use crate::types::sst_block::{decode_entry, locate_in_table, Block, COMPRESSION_NONE};
+use crate::types::sst_block::{decode_entry_impl, locate_in_table, Block, COMPRESSION_NONE};
 use crate::types::value_ref::{ValueRef, EXPIRY_PREFIX};
 use std::sync::Arc;
 
@@ -48,6 +48,8 @@ pub struct RowBuf {
     pub value: Vec<u8>,
     /// 本行最新版本的引用。
     pub value_ref: Option<ValueRef>,
+    /// 本行最新版本的 seqno（v1 文件为文件级虚拟 seqno）。
+    pub seqno: u64,
     /// `value` 里是否已装好内联值（vLog 值需要调用方另行解析）。
     pub has_value: bool,
     /// key-only 模式下从内联 TTL 前缀解出的绝对过期时刻（unix 毫秒，DD-095）；
@@ -178,10 +180,16 @@ struct SstCursor {
     restarts: Vec<u8>,
     /// 当前块 entries 区长度（payload 内偏移）。
     entries_end: usize,
-    /// 下一个待解码条目在 payload 内的偏移。
+    /// 当前块 entries 区起点（v1 为 0，v2 为 9）。
+    entries_start: usize,
+    /// v2 块基准 seqno；v1 块为 `None`（entry seqno 取文件级虚拟值）。
+    base_seqno: Option<u64>,
+    /// 下一个待解码条目相对 entries 区起点的偏移。
     cur: usize,
     /// 当前条目的 key（复用缓冲）。
     key: Vec<u8>,
+    /// 当前条目的 seqno。
+    seqno: u64,
     value_ref: ValueRef,
     /// 当前条目内联值的 `(payload 内偏移, 长度)`；`None` 表示走 vLog。
     inline: Option<(usize, usize)>,
@@ -198,8 +206,11 @@ impl SstCursor {
             src: BlockSrc::None,
             restarts: Vec::new(),
             entries_end: 0,
+            entries_start: 0,
+            base_seqno: None,
             cur: 0,
             key: Vec::new(),
+            seqno: 0,
             value_ref: ValueRef::TOMBSTONE,
             inline: None,
             ready: false,
@@ -207,14 +218,15 @@ impl SstCursor {
         }
     }
 
-    /// 当前块 payload（不含 trailer）。
+    /// 当前块 entries 区（v2 已跳过 9B 头；不含 trailer / restart 表）。
     #[inline]
-    fn payload(&self) -> &[u8] {
-        match &self.src {
+    fn entries(&self) -> &[u8] {
+        let payload = match &self.src {
             BlockSrc::Mapped { off, len } => self.reader.mapped_slice(*off, *len).unwrap_or(&[]),
             BlockSrc::Owned { bytes, len } => &bytes[..*len],
-            BlockSrc::None => &[],
-        }
+            BlockSrc::None => return &[],
+        };
+        &payload[self.entries_start..self.entries_end]
     }
 
     /// 加载一个块：CRC 一次性校验 + 解析 restart 表 + 选定零拷贝来源。
@@ -231,6 +243,8 @@ impl SstCursor {
             self.restarts.clear();
             self.restarts.extend_from_slice(blk.restarts());
             self.entries_end = blk.entries_end();
+            self.entries_start = blk.entries_start();
+            self.base_seqno = blk.has_seqno().then_some(blk.base_seqno());
             if blk.compression() != COMPRESSION_NONE {
                 // 压缩块无法借用映射页：解压一次，块内仍然零分配。
                 payload = Some(blk.into_payload());
@@ -244,6 +258,7 @@ impl SstCursor {
             },
             (None, RawBlock::Mapped { off, .. }) => BlockSrc::Mapped {
                 off,
+                // 只借用 entries 区（含 v2 头），restart 表已单独复制。
                 len: self.entries_end,
             },
             (None, RawBlock::Owned(bytes)) => BlockSrc::Owned {
@@ -260,21 +275,30 @@ impl SstCursor {
             reader,
             src,
             entries_end,
+            entries_start,
+            base_seqno,
             cur,
             key,
+            seqno,
             value_ref,
             inline,
             ..
         } = self;
-        let data: &[u8] = match src {
+        let payload: &[u8] = match src {
             BlockSrc::Mapped { off, len } => reader.mapped_slice(*off, *len).unwrap_or(&[]),
             BlockSrc::Owned { bytes, len } => &bytes[..*len],
             BlockSrc::None => return Ok(false),
         };
-        if *cur >= *entries_end {
+        let data = &payload[*entries_start..*entries_end];
+        if *cur >= data.len() {
             return Ok(false);
         }
-        let (r, inl, next) = decode_entry(data, *cur, key)?;
+        let (got, r, inl, next) = decode_entry_impl(data, *cur, key, *base_seqno)?;
+        *seqno = if base_seqno.is_some() {
+            got
+        } else {
+            reader.seqno_max()
+        };
         *value_ref = r;
         *inline = inl.map(|v| (v.as_ptr() as usize - data.as_ptr() as usize, v.len()));
         *cur = next;
@@ -324,18 +348,22 @@ impl SstCursor {
             reader,
             src,
             restarts,
+            entries_start,
+            entries_end,
+            base_seqno,
             cur,
             key,
             ..
         } = self;
-        let data: &[u8] = match src {
+        let payload: &[u8] = match src {
             BlockSrc::Mapped { off, len } => reader.mapped_slice(*off, *len).unwrap_or(&[]),
             BlockSrc::Owned { bytes, len } => &bytes[..*len],
             BlockSrc::None => return Ok(()),
         };
+        let data = &payload[*entries_start..*entries_end];
         // 块内二分：先按 restart 表跳到最近的锚点，再线性推进到 `>= target`。
         let mut scratch = std::mem::take(key);
-        let start = locate_in_table(data, restarts, target, &mut scratch)?;
+        let start = locate_in_table(data, restarts, target, &mut scratch, *base_seqno)?;
         *key = scratch;
         *cur = start;
         Ok(())
@@ -361,11 +389,12 @@ impl SstCursor {
             return Ok(());
         }
         out.value_ref = Some(self.value_ref);
+        out.seqno = self.seqno;
         out.value.clear();
         out.has_value = false;
         out.expires_at = None;
         if let Some((off, len)) = self.inline {
-            let data = self.payload();
+            let data = self.entries();
             match mode {
                 Take::Skip => unreachable!("上面已返回"),
                 Take::Full => {
@@ -480,6 +509,7 @@ impl SstCursorRev {
             return Ok(());
         }
         out.value_ref = Some(v.value_ref);
+        out.seqno = v.seqno;
         out.value.clear();
         out.has_value = false;
         out.expires_at = None;

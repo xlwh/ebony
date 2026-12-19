@@ -348,6 +348,12 @@ impl OptionsBuilder {
         self
     }
 
+    /// 是否允许在 v2 目录里读 v1 SST 文件（默认 `true`，DD-128）。
+    pub fn allow_v1_files_in_v2_dir(mut self, v: bool) -> Self {
+        self.opts.allow_v1_files_in_v2_dir = v;
+        self
+    }
+
     /// compaction 归并并行度（S5，默认 1 = 单线程）。
     pub fn compaction_threads(mut self, v: usize) -> Self {
         self.opts.compaction_threads = v;

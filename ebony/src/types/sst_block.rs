@@ -16,6 +16,8 @@
 //!
 //! # data block entry（prefix compressed）
 //!
+//! v1：
+//!
 //! ```text
 //! [0..2]  shared: u16     与上一条 key 的公共前缀长度
 //! [2..4]  unshared: u16   本条 key 剩余长度
@@ -24,13 +26,37 @@
 //! [..]    inline_value    ref.kind == Inline 时存在，长度 = ref.len
 //! ```
 //!
+//! v2（格式版本 2，DD-128）：payload 最前面多 9 字节头，entry 在 `unshared` 之后
+//! 插入 `varint(seqno - base_seqno)`：
+//!
+//! ```text
+//! [0..8]  base_seqno: u64   本块首条 entry 的 seqno
+//! [8]     block_flags: u8   bit0 = entry 携带 seqno delta
+//! --- entry ---
+//! [0..2]  shared: u16
+//! [2..4]  unshared: u16
+//! [4..]   seqno_delta: zigzag varint(seqno - base_seqno)
+//! [..]    key_delta
+//! [..]    ref / inline_value
+//! ```
+//!
+//! delta 用 **zigzag**：SST 内 entry 按 key 排序，而 seqno 与 key 顺序无关，
+//! 因此块内 seqno 相对首条可能更小；zigzag 让"|偏差| < 64"仍只占 1 字节。
+//!
+//! 头部的存在性由 trailer 里 `block_type` 的 bit7（[`BLOCK_TYPE_SEQNO_FLAG`]）标记，
+//! 因此块**自描述**：读侧不需要额外传入文件格式版本。restart 偏移仍然相对 entries
+//! 区起点（即头之后），所以 restart 二分与块内线性扫描算法不变。
+//!
 //! restart 间隔 16：每隔 16 条写一条 `shared=0` 的完整 key，其起点记入 restart 表。
 //!
 //! 本模块**不含压缩实现**：`compression=1` 的块解析返回
 //! [`DecodeError::BadTag`]，zstd 编解码在 P4 随 feature 引入（届时只替换
 //! [`Block::parse`] 与 [`BlockBuilder::finish_with`] 内部，接口不变）。
 
-use crate::types::coding::{crc32c, get_u16, get_u32, get_u8, put_u16, take, DecodeError};
+use crate::types::coding::{
+    crc32c, get_u16, get_u32, get_u64, get_u8, get_varint64, put_u16, put_u64, put_varint64, take,
+    DecodeError,
+};
 use crate::types::value_ref::{RefKind, ValueRef, VALUE_REF_SIZE};
 use std::fmt;
 
@@ -39,6 +65,26 @@ pub const RESTART_INTERVAL: usize = 16;
 
 /// trailer 长度：`n_restarts(4) + block_type(1) + compression(1) + uncompressed_len(4) + crc(4)`。
 pub const BLOCK_TRAILER_SIZE: usize = 14;
+
+/// v2 data/index block 的 9 字节头：`base_seqno(u64) + block_flags(u8)`。
+pub const BLOCK_HEADER_SIZE: usize = 9;
+
+/// trailer `block_type` 的 bit7：payload 前面有 [`BLOCK_HEADER_SIZE`] 字节头，
+/// 且每条 entry 都带 `varint(seqno - base_seqno)`。
+pub const BLOCK_TYPE_SEQNO_FLAG: u8 = 0x80;
+
+/// block 头的 `block_flags` bit0：entry 携带 seqno delta。
+pub const BLOCK_FLAG_ENTRIES_HAVE_SEQNO: u8 = 0x01;
+
+#[inline]
+fn zigzag_encode(v: i64) -> u64 {
+    ((v << 1) ^ (v >> 63)) as u64
+}
+
+#[inline]
+fn zigzag_decode(v: u64) -> i64 {
+    ((v >> 1) as i64) ^ -((v & 1) as i64)
+}
 
 /// data block。
 pub const BLOCK_TYPE_DATA: u8 = 0;
@@ -89,6 +135,8 @@ pub struct BlockEntry<'a> {
     pub value_ref: ValueRef,
     /// `value_ref.kind() == Inline` 时为内联字节，否则为 `None`。
     pub inline: Option<&'a [u8]>,
+    /// v2 的逐条 seqno；v1 块为 0。
+    pub seqno: u64,
 }
 
 /// 拥有所有权的 entry（[`Block::get`] 的返回类型）。
@@ -99,21 +147,21 @@ pub struct OwnedBlockEntry {
     pub inline: Option<Vec<u8>>,
 }
 
-/// 一条 entry 的解码结果：`(引用, 内联字节, 下一条的偏移)`。
+/// 一条 entry 的解码结果：`(seqno, 引用, 内联字节, 下一条的偏移)`。
 ///
-/// key 不再作为返回值：前缀压缩意味着 key 必须由"上一条 key"重建，把重建结果写回
-/// 调用方传入的缓冲即是原位更新（`key.truncate(shared)` + 追加 delta），
-/// 顺序扫描/点查/二分定位都**只在缓冲里滚动，不再逐条分配**。
-pub(crate) type DecodedEntry<'a> = (ValueRef, Option<&'a [u8]>, usize);
+/// v1 块返回的 seqno 恒为 0（由调用方替换为文件级虚拟 seqno）。
+/// key 不作为返回值：前缀压缩意味着 key 必须由"上一条 key"重建，重建结果写回调用方
+/// 传入的缓冲（`key.truncate(shared)` + 追加 delta），顺序扫描/点查/二分定位都
+/// **只在缓冲里滚动，不再逐条分配**。
+pub(crate) type DecodedEntryV2<'a> = (u64, ValueRef, Option<&'a [u8]>, usize);
 
-/// 解码 `data[off..]` 处的一条 entry，并把重建后的完整 key 写回 `key`。
-///
-/// 调用方约定：进入时 `key` 保存上一条 entry 的完整 key（首条为空）。
-pub(crate) fn decode_entry<'a>(
+/// 解码 `data[off..]` 处的一条 entry；`base_seqno = Some` 时按 v2 读 zigzag delta。
+pub(crate) fn decode_entry_impl<'a>(
     data: &'a [u8],
     off: usize,
     key: &mut Vec<u8>,
-) -> Result<DecodedEntry<'a>, DecodeError> {
+    base_seqno: Option<u64>,
+) -> Result<DecodedEntryV2<'a>, DecodeError> {
     let shared = get_u16(data, off)? as usize;
     let unshared = get_u16(data, off + 2)? as usize;
     if shared > key.len() {
@@ -122,10 +170,19 @@ pub(crate) fn decode_entry<'a>(
             actual: key.len() as u64,
         });
     }
-    let delta = take(data, off + 4, unshared)?;
+    let mut cur = off + 4;
+    let seqno = match base_seqno {
+        Some(base) => {
+            let zz = get_varint64(data, &mut cur)?;
+            let delta = zigzag_decode(zz);
+            (base as i128 + delta as i128) as u64
+        }
+        None => 0,
+    };
+    let delta = take(data, cur, unshared)?;
     key.truncate(shared);
     key.extend_from_slice(delta);
-    let mut cur = off + 4 + unshared;
+    cur += unshared;
 
     let r = ValueRef::decode(take(data, cur, VALUE_REF_SIZE)?)?;
     cur += VALUE_REF_SIZE;
@@ -136,7 +193,7 @@ pub(crate) fn decode_entry<'a>(
     } else {
         None
     };
-    Ok((r, inline, cur))
+    Ok((seqno, r, inline, cur))
 }
 
 // ---------------------------------------------------------------------------
@@ -152,6 +209,9 @@ pub struct BlockBuilder {
     restarts: Vec<u32>,
     last_key: Vec<u8>,
     entries: usize,
+    /// v2：payload 前置 9 字节头，entry 带 varint seqno delta。
+    seqno_header: bool,
+    base_seqno: u64,
 }
 
 impl BlockBuilder {
@@ -159,10 +219,27 @@ impl BlockBuilder {
         BlockBuilder::default()
     }
 
+    /// v2 data/index block（带 seqno 头）。
+    pub fn new_with_seqno() -> Self {
+        BlockBuilder {
+            seqno_header: true,
+            ..BlockBuilder::default()
+        }
+    }
+
     /// 预分配（按 block 目标大小）。
     pub fn with_capacity(cap: usize) -> Self {
         BlockBuilder {
             buf: Vec::with_capacity(cap),
+            ..BlockBuilder::default()
+        }
+    }
+
+    /// 预分配 + v2 seqno 头。
+    pub fn with_capacity_and_seqno(cap: usize) -> Self {
+        BlockBuilder {
+            buf: Vec::with_capacity(cap),
+            seqno_header: true,
             ..BlockBuilder::default()
         }
     }
@@ -175,9 +252,14 @@ impl BlockBuilder {
         self.entries
     }
 
-    /// 当前 entries 区字节数（不含 trailer）。
+    /// 当前 entries 区字节数（含 v2 的 9B 头，不含 trailer）。
     pub fn entries_len(&self) -> usize {
         self.buf.len()
+            + if self.seqno_header {
+                BLOCK_HEADER_SIZE
+            } else {
+                0
+            }
     }
 
     /// 加上下一条 entry 后的估算大小（用于封块判定，01 篇 §6.3）。
@@ -190,6 +272,21 @@ impl BlockBuilder {
         4 + (key.len() - shared) + VALUE_REF_SIZE + inline_len
     }
 
+    /// v2 版本：额外计入 varint delta 的字节数。
+    pub fn estimated_add_size_with_seqno(
+        &self,
+        key: &[u8],
+        inline_len: usize,
+        seqno: u64,
+    ) -> usize {
+        let delta = if self.entries == 0 {
+            0
+        } else {
+            zigzag_encode(seqno as i64 - self.base_seqno as i64)
+        };
+        self.estimated_add_size(key, inline_len) + crate::types::coding::varint64_len(delta)
+    }
+
     /// 追加一条 entry。
     ///
     /// # Panics
@@ -197,6 +294,30 @@ impl BlockBuilder {
     /// - `shared`/`unshared` 超出 u16；
     /// - `inline` 与 `value_ref` 的 kind 不匹配。
     pub fn add(&mut self, key: &[u8], value_ref: &ValueRef, inline: Option<&[u8]>) {
+        self.add_impl(key, value_ref, inline, None)
+    }
+
+    /// v2：追加一条带 seqno 的 entry。
+    ///
+    /// base 取块内首条 entry 的 seqno，delta 走 zigzag，因此 seqno 与 key 顺序无关。
+    pub fn add_with_seqno(
+        &mut self,
+        key: &[u8],
+        value_ref: &ValueRef,
+        inline: Option<&[u8]>,
+        seqno: u64,
+    ) {
+        assert!(self.seqno_header, "add_with_seqno 只能用于 v2 block");
+        self.add_impl(key, value_ref, inline, Some(seqno))
+    }
+
+    fn add_impl(
+        &mut self,
+        key: &[u8],
+        value_ref: &ValueRef,
+        inline: Option<&[u8]>,
+        seqno: Option<u64>,
+    ) {
         match (value_ref.kind(), inline) {
             (RefKind::Inline | RefKind::ExpireInline, Some(v)) => assert_eq!(
                 v.len(),
@@ -231,10 +352,20 @@ impl BlockBuilder {
         debug_assert!(shared <= u16::MAX as usize, "shared 超 u16");
         debug_assert!(unshared <= u16::MAX as usize, "key 太长：unshared 超 u16");
 
+        if self.seqno_header && self.entries == 0 {
+            self.base_seqno = seqno.expect("v2 block 必须提供 seqno");
+        }
         let start = self.buf.len();
         self.buf.resize(start + 4, 0);
         put_u16(&mut self.buf, start, shared as u16);
         put_u16(&mut self.buf, start + 2, unshared as u16);
+        if self.seqno_header {
+            let s = seqno.expect("v2 block 必须提供 seqno");
+            put_varint64(
+                &mut self.buf,
+                zigzag_encode(s as i64 - self.base_seqno as i64),
+            );
+        }
         self.buf.extend_from_slice(&key[shared..]);
         let r = value_ref.encode();
         self.buf.extend_from_slice(&r);
@@ -249,8 +380,15 @@ impl BlockBuilder {
 
     /// 封块（不压缩）。`COMPRESSION_NONE` 不需要编码器，因此不会失败。
     pub fn finish(self) -> Vec<u8> {
+        let has_seqno = self.seqno_header;
         let (raw, n_restarts, uncompressed_len) = self.into_payload();
-        seal(raw, n_restarts, uncompressed_len, COMPRESSION_NONE)
+        seal(
+            raw,
+            n_restarts,
+            uncompressed_len,
+            COMPRESSION_NONE,
+            has_seqno,
+        )
     }
 
     /// 封块并指定压缩方式与级别。
@@ -262,18 +400,38 @@ impl BlockBuilder {
     /// [`BlockEncodeError`]，由调用方转成 `SstError`（flush/compaction 报错而不是
     /// 在后台线程里崩溃）。
     pub fn finish_with(self, compression: u8, level: i32) -> Result<Vec<u8>, BlockEncodeError> {
+        let has_seqno = self.seqno_header;
         let (raw, n_restarts, uncompressed_len) = self.into_payload();
         let payload = match compression {
             COMPRESSION_NONE => raw,
             COMPRESSION_ZSTD => compress_block(&raw, level)?,
             other => return Err(BlockEncodeError::UnknownCompression(other)),
         };
-        Ok(seal(payload, n_restarts, uncompressed_len, compression))
+        Ok(seal(
+            payload,
+            n_restarts,
+            uncompressed_len,
+            compression,
+            has_seqno,
+        ))
     }
 
     /// 取出 `entries + restart 表` 的连续字节，以及封块需要的两个长度。
+    ///
+    /// v2 的 9B 头放在 entries 区最前面（restart 偏移仍相对 entries 区，无需平移），
+    /// 且同样受压缩与 CRC 覆盖。
     fn into_payload(self) -> (Vec<u8>, usize, usize) {
-        let mut raw = self.buf;
+        let mut raw = if self.seqno_header {
+            let mut v = Vec::with_capacity(self.buf.len() + BLOCK_HEADER_SIZE);
+            let mut hdr = [0u8; BLOCK_HEADER_SIZE];
+            put_u64(&mut hdr, 0, self.base_seqno);
+            hdr[8] = BLOCK_FLAG_ENTRIES_HAVE_SEQNO;
+            v.extend_from_slice(&hdr);
+            v.extend_from_slice(&self.buf);
+            v
+        } else {
+            self.buf
+        };
         for off in &self.restarts {
             raw.extend_from_slice(&off.to_le_bytes());
         }
@@ -283,10 +441,16 @@ impl BlockBuilder {
 }
 
 /// 拼上定长 trailer 与 CRC。
-fn seal(payload: Vec<u8>, n_restarts: usize, uncompressed_len: usize, compression: u8) -> Vec<u8> {
+fn seal(
+    payload: Vec<u8>,
+    n_restarts: usize,
+    uncompressed_len: usize,
+    compression: u8,
+    has_seqno: bool,
+) -> Vec<u8> {
     let mut out = payload;
     out.extend_from_slice(&(n_restarts as u32).to_le_bytes());
-    out.push(BLOCK_TYPE_DATA);
+    out.push(BLOCK_TYPE_DATA | if has_seqno { BLOCK_TYPE_SEQNO_FLAG } else { 0 });
     out.push(compression);
     out.extend_from_slice(&(uncompressed_len as u32).to_le_bytes());
     let crc = crc32c(&out);
@@ -350,6 +514,12 @@ pub struct Block<'a> {
     payload: std::borrow::Cow<'a, [u8]>,
     /// entries 区长度（payload 去掉 restart 表后的部分）。
     entries_end: usize,
+    /// entries 区起点（v2 为 [`BLOCK_HEADER_SIZE`]，v1 为 0）。
+    entries_start: usize,
+    /// v2 的块基准 seqno；v1 块无意义（0）。
+    base_seqno: u64,
+    /// payload 是否带 v2 seqno 头。
+    has_seqno: bool,
     block_type: u8,
     compression: u8,
 }
@@ -393,7 +563,9 @@ impl<'a> Block<'a> {
             });
         }
         let n_restarts = get_u32(raw, raw.len() - BLOCK_TRAILER_SIZE)? as usize;
-        let block_type = get_u8(raw, raw.len() - 10)?;
+        let raw_type = get_u8(raw, raw.len() - 10)?;
+        let has_seqno = raw_type & BLOCK_TYPE_SEQNO_FLAG != 0;
+        let block_type = raw_type & !BLOCK_TYPE_SEQNO_FLAG;
         let compression = get_u8(raw, raw.len() - 9)?;
         let payload_raw = &raw[..raw.len() - BLOCK_TRAILER_SIZE];
 
@@ -417,22 +589,42 @@ impl<'a> Block<'a> {
             });
         }
         let entries_end = payload.len() - table_len;
+        let (entries_start, base_seqno) = if has_seqno {
+            if entries_end < BLOCK_HEADER_SIZE {
+                return Err(DecodeError::Truncated {
+                    need: BLOCK_HEADER_SIZE,
+                    have: entries_end,
+                });
+            }
+            let base = get_u64(&payload, 0)?;
+            let flags = get_u8(&payload, 8)?;
+            if flags & BLOCK_FLAG_ENTRIES_HAVE_SEQNO == 0 {
+                return Err(DecodeError::BadTag(flags));
+            }
+            (BLOCK_HEADER_SIZE, base)
+        } else {
+            (0, 0)
+        };
+        let entries_len = entries_end - entries_start;
         // restart 表不物化成 `Vec<u32>`：它在 payload 尾部，按需读 4 字节即可。
         // 这里只做越界校验 —— 点查每次都会 parse 一次块，省掉这 n 次 push 后
         // 每次命中读少一次堆分配（S2）。
         for i in 0..n_restarts {
             let off = get_u32(&payload, entries_end + i * 4)?;
-            // restart offset 必须指向 entries 区内某条 entry 的起点。
-            if off as usize >= entries_end {
+            // restart offset 相对 entries 区起点，必须指向区内某条 entry 的起点。
+            if off as usize >= entries_len {
                 return Err(DecodeError::LengthMismatch {
                     declared: u64::from(off),
-                    actual: entries_end as u64,
+                    actual: entries_len as u64,
                 });
             }
         }
         Ok(Block {
             payload,
             entries_end,
+            entries_start,
+            base_seqno,
+            has_seqno,
             block_type,
             compression,
         })
@@ -462,12 +654,30 @@ impl<'a> Block<'a> {
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.entries_end == 0
+        self.entries_end == self.entries_start
     }
 
     #[inline]
     fn data(&self) -> &[u8] {
-        &self.payload[..self.entries_end]
+        &self.payload[self.entries_start..self.entries_end]
+    }
+
+    /// entries 区在 payload 内的起点（v2 为 9，v1 为 0）。
+    #[inline]
+    pub fn entries_start(&self) -> usize {
+        self.entries_start
+    }
+
+    /// v2 块基准 seqno。
+    #[inline]
+    pub fn base_seqno(&self) -> u64 {
+        self.base_seqno
+    }
+
+    /// payload 是否带逐条 seqno。
+    #[inline]
+    pub fn has_seqno(&self) -> bool {
+        self.has_seqno
     }
 
     /// entries 区字节数（payload 去掉 restart 表后的长度）。
@@ -496,7 +706,8 @@ impl<'a> Block<'a> {
             off: 0,
             key: Vec::new(),
             pending: None,
-            done: self.entries_end == 0,
+            base: self.has_seqno.then_some(self.base_seqno),
+            done: self.is_empty(),
         }
     }
 
@@ -504,22 +715,24 @@ impl<'a> Block<'a> {
     ///
     /// 先对 restart key 二分，再在区间内（≤16 条）线性扫描。
     pub fn seek(&self, target: &[u8]) -> Result<BlockIter<'_>, DecodeError> {
-        if self.entries_end == 0 {
+        if self.is_empty() {
             return Ok(self.iter());
         }
         let start_off = self.locate(target)?;
         let mut key = Vec::with_capacity(64);
         let mut off = start_off;
+        let base = self.has_seqno.then_some(self.base_seqno);
         // 从 restart 点开始重建 key 并线性扫描（key 缓冲原位滚动，不逐条分配）。
-        while off < self.entries_end {
-            let (r, inl, next) = decode_entry(self.data(), off, &mut key)?;
+        while off < self.data().len() {
+            let (seqno, r, inl, next) = decode_entry_impl(self.data(), off, &mut key, base)?;
             if key.as_slice() >= target {
                 // 命中的这条已经在 `key` 里解好了：让迭代器先吐它，再从 `next` 继续。
                 return Ok(BlockIter {
                     data: self.data(),
                     off: next,
                     key,
-                    pending: Some((r, inl)),
+                    pending: Some((seqno, r, inl)),
+                    base,
                     done: false,
                 });
             }
@@ -527,9 +740,10 @@ impl<'a> Block<'a> {
         }
         Ok(BlockIter {
             data: self.data(),
-            off: self.entries_end,
+            off: self.data().len(),
             key: Vec::new(),
             pending: None,
+            base,
             done: true,
         })
     }
@@ -542,7 +756,7 @@ impl<'a> Block<'a> {
     pub fn get(&self, target: &[u8]) -> Result<Option<OwnedBlockEntry>, DecodeError> {
         Ok(self
             .get_value(target)?
-            .map(|(value_ref, inline)| OwnedBlockEntry {
+            .map(|(_, value_ref, inline)| OwnedBlockEntry {
                 key: target.to_vec(),
                 value_ref,
                 inline,
@@ -550,20 +764,23 @@ impl<'a> Block<'a> {
     }
 
     /// 点查只取值：命中时不再复制 key（SST 的 key 恒等于 `target`）。
+    ///
+    /// 返回 `(entry seqno, 引用, inline)`；v1 块的 seqno 为 0。
     pub fn get_value(
         &self,
         target: &[u8],
-    ) -> Result<Option<(ValueRef, Option<Vec<u8>>)>, DecodeError> {
-        if self.entries_end == 0 {
+    ) -> Result<Option<(u64, ValueRef, Option<Vec<u8>>)>, DecodeError> {
+        if self.is_empty() {
             return Ok(None);
         }
+        let base = self.has_seqno.then_some(self.base_seqno);
         // 同一个缓冲先给 restart 二分当 scratch，再给块内线性扫描重建 key。
         let mut key = Vec::with_capacity(64);
-        let mut off = locate_in_table(self.data(), self.restart_table(), target, &mut key)?;
-        while off < self.entries_end {
-            let (r, inl, next) = decode_entry(self.data(), off, &mut key)?;
+        let mut off = locate_in_table(self.data(), self.restart_table(), target, &mut key, base)?;
+        while off < self.data().len() {
+            let (seqno, r, inl, next) = decode_entry_impl(self.data(), off, &mut key, base)?;
             if key.as_slice() == target {
-                return Ok(Some((r, inl.map(|v| v.to_vec()))));
+                return Ok(Some((seqno, r, inl.map(|v| v.to_vec()))));
             }
             if key.as_slice() > target {
                 return Ok(None);
@@ -575,8 +792,15 @@ impl<'a> Block<'a> {
 
     /// 二分 restart 表，返回线性扫描的起点偏移（最后一个 restart_key <= target 的 entry）。
     fn locate(&self, target: &[u8]) -> Result<usize, DecodeError> {
+        let base = self.has_seqno.then_some(self.base_seqno);
         let mut scratch = Vec::with_capacity(64);
-        locate_in_table(self.data(), self.restart_table(), target, &mut scratch)
+        locate_in_table(
+            self.data(),
+            self.restart_table(),
+            target,
+            &mut scratch,
+            base,
+        )
     }
 }
 
@@ -589,6 +813,7 @@ pub(crate) fn locate_in_table(
     table: &[u8],
     target: &[u8],
     scratch: &mut Vec<u8>,
+    base_seqno: Option<u64>,
 ) -> Result<usize, DecodeError> {
     let n = table.len() / 4;
     if n == 0 {
@@ -600,7 +825,7 @@ pub(crate) fn locate_in_table(
         let mid = (lo + hi) / 2;
         let off = get_u32(table, mid * 4)? as usize;
         // restart 点的 entry 必然 `shared=0`，原位解码等价于整条重建。
-        decode_entry(data, off, scratch)?;
+        decode_entry_impl(data, off, scratch, base_seqno)?;
         if scratch.as_slice() <= target {
             lo = mid + 1;
         } else {
@@ -621,7 +846,9 @@ pub struct BlockIter<'a> {
     off: usize,
     key: Vec<u8>,
     /// `seek` 已解好的首条 entry（key 已在 `key` 里），等第一次 `next_entry` 吐出。
-    pending: Option<(ValueRef, Option<&'a [u8]>)>,
+    pending: Option<(u64, ValueRef, Option<&'a [u8]>)>,
+    /// v2 块基准 seqno；v1 为 `None`。
+    base: Option<u64>,
     done: bool,
 }
 
@@ -635,23 +862,26 @@ impl<'a> BlockIter<'a> {
     /// 无 unsafe）。需要 `Iterator` 语义时用 [`Self::collect_keys`] 或自己
     /// 写 `while let` 循环。
     pub fn next_entry(&mut self) -> Result<Option<BlockEntry<'_>>, DecodeError> {
-        if let Some((value_ref, inline)) = self.pending.take() {
+        if let Some((seqno, value_ref, inline)) = self.pending.take() {
             return Ok(Some(BlockEntry {
                 key: &self.key,
                 value_ref,
                 inline,
+                seqno,
             }));
         }
         if self.done || self.off >= self.data.len() {
             self.done = true;
             return Ok(None);
         }
-        let (r, inl, next) = decode_entry(self.data, self.off, &mut self.key)?;
+        let (seqno, r, inl, next) =
+            decode_entry_impl(self.data, self.off, &mut self.key, self.base)?;
         self.off = next;
         Ok(Some(BlockEntry {
             key: &self.key,
             value_ref: r,
             inline: inl,
+            seqno,
         }))
     }
 
@@ -871,6 +1101,53 @@ mod tests {
         let raw = b.finish();
         let blk = Block::parse(&raw).unwrap();
         assert_eq!(blk.get(&key).unwrap().unwrap().value_ref, r);
+    }
+
+    #[test]
+    fn v2_block_roundtrips_seqno_and_restarts() {
+        // 40 条（跨 restart 点），seqno 与 key 顺序无关，且 delta 需要 1~2 字节。
+        let mut b = BlockBuilder::new_with_seqno();
+        let mut keys = Vec::new();
+        for i in 0..40usize {
+            let (k, r) = kv(i);
+            let seqno = 1000 + ((i as u64 * 37) % 300);
+            b.add_with_seqno(&k, &r, None, seqno);
+            keys.push((k, seqno));
+        }
+        let raw = b.finish();
+        let blk = Block::parse(&raw).unwrap();
+        assert!(blk.has_seqno());
+        assert_eq!(blk.base_seqno(), keys[0].1);
+        let mut it = blk.iter();
+        for (k, seqno) in &keys {
+            let e = it.next_entry().unwrap().unwrap();
+            assert_eq!(e.key, &k[..]);
+            assert_eq!(e.seqno, *seqno);
+        }
+        assert!(it.next_entry().unwrap().is_none());
+        // seek 与点查同样能拿到 seqno
+        let (k, seqno) = &keys[17];
+        let mut it = blk.seek(k).unwrap();
+        let e = it.next_entry().unwrap().unwrap();
+        assert_eq!(e.key, &k[..]);
+        assert_eq!(e.seqno, *seqno);
+        let (got, r, _) = blk.get_value(k).unwrap().unwrap();
+        assert_eq!(got, *seqno);
+        assert_eq!(r, blk.get(k).unwrap().unwrap().value_ref);
+    }
+
+    #[test]
+    fn v2_block_entry_has_one_varint_delta_byte_in_small_range() {
+        // 同一块内 seqno 跨度 < 128 ⇒ 每条 delta 恰好 1 字节，总开销 = 9 + n。
+        let mut v1 = BlockBuilder::new();
+        let mut b = BlockBuilder::new_with_seqno();
+        for i in 0..20usize {
+            let (k, r) = kv(i);
+            v1.add(&k, &r, None);
+            b.add_with_seqno(&k, &r, None, 500 + i as u64);
+        }
+        assert_eq!(b.entries_len(), v1.entries_len() + 20 + BLOCK_HEADER_SIZE);
+        let _ = b.finish();
     }
 
     #[test]

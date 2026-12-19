@@ -51,6 +51,9 @@ pub struct SstValue {
     pub value_ref: ValueRef,
     /// 内联字节；指向 vLog 时为 `None`。
     pub inline: Option<Vec<u8>>,
+    /// 该 entry 的 seqno。v2 文件为逐条真实值；v1 文件为**文件级虚拟 seqno**
+    /// （取 `meta.seqno_range.max`，与迁移时的分配规则同构，DD-128）。
+    pub seqno: u64,
 }
 
 /// 只读 SST 句柄。
@@ -134,6 +137,23 @@ impl SstReader {
         Self::open_inner(io, path, 0, None, false, crate::io::MapAdvice::WillNeed)
     }
 
+    /// 只读 footer，返回 `(format_version, flags)`。
+    ///
+    /// 给打开流程做"目录里有没有 v1 文件"的策略判断用（DD-128）：
+    /// 不解 index/bloom/meta，也不建映射，代价是读 64B。
+    pub fn read_format_version(io: &dyn IoBackend, path: &Path) -> Result<(u16, u8), SstError> {
+        let file = io.open(path, OpenOpts::read_only())?;
+        let size = file.size()?;
+        if size < FOOTER_SIZE as u64 {
+            return Err(SstError::Corrupt(format!(
+                "文件过小（{size} 字节），放不下 footer"
+            )));
+        }
+        let fbuf = file.pread_all(size - FOOTER_SIZE as u64, FOOTER_SIZE)?;
+        let footer = Footer::decode(&fbuf)?;
+        Ok((footer.format_version, footer.flags))
+    }
+
     fn open_inner(
         io: &dyn IoBackend,
         path: &Path,
@@ -154,10 +174,17 @@ impl SstReader {
         let footer = Footer::decode(&fbuf)?;
         if footer.format_version > crate::types::FORMAT_VERSION {
             return Err(SstError::Corrupt(format!(
-                "格式版本过高：{} > {}",
+                "格式版本过高：{} > {}（v1 引擎请用 ebony-migrate 迁移到 v2）",
                 footer.format_version,
                 crate::types::FORMAT_VERSION
             )));
+        }
+        if footer.format_version >= 2
+            && footer.flags & crate::types::sst_meta::FOOTER_FLAG_ENTRIES_HAVE_SEQNO == 0
+        {
+            return Err(SstError::Corrupt(
+                "format_version=2 但 footer 未声明 entry seqno".into(),
+            ));
         }
         // 2) index / bloom / meta
         let index_raw = read_block(&*file, footer.index)?;
@@ -312,6 +339,18 @@ impl SstReader {
         self.index.len()
     }
 
+    /// 该文件的 `meta.seqno_range.max`：v1 文件里所有 entry 的**文件级虚拟 seqno**。
+    #[inline]
+    pub fn seqno_max(&self) -> u64 {
+        self.meta.seqno_max
+    }
+
+    /// 该文件是否逐条携带 seqno（格式版本 2）。
+    #[inline]
+    pub fn entries_have_seqno(&self) -> bool {
+        self.footer.format_version >= 2
+    }
+
     /// bloom 块的 CRC 是否通过（DD-057）。`false` 表示读侧已降级为"可能存在"。
     pub fn bloom_verified(&self) -> bool {
         self.bloom_verified
@@ -344,7 +383,15 @@ impl SstReader {
         };
         Ok(block
             .get_value(user_key)?
-            .map(|(value_ref, inline)| SstValue { value_ref, inline }))
+            .map(|(seqno, value_ref, inline)| SstValue {
+                value_ref,
+                inline,
+                seqno: if block.has_seqno() {
+                    seqno
+                } else {
+                    self.meta.seqno_max
+                },
+            }))
     }
 
     /// 顺序读取某个 data block 的全部条目（compaction/verify 用）。
@@ -365,6 +412,11 @@ impl SstReader {
                 SstValue {
                     value_ref: e.value_ref,
                     inline: e.inline.map(|v| v.to_vec()),
+                    seqno: if block.has_seqno() {
+                        e.seqno
+                    } else {
+                        self.meta.seqno_max
+                    },
                 },
             ));
         }
