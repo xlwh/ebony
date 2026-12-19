@@ -1,4 +1,4 @@
-# 2026-12-19 迭代：性能剩余项 + 运维面 + 地基地基
+# 2026-12-19 迭代：性能剩余项 + 运维面 + 地基
 
 > 基线：[`../bench/2026-12-18-local-nvme-vs-rocksdb.md`](../bench/2026-12-18-local-nvme-vs-rocksdb.md)
 > （本机 NVMe / Ryzen AI 9 HX 370 / `taskset -c 18` / REPEAT=3 中位数）。
@@ -14,6 +14,12 @@
 
 其余结论不变：写放大 0.58×、空间放大 0.995×、未命中读 1.80×、扫描热口径 1.02×、
 冷读扫描 5.16×。**本迭代不碰这些已领先项。**
+
+> **S1 实测后的修正（2026-12-19）**：上表第一行的"根因"是错的 —— 默认参数下全库只有
+> 1 个 SST、13 次 fdatasync、同步开销 96 ms / 8.75 s = 1.1%，关掉 flush fsync 后
+> `fillseq` 中位 18,792 → 18,666 op/s（−0.7%）。真实差距是"RocksDB 的写回不算在测量
+> 窗口内 + 本机持续写带宽会掉到 ~100 MB/s"。详见
+> [`../bench/2026-12-19-flush-sync-ab.md`](../bench/2026-12-19-flush-sync-ab.md) 与 §2.6。
 
 ## 1. 范围
 
@@ -93,15 +99,34 @@ manifest 整组 `fsync`（[db.rs:2957](../ebony/src/db.rs)）→ 轮转并删除
 6. `ebony/tests/flush_sync.rs`：5 个用例 —— 跳 fsync 计数、flush 后不 checkpoint 崩溃
    重放、`sync()` 后 manifest 生效、`AfterSstRename` 崩溃点恢复、WAL 90% 自动 checkpoint。
 
-### 2.5 验收
+### 2.5 验收（已跑，2026-12-19）
 
-- 本地：`cargo test -p ebony`（含 fault-inject 崩溃注入）；新增用例
-  `flush_sync=false 正常关闭后 reopen 数据完整`、`flush_sync=false 崩溃点在
-  AfterSstRename 后 reopen 不丢已 ack 数据`。
-- `.93` 真实盘：`dbcmp --flush_sync=1` vs `--flush_sync=0`、每侧 5 轮交替、
-  每轮前 `sync` 等回写；`fillseq` 中位目标 ≥ 0.8× RocksDB（达不到就如实记录上限，
-  不做进一步放宽语义）。
-- 门禁：`doc_audit`、`check-module-deps.sh`、`cargo fmt --check`、`clippy`。
+- 本地：`cargo test -p ebony --features fault-inject` 全绿（359 + 各集成套件），
+  其中新增 `ebony/tests/flush_sync.rs` 5 个用例（跳过 fsync 计数、flush 后不 checkpoint
+  崩溃重放、`sync()` 后 manifest 生效、`AfterSstRename` 崩溃点恢复、WAL 90% 自动 checkpoint）；
+  `doc_audit`、`check-module-deps.sh`、`cargo fmt --check`、`clippy` 全干净。
+- `.93` 真实盘实测见 [`../bench/2026-12-19-flush-sync-ab.md`](../bench/2026-12-19-flush-sync-ab.md)：
+
+| 口径 | 结果 |
+|---|---|
+| 默认参数（vLog 分离 + 64 MB memtable）fillseq | 18,792 → 18,666 op/s（−0.7%），**无收益** |
+| 同口径全库 fsync 开销 | 26 次调用 / 96 ms / 8.75 s = **1.1%** |
+| flush 频繁（全内联 + 8 MB memtable）fillseq | 183,248 → **210,385 op/s（+14.8%）**，P99 27 µs → 4.6 µs，同步调用 278 → 137 |
+
+**结论**：`flush_sync` 开关本身有效且默认安全，但**原定的 `fillseq` ≥0.8× RocksDB 未达到**
+（仍是 0.12×），且原假设"0.13× 的根因是 flush fsync"被推翻 —— 默认参数下全库只有 1 个
+SST、fsync 占 1.1%，瓶颈是 vLog 顺序追加被内核按设备速率限流。按计划不放宽语义，
+目标记为未达成并保留开放项（见 §2.6）。
+
+### 2.6 遗留项：真实盘写吞吐（不在 S1 范围）
+
+实测证据：进程 CPU 0.28 s user + 0.39 s sys，墙面 7.63 s；主动换出 4,262 次
+（≈ 830 MB / 195 KB），即写多少字节等多少字节；设备实写 811 MB、库目录 830 MB（只写一份）。
+
+- 与 RocksDB 的差是"是否把写回算进测量窗"，不是数据通路；
+- 若要把这条也拿下，属于"让写路径具备 page-cache 语义 / 控制脏页产生速率"的独立课题
+  （候选：vLog 追加攒批到 1 MB 再 pwrite、`fadvise` 提示、SLC 缓存状态的基线归一化），
+  需要单独一轮设计，不塞进本迭代。
 
 ## 3. S2：命中读去分配
 

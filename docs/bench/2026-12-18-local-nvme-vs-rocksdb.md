@@ -152,6 +152,14 @@ ebony 最好那一轮 58,146 op/s（3.44 s）与 12-09 ECS 上的 58,745 op/s �
 `sync_writes=false` 只关掉逐写 WAL 同步，flush 时的 SST/manifest fsync 是硬编码的。
 这条已作为后续候选（`sst_sync` 选项或改走 `sync_file_range`），未在本轮实现。
 
+> **2026-12-19 补正**：上面"根因"里"ebony 慢在 flush 时的 fsync"这半句已被实测推翻。
+> `Options::flush_sync=false` 落地后，同参数、同二进制 A/B（5 轮交替）`fillseq` 中位
+> 18,792 → 18,666 op/s（−0.7%）；`strace` 侧全库只有 1 个 SST、13 次 `fdatasync`、
+> 合计 96 ms，占 8.75 s 的 1.1%；进程 user+sys 仅 0.67 s，其余 6.9 s 是内核按设备速率
+> 做脏页限流。真正拉开差距的是"RocksDB 只需把 800 MB 写进 page cache 就返回，写回落在
+> 测量窗口之外"，以及本机持续写带宽本身会从 ~700 MB/s 掉到 ~100 MB/s。
+> 数据见 [`2026-12-19-flush-sync-ab.md`](2026-12-19-flush-sync-ab.md)。
+
 ## 5. 与 2026-12-09 那轮相比，哪些结论变了
 
 | 指标 | 12-09（60 核 ECS，热读） | 本轮 A（tmpfs，引擎口径） | 说明 |
