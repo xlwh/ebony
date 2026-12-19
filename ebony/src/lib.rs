@@ -31,6 +31,7 @@ pub mod vlog;
 
 pub mod backup;
 pub mod capi;
+pub mod commit;
 pub mod cost;
 pub mod db;
 pub mod loglimit;
@@ -44,6 +45,7 @@ mod watermark;
 
 pub use crate::types::{RefKind, ValueRef, FORMAT_VERSION, VALUE_REF_SIZE};
 pub use backup::{BackupReport, RestoreReport};
+pub use commit::CommitHandle;
 pub use db::{now_unix_ms, Clock, RESERVED_KEY_BYTES};
 pub use db::{
     DbStats, DropOutcome, Error, ErrorCode, Options, ScanCursor, ScanSnapshot, WriteBatch, WriteOp,

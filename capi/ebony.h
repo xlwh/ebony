@@ -75,7 +75,7 @@ enum {
     EBONY_ERR_LOCKED = 12,           /* 目录被占用，可重试（等对方关闭后重开） */
     EBONY_ERR_FORMAT_UNSUPPORTED = 13, /* 磁盘格式版本高于本引擎，需升级引擎，不可重试 */
     EBONY_ERR_SNAPSHOT_TOO_OLD = 14,   /* 快照的 seqno 已被回收，**不要改写老值**，重开快照 */
-    /* 15 = CLOSED 由组提交（F3）使用，本版本不会返回 */
+    EBONY_ERR_CLOSED = 15,             /* 库已关闭；未完成的 ebony_wait_durable 会拿到它 */
     EBONY_ERR_SEQNO_TOO_OLD = 16,      /* ebony_watch_new 的 since_seqno 已被回收，从更近处重来 */
 };
 
@@ -303,6 +303,37 @@ int32_t ebony_put_ttl(ebony_db_t *db, const uint8_t *key, size_t key_len,
 /* **批量写入 + 整批同一个 TTL**（毫秒）。delete 操作不受 TTL 影响。 */
 int32_t ebony_write_batch_ttl(ebony_db_t *db, const ebony_op_t *ops, size_t n,
                               uint64_t ttl_ms, ebony_error_t *err);
+
+/* ------------------------------------------------------------------ */
+/* 组提交（DD-132）                                                    */
+/* ------------------------------------------------------------------ */
+
+/*
+ * **异步批量写**：返回 0 表示本批已可见、已写入 OS 页缓存，但**尚未 fsync**。
+ *
+ * *out_seqno 拿到本批的提交序号（可为 NULL）。之后用 ebony_wait_durable 等它
+ * 真正落盘 —— 或者等任意一次同步写 / ebony_flush / 关闭把同组的批次一起刷掉
+ * （组提交：一个 fsync 覆盖多个写者）。
+ *
+ * 崩溃语义：可能丢失"尚未被任何一次 WAL fsync 覆盖"的批次，但不会出现
+ * 半批可见（WAL 记录是原子的）。需要落盘保证时用 ebony_write_batch。
+ */
+int32_t ebony_write_async(ebony_db_t *db, const ebony_op_t *ops, size_t n,
+                          uint64_t *out_seqno, ebony_error_t *err);
+
+/*
+ * 等到 seqno 持久化。返回 0 时看 *out_done：
+ *   *out_done == 1 -> 已落盘（durable_seqno >= seqno）
+ *   *out_done == 0 -> 超时，数据可能仍在页缓存里（不是错误，可下次再等）
+ *
+ * timeout_ms < 0 表示一直等。seqno 超过已分配范围返回 EBONY_ERR_INVALID_OPTIONS；
+ * 库已关闭返回 EBONY_ERR_CLOSED(15)。
+ */
+int32_t ebony_wait_durable(ebony_db_t *db, uint64_t seqno, int64_t timeout_ms,
+                           uint8_t *out_done, ebony_error_t *err);
+
+/* 当前已持久化的最大 seqno（seqno <= 它 的写掉电后可恢复）。 */
+uint64_t ebony_durable_seqno(const ebony_db_t *db);
 
 /* ------------------------------------------------------------------ */
 /* 读                                                                  */

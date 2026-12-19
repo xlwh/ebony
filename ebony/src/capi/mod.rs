@@ -584,6 +584,112 @@ pub unsafe extern "C" fn ebony_write_batch(
 }
 
 // ---------------------------------------------------------------------------
+// 组提交（F3 / DD-132）
+// ---------------------------------------------------------------------------
+
+/// **异步批量写入**：返回即表示已可见、已进页缓存，但**未 fsync**。
+///
+/// `*out_seqno` 拿到本批的提交 seqno，之后用 [`ebony_wait_durable`] 等它持久化
+/// （或由其它同步写 / flush / close 顺带刷掉）。崩溃时最多丢失"尚未被任何一次
+/// WAL fsync 覆盖"的批次。
+///
+/// # Safety
+///
+/// `ops` 指向至少 `n` 个有效的 [`EbonyOp`]；`out_seqno` 必须可写；`err` 可为 null。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_write_async(
+    db: *mut EbonyDb,
+    ops: *const EbonyOp,
+    n: usize,
+    out_seqno: *mut u64,
+    err: *mut EbonyError,
+) -> c_int {
+    if let Some(c) = reject_in_callback(err) {
+        return c;
+    }
+    let r = guard(err, || {
+        if n == 0 {
+            return Ok(());
+        }
+        // SAFETY: 调用方契约保证 `ops` 有 `n` 个元素、`out_seqno` 可写。
+        let raw = unsafe { std::slice::from_raw_parts(ops, n) };
+        let mut batch = crate::WriteBatch::new();
+        for op in raw {
+            let k = byte_slice(op.key, op.key_len, "op.key")?;
+            if op.is_delete != 0 {
+                batch.delete(k);
+            } else {
+                let v = byte_slice(op.value, op.value_len, "op.value")?;
+                batch.put(k, v);
+            }
+        }
+        // SAFETY: 调用方契约保证 `db` 有效（null 会被拒绝）。
+        let h = unsafe { db_ref(db)? };
+        let seqno = h.db.write_async(&batch)?.seqno();
+        if !out_seqno.is_null() {
+            // SAFETY: 调用方契约保证可写。
+            unsafe { *out_seqno = seqno };
+        }
+        Ok(())
+    });
+    match r {
+        Ok(()) => 0,
+        Err(c) => c,
+    }
+}
+
+/// 等到 `seqno` 持久化。
+///
+/// `timeout_ms < 0` 表示一直等；否则最多等这么多毫秒。
+/// 超时不是错误：`*out_done = 0`；DB 已关闭返回 15（`EBONY_ERR_CLOSED`）。
+///
+/// # Safety
+///
+/// `db` 有效；`out_done` 必须可写；`err` 可为 null。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_wait_durable(
+    db: *mut EbonyDb,
+    seqno: u64,
+    timeout_ms: i64,
+    out_done: *mut u8,
+    err: *mut EbonyError,
+) -> c_int {
+    if let Some(c) = reject_in_callback(err) {
+        return c;
+    }
+    let r = guard(err, || {
+        // SAFETY: 调用方契约保证 `db` 有效（null 会被拒绝）。
+        let h = unsafe { db_ref(db)? };
+        let timeout =
+            (timeout_ms >= 0).then(|| std::time::Duration::from_millis(timeout_ms as u64));
+        let done = h.db.wait_durable(seqno, timeout)?;
+        if !out_done.is_null() {
+            // SAFETY: 调用方契约保证可写。
+            unsafe { *out_done = done as u8 };
+        }
+        Ok(())
+    });
+    match r {
+        Ok(()) => 0,
+        Err(c) => c,
+    }
+}
+
+/// 当前已持久化的最大 seqno（`seqno <= 它` 的写掉电后可恢复）。
+///
+/// # Safety
+///
+/// `db` 有效（null 返回 0）。
+#[no_mangle]
+pub unsafe extern "C" fn ebony_durable_seqno(db: *const EbonyDb) -> u64 {
+    // SAFETY: 调用方契约保证 `db` 有效；null 走保守返回。
+    match unsafe { db.as_ref() } {
+        Some(h) => h.db.durable_seqno(),
+        None => 0,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 读
 // ---------------------------------------------------------------------------
 

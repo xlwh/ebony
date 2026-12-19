@@ -54,7 +54,7 @@ graph LR
 | L0 | `types` | 无（不 `std::fs`、不 spawn 线程 → 可被 miri 全量覆盖） |
 | L1 | `io` | `types` |
 | L2 | `lsm`、`vlog` | `types`、`io`，**且 `lsm` 与 `vlog` 互不依赖** |
-| L3 | `db`、`options`、`cost`、`metrics`、`loglimit`、`backup`、`watch`、`namespace`、`migrate`、`verify` | 以上全部（同层可互引） |
+| L3 | `db`、`options`、`cost`、`metrics`、`loglimit`、`backup`、`watch`、`namespace`、`migrate`、`verify`、`commit` | 以上全部（同层可互引） |
 
 - `lsm` 与 `vlog` **互不依赖**：`ValueRef` 在 `types`；"谁扫描 LSM 来收集 live ref"
   由 `db` 层编排（05 篇 §6 的 GC 阶段 1）。
@@ -76,6 +76,7 @@ graph LR
 | `vlog` | 05 篇 allocator、段状态机、读取器 | 触发 GC 的决策（由 `ebony` 编排） |
 | `db`（门面） | 02 篇写路径、06 篇 manifest/恢复、07 篇读路径装配、GC 与 compaction 线程编排、stall 控制器 | 格式细节（调用 types） |
 | `migrate` | 格式 v1→v2 原地重写（DD-129）：逐文件 `SstReader`→`SstWriter`、交叉校验、manifest `roll` | 抢锁与 CLI 排版（`ebony-migrate` 负责） |
+| `commit` | 组提交共享状态（DD-132）：`durable_seqno` 水位、同组 leader 选举（`wal-sync-mu`）、最新同步标记（`wal-sync-mark`）、`CommitHandle` | 何时轮转/关闭的决定（`db` 负责）、WAL 编码（`lsm` 负责） |
 
 ## 2. 公共 API
 

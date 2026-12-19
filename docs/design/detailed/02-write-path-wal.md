@@ -225,12 +225,13 @@ impl CommitHandle {
 - [x] 构造 32KB block 边界（剩余 8B）的用例，出现 `Fragment` 填充且解析器正确跳过。**已验证**：`wal_boundary.rs` 覆盖剩余 8B（首片只带 1B）、剩余 7B（补零换块）、恰好装满（单条 `Full`）三种边界；其中"剩余恰好 7B"暴露并修复了"发出 0 字节 payload 分片"的缺陷（**DD-051**）。
 - [x] vLog fsync 失败后：所有在途写返回 Err、DB 只读、重启后可正常打开。**已验证**：`durability.rs::vlog_fsync_failure_is_fail_stop` —— 为此给 `FaultyFs` 新增 **`fsync_eio`** 注入（原故障矩阵只有 `drop_fsync`＝"假装成功"，无法验证"真实失败"路径）。断言四件事：① 在途写返回 `Err`（错误信息指明 fsync/IO）；② **后续写被快速拒绝为 `ReadOnly`**（不再走 IO）；③ 读仍可用；④ 干净后端重启后能正常打开、已写数据正确、写入恢复正常。为什么必须 fail-stop：vLog fsync 失败意味着"WAL 里的 ref 可能指向未落盘的 vLog 位置"，继续写只会制造更多悬挂引用（DD-008 要求 vLog 严格先于 WAL 落盘）。
 - [x] stall 软/硬水位切换有滞回（3 进、≤2 出），且不持有 `write_mutex`。**已实现**：`StallController` 持 `last_level: AtomicU8`，升级立即生效、降级必须跌破当前等级的进入水位（`ebony/src/lsm/stall.rs` 的 `stall_level_has_hysteresis` / `hysteresis_state_survives_clone`）。
-- [x] ~~commit 队列满时无死锁（压力测试：1 写线程 + 慢盘注入）~~ **不适用**：本实现**没有 commit 队列**——`write_async`/`CommitHandle` 未实现（**DD-047**），所有写都是同步的 `&mut self` 调用，不存在"队列满"这一状态，也不存在写线程与提交线程的交互。若将来实现异步提交，本项需按"队列满 ⇒ 阻塞或返回 WouldBlock，不得死锁"补测。
+- [x] ~~commit 队列满时无死锁（压力测试：1 写线程 + 慢盘注入）~~ **不适用**：G1 组提交（**DD-132**）没有 commit 队列——`write_async` 直接在当前线程追加 WAL 并登记同步标记，只有一个 leader 做 fsync（`ebony/src/commit.rs`），不存在"队列满"这一状态。带队列的 **G2（常驻 committer 线程）未批准**，若将来实现，本项需按"队列满 ⇒ 阻塞或返回 WouldBlock，不得死锁"补测。
 - [x] memtable switch 的 3 个回滚点各有测试。**已验证**：① 新 WAL 创建失败 → `ebony/tests/flush_rollback.rs::wal_rotation_failure_marks_read_only_and_keeps_data`（在目标路径放同名目录让 `open` 返回 EISDIR，精确命中轮转这一步；期望 **fail-stop 转只读**，否则后续写会落到旧 WAL、重启后按 `new_log` 重放就丢了 —— 见 **DD-055**）；② arena 分配失败 → `readonly_on_alloc.rs`（DD-052）；③ 目录不可写/写失败 → `flush_rollback.rs::flush_io_failure_keeps_memtable_and_wal_intact`（`pwrite_eio` 注入；SST 落盘失败早于 manifest 提交 ⇒ memtable 与旧 WAL 原样保留、可重试成功）。
-- [x] `SyncMode::Always` 在注入"崩溃于 fsync 前"时，已 ack 数据零丢失。**已验证**：`Always` 在本实现里就是 `sync_writes=true`（`put` 返回 `Ok` 之前 WAL 已 fsync，且 vLog fsync 严格更早），由 `durability.rs::acked_writes_never_lost_when_crash_before_fsync` 覆盖（崩溃点正是"vLog 数据已写、未 fsync"）。**`Group` 不适用**：`SyncMode::Group`（组提交）未实现（**DD-039**），本实现只有"每次写都 fsync"与"完全不 fsync"两档；若将来引入组提交，本项需补"组内已 ack 的成员零丢失"。
+- [x] `SyncMode::Always` 在注入"崩溃于 fsync 前"时，已 ack 数据零丢失。**已验证**：`Always` 在本实现里就是 `sync_writes=true`（`put` 返回 `Ok` 之前 WAL 已 fsync，且 vLog fsync 严格更早），由 `durability.rs::acked_writes_never_lost_when_crash_before_fsync` 覆盖（崩溃点正是"vLog 数据已写、未 fsync"）。**`SyncMode::Group` 已落地为 G1**（**DD-132**，`Options::group_commit` 默认 true）：组内已 ack 的成员零丢失由 `ebony/tests/group_commit.rs::wait_then_crash_keeps_acked_batches` 覆盖（`wait()` 返回后在 `AfterWalSync` 之后调 `simulate_crash`，重启后该值必须可见）；leader fsync 失败向全组广播同一错误并 fail-stop（同文件 `wait_durable_times_out_while_leader_busy` 覆盖 follower 侧的超时与唤醒）。
 
 ## 16. 变更记录
 
 | 日期 | 版本 | 变更 |
 |---|---|---|
 | 2026-12-08 | v1.0 | 首版；登记 DD-008（Group 模式持久性表述修正） |
+| 2026-12-19 | v1.1 | F3 落地：§15 的两条"不适用"改判——`SyncMode::Group` 实现为 G1 组提交（DD-132，`ebony/src/commit.rs`，`Options::group_commit` 默认 true），commit 队列仍不存在（G2 未批准）；补 `ebony/tests/group_commit.rs` 作为"组内已 ack 零丢失"与"fsync 移出锁内"的证据 |

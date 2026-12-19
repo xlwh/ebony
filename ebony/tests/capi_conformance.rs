@@ -1167,3 +1167,56 @@ fn watch_catches_up_then_streams_live() {
         ebony_error_free(&mut err);
     }
 }
+
+/// 组提交（DD-132）：`write_async` 拿 seqno → `wait_durable` 等它落盘；
+/// 关闭后同一次等待返回 `EBONY_ERR_CLOSED`。
+#[test]
+fn write_async_then_wait_durable_roundtrip() {
+    use ebony::capi::{ebony_durable_seqno, ebony_wait_durable, ebony_write_async};
+
+    let tmp = TempDir::new("gcabi");
+    let dir = tmp.path().to_string_lossy().into_owned().into_bytes();
+    let mut err = zero_err();
+    // SAFETY: 有效入参。
+    let db = unsafe { ebony_db_open(dir.as_ptr(), dir.len(), 0, 64 * 1024, &mut err) };
+    assert!(!db.is_null());
+
+    let key = b"async-k";
+    let val = b"async-v";
+    let op = EbonyOp {
+        key: key.as_ptr(),
+        key_len: key.len(),
+        value: val.as_ptr(),
+        value_len: val.len(),
+        is_delete: 0,
+    };
+    let mut seqno: u64 = 0;
+    // SAFETY: ops 指向 1 个有效条目；出参可写。
+    let rc = unsafe { ebony_write_async(db, &op, 1, &mut seqno, &mut err) };
+    assert_ok(rc, &err, "write_async");
+    assert!(seqno > 0, "write_async 必须回填 seqno");
+
+    let mut done: u8 = 0;
+    // SAFETY: 有效入参；出参可写。
+    let rc = unsafe { ebony_wait_durable(db, seqno, 5000, &mut done, &mut err) };
+    assert_ok(rc, &err, "wait_durable");
+    assert_eq!(done, 1, "5s 内必须刷到自己的 seqno");
+    // SAFETY: db 有效。
+    assert!(unsafe { ebony_durable_seqno(db) } >= seqno);
+
+    // 超时不是错误：已落盘的 seqno 即使 0 超时也返回 done=1。
+    // SAFETY: 有效入参。
+    let rc = unsafe { ebony_wait_durable(db, seqno, 0, &mut done, &mut err) };
+    assert_ok(rc, &err, "wait_durable(0)");
+    assert_eq!(done, 1);
+
+    // 注：`CLOSED(15)` 只能在"库已关闭"且句柄仍有效时观察；C 侧 `db_free` 之后
+    // 再用指针是 UB，所以关闭后的等待语义由 Rust API 用例覆盖
+    // （tests/group_commit.rs::wait_after_close_returns_closed）。
+
+    // SAFETY: 各只释放一次。
+    unsafe {
+        ebony_db_free(db, &mut err);
+        ebony_error_free(&mut err);
+    }
+}

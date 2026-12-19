@@ -16,10 +16,13 @@ use crate::io::{IoBackend, OpenOpts, SyncKind, UnifiedFile};
 use crate::types::wal_record::WAL_BLOCK_SIZE;
 use crate::types::wal_record::{append_phys_record, plan_fragments, PlanPiece, WriteBatch};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// WAL 写入器。
 pub struct WalWriter {
-    file: Box<dyn UnifiedFile>,
+    /// 用 `Arc` 持有：组提交（DD-132）的 leader 需要在**不持有 `Core` 写锁**的
+    /// 情况下对同一个 fd 调 `fdatasync`，因此要把句柄克隆出去。
+    file: Arc<dyn UnifiedFile>,
     path: PathBuf,
     log_number: u64,
     /// 下一条记录的写入偏移（= 当前文件长度）。
@@ -94,7 +97,7 @@ impl WalWriter {
             io.fsync_dir(dir)?;
         }
         Ok(WalWriter {
-            file,
+            file: Arc::from(file),
             path,
             log_number,
             offset,
@@ -121,7 +124,7 @@ impl WalWriter {
         let file = io.open(&path, OpenOpts::read_only())?;
         let offset = file.size()?;
         Ok(WalWriter {
-            file,
+            file: Arc::from(file),
             path,
             log_number,
             offset,
@@ -149,6 +152,19 @@ impl WalWriter {
     /// 当前写入偏移（未 fsync 的部分也在内）。
     pub fn offset(&self) -> u64 {
         self.offset
+    }
+
+    /// 共享文件句柄（组提交 leader 在锁外 fsync 用，DD-132）。
+    pub fn file_handle(&self) -> Arc<dyn UnifiedFile> {
+        Arc::clone(&self.file)
+    }
+
+    /// 把用户态缓冲 pwrite 到页缓存，**不 fsync**。
+    ///
+    /// `write_async` 的语义是"已写 WAL 但未 fsync"：返回前必须让字节离开
+    /// 本进程缓冲，否则进程被杀时页缓存里也没有这批数据。
+    pub fn flush_to_os(&mut self) -> Result<(), WalError> {
+        self.flush_buf()
     }
 
     /// 最后一次成功 fsync 的偏移。

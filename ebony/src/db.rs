@@ -36,6 +36,7 @@
 //!
 //! 读路径因此是 `mem → imm（新→旧）→ L0`。
 
+use crate::commit::{CommitHandle, CommitState, SyncTarget};
 use crate::io::{
     CrashPoint, IoBackend, IoClass, IoError, IoErrorKind, IoRateLimiter, OpenOpts, RateLimitConfig,
     SyncIo, SyncKind,
@@ -65,6 +66,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 /// 扫描结果的一行：`(key, value)`。
 pub type KeyValue = (Vec<u8>, Vec<u8>);
@@ -305,6 +307,16 @@ pub struct Options {
     pub vlog_enabled: bool,
     /// `true` 时每次写都 `fdatasync`（DD-008 的默认行为）。
     pub sync_writes: bool,
+    /// 是否合并同组写者的 WAL fsync（组提交 G1，DD-132；默认 `true`）。
+    ///
+    /// `sync_writes=true` 时，一个写者落盘会顺带覆盖它落盘期间其他写者刚追加
+    /// 进 WAL 的批次：`fsync` 次数从"每批一次"降到"每个 fsync 窗口一次"。
+    /// 语义不变 —— 每个 `put` 返回时本批仍在 `durable_seqno` 之内，只是
+    /// "顺便"把别人也刷了。
+    ///
+    /// 置 `false` 用于对照实验（每个写者只刷自己的 `SyncTarget`，不扩到最新）。
+    /// **注意**：无论开关如何，fsync 都在 `db-write-mu` 之外执行。
+    pub group_commit: bool,
     /// flush 是否把 SST 与 manifest **同步落盘**（默认 `true`，与历史行为一致）。
     ///
     /// 置 `false` 后：flush 只把 SST 写进页缓存、把 manifest edit 攒在内存，
@@ -546,6 +558,7 @@ impl Options {
             // 默认按值大小自动分离：> 512B 走 vLog（见字段文档里的实测对比）。
             vlog_enabled: true,
             sync_writes: true,
+            group_commit: true,
             flush_sync: true,
             // 默认关：保持"put 返回时 SST 已落地"的历史语义（S5 的开关先给
             // 调用方 A/B，改默认值需要同步更新依赖该确定性的测试与文档）。
@@ -738,6 +751,11 @@ pub enum Error {
     ///
     /// 调用方应改用 `snapshot()` 做一次全量对齐后再订阅。
     SeqnoTooOld(String),
+    /// 数据库已关闭：在 `close` 之后等待一个尚未持久化的提交（DD-132）。
+    ///
+    /// **不可重试**：句柄已无法再推进。调用方应在关闭前把需要确认的
+    /// [`CommitHandle`] 都 `wait()` 完。
+    Closed(String),
     /// 在既有错误上补充**进度上下文**（如"已提交到第 3/7 组"）。
     ///
     /// 只改 [`Display`](std::fmt::Display)；[`Error::code`] 与"是否致命写错误"的
@@ -762,6 +780,7 @@ impl std::fmt::Display for Error {
             Error::FormatUnsupported(m) => write!(f, "格式版本不受支持（需要升级引擎）: {m}"),
             Error::SnapshotTooOld(m) => write!(f, "快照序号过旧（历史版本已回收）: {m}"),
             Error::SeqnoTooOld(m) => write!(f, "watch 起点过旧（变更窗口不可补齐）: {m}"),
+            Error::Closed(m) => write!(f, "数据库已关闭: {m}"),
             Error::Context(ctx, inner) => write!(f, "{ctx}；{inner}"),
         }
     }
@@ -830,6 +849,8 @@ pub enum ErrorCode {
     SnapshotTooOld = 14,
     /// `watch` 的起点序号早于保留水位（DD-131）。**需要全量对齐**，不能重试原参数。
     SeqnoTooOld = 16,
+    /// 数据库已关闭，等待的提交无法再推进（DD-132）。**不可重试**。
+    Closed = 15,
 }
 
 impl ErrorCode {
@@ -855,6 +876,7 @@ impl ErrorCode {
             12 => ErrorCode::Locked,
             13 => ErrorCode::FormatUnsupported,
             14 => ErrorCode::SnapshotTooOld,
+            15 => ErrorCode::Closed,
             16 => ErrorCode::SeqnoTooOld,
             _ => return None,
         })
@@ -879,6 +901,7 @@ impl Error {
             Error::FormatUnsupported(_) => ErrorCode::FormatUnsupported,
             Error::SnapshotTooOld(_) => ErrorCode::SnapshotTooOld,
             Error::SeqnoTooOld(_) => ErrorCode::SeqnoTooOld,
+            Error::Closed(_) => ErrorCode::Closed,
             Error::Context(_, inner) => inner.code(),
         }
     }
@@ -1044,6 +1067,24 @@ struct Core {
     /// 长 IO 可能读到**新段**的内容。计数在 `*_prepare`（写锁内）自增、任务结束
     /// 随守卫释放，因此 GC 持写锁看到 0 就一定能安全回收。
     vlog_readers: Arc<AtomicUsize>,
+    /// 组提交共享状态（DD-132）：`write_async` 的句柄与 `DB` 共用同一份水位。
+    commits: Arc<CommitState>,
+    /// 本次写操作产生的 WAL 同步点（`write_staged` 在锁外消费它）。
+    pending_sync: Option<SyncTarget>,
+    /// 当前写入的 WAL 同步模式（由 `DB` 门面按入口设置，见 [`WalSyncMode`]）。
+    wal_sync_mode: WalSyncMode,
+}
+
+/// WAL 同步模式（DD-132）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WalSyncMode {
+    /// 传统 `Core` 调用：`sync_writes=true` 时就地 fsync（持有 `Core` 写锁）。
+    Inline,
+    /// `DB` 门面同步写：只把 WAL 刷进页缓存并登记同步点，fsync 由
+    /// `write_staged` 在**锁外**完成（组提交在这里合并）。
+    Deferred,
+    /// `write_async`：无论 `sync_writes` 如何都刷页缓存、登记同步点，但不 fsync。
+    Async,
 }
 
 impl std::fmt::Debug for Core {
@@ -1376,6 +1417,23 @@ impl Core {
         let open_ms = opts.now_ms();
         // 先从版本取号起点，再把 `version` 移进 `Core`
         let sst_ids = Arc::new(AtomicU64::new(version.next_sst_id));
+        // 组提交水位（DD-132）：恢复完成时 `seqno` 已全部落盘（SST 或 WAL 回放后
+        // 的既有字节都在上次运行 fsync 过），因此它是初始 durable。
+        let commits = Arc::new(CommitState::new(
+            seqno,
+            opts.group_commit,
+            opts.in_memory,
+            SyncTarget {
+                seqno,
+                offset: wal.offset(),
+                log_number: wal.log_number(),
+                file: if opts.in_memory {
+                    None
+                } else {
+                    Some(wal.file_handle())
+                },
+            },
+        ));
         let mut db = Core {
             io,
             opts,
@@ -1411,6 +1469,9 @@ impl Core {
             watchers: crate::watch::Registry::default(),
             last_write_ms: open_ms,
             vlog_readers: Arc::new(AtomicUsize::new(0)),
+            commits,
+            pending_sync: None,
+            wal_sync_mode: WalSyncMode::Inline,
         };
         // 恢复后**同步一次已有 vLog 段**（DD-074）。
         //
@@ -1742,14 +1803,38 @@ impl Core {
                 .crash_point(CrashPoint::AfterVlogSyncBeforeWalSync)?;
         }
         // 2) WAL 落盘（ack 承诺点）；内存模式没有 WAL，也就没有承诺点
+        self.pending_sync = None;
         if wal_enabled {
             self.wal.add_batch(&batch)?;
-            if self.opts.sync_writes {
-                self.wal.sync()?;
+            let last = base + ops.len() as u64 - 1;
+            // `Deferred` / `Async` 都不在本函数里 fsync：同步点交给 `DB` 门面在
+            // `db-write-mu` 之外完成（DD-132，组提交）。`Async` 还要在
+            // `sync_writes=false` 时也刷页缓存 —— 这是 `write_async` 的语义。
+            let want_flush = match self.wal_sync_mode {
+                WalSyncMode::Inline | WalSyncMode::Deferred => self.opts.sync_writes,
+                WalSyncMode::Async => true,
+            };
+            if want_flush {
+                self.wal.flush_to_os()?;
+                let target = SyncTarget {
+                    seqno: last,
+                    offset: self.wal.offset(),
+                    log_number: self.wal.log_number(),
+                    file: Some(self.wal.file_handle()),
+                };
+                self.commits.note_appended(&target);
+                if self.wal_sync_mode == WalSyncMode::Inline {
+                    // 绕过 `DB` 门面的直接调用（测试 / 内部维护路径）保持旧语义：
+                    // 返回 Ok 之前就地 fsync。
+                    self.sync_target(&target)?;
+                }
+                self.pending_sync = Some(target);
+            } else {
+                // 没有 fsync（`sync_writes=false`，也没有异步写的页缓存 flush）：
+                // 仍按旧语义在 WAL 追加后触发 C3 崩溃点（此刻没有更强的承诺）。
+                self.io.crash_point(CrashPoint::AfterWalSync)?;
             }
         }
-        // C3：WAL 已落盘（按配置的承诺点）—— 此后崩溃必须能重放出这批
-        self.io.crash_point(CrashPoint::AfterWalSync)?;
         // 3) 再进 memtable（可见性）
         //
         // 分配失败 ⇒ **转只读**：WAL 里已有的这条记录在重启后仍会重放，
@@ -1778,6 +1863,10 @@ impl Core {
             }
         }
         self.seqno = base + ops.len() as u64 - 1;
+        // 内存模式：没有 WAL，写进 memtable 就算持久（进程内语义）。
+        if !wal_enabled {
+            self.commits.advance_durable(self.seqno);
+        }
 
         // 指标：写入量与被删/被写的 key 数
         //
@@ -1837,6 +1926,41 @@ impl Core {
         self.last_stall = Some(event);
     }
 
+    /// 同步点 fsync（DD-132）：leader 合并同组写者；失败即 fail-stop。
+    fn sync_target(&mut self, target: &SyncTarget) -> Result<(), Error> {
+        match self.commits.commit(target) {
+            Ok(()) => {
+                // C3：WAL 已落盘 —— 此后崩溃必须能重放出这批。
+                self.io.crash_point(CrashPoint::AfterWalSync)?;
+                Ok(())
+            }
+            Err(e) => {
+                if is_fatal_write_error(&e) {
+                    self.read_only = true;
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// WAL 轮转 / checkpoint 后的组提交排空点：等在飞 leader 结束，换新标记，
+    /// 并把水位推进到 `self.seqno`（`flush_sync=true` 时 SST 已 fsync）。
+    fn rebind_wal_sync(&mut self) {
+        if self.opts.in_memory {
+            return;
+        }
+        let advance_to = self.opts.flush_sync.then_some(self.seqno);
+        self.commits.rebind(
+            SyncTarget {
+                seqno: self.seqno,
+                offset: self.wal.offset(),
+                log_number: self.wal.log_number(),
+                file: Some(self.wal.file_handle()),
+            },
+            advance_to,
+        );
+    }
+
     /// 只写 ref（GC 回写用）：走标准 WAL + memtable 路径，但不重新决定 inline/vLog。
     fn write_refs_direct(&mut self, refs: &[(Vec<u8>, ValueRef)]) -> Result<(), Error> {
         if refs.is_empty() {
@@ -1848,7 +1972,8 @@ impl Core {
             batch.put(k.clone(), WalValue::Ref(*r));
         }
         self.wal.add_batch(&batch)?;
-        if self.opts.sync_writes {
+        let synced = self.opts.sync_writes;
+        if synced {
             self.wal.sync()?;
         }
         for (i, (k, r)) in refs.iter().enumerate() {
@@ -1858,6 +1983,10 @@ impl Core {
             }
         }
         self.seqno = base + refs.len() as u64 - 1;
+        if synced {
+            // 这次 fsync 覆盖到 `self.seqno`，水位可以直接推进。
+            self.commits.advance_durable(self.seqno);
+        }
         Ok(())
     }
 
@@ -3580,6 +3709,10 @@ impl Core {
                         )));
                     }
                 };
+                // 轮转前必须"排空"组提交（计划 §6 约束 5）：等在飞的 leader
+                // fsync 完旧文件，再把水位整体推到 `seqno`（此时所有 ≤ seqno 的
+                // 数据已在 fsync 过的 SST 里），最后换上新 WAL 的标记。
+                self.rebind_wal_sync();
                 let _ = self
                     .io
                     .remove(&self.opts.dir.join(crate::lsm::wal::wal_file_name(old_log)));
@@ -3702,6 +3835,8 @@ impl Core {
                 )));
             }
         };
+        // 同 flush 的轮转：排空组提交后再删旧 WAL。
+        self.rebind_wal_sync();
         let _ = self
             .io
             .remove(&self.opts.dir.join(crate::lsm::wal::wal_file_name(old_log)));
@@ -5013,6 +5148,11 @@ pub struct DB {
     /// worker 一整轮（prepare → 锁外 run → commit）都持它，因此手动维护要等一次
     /// compaction 做完；反过来 worker 不持 `write_mu`，写者不会被它拖住。
     compact_mu: Arc<Mutex<()>>,
+    /// 组提交共享状态（DD-132）：与 `Core` 共用；`CommitHandle` 也持一份，
+    /// 因此句柄可以比 `DB` 活得久（关闭后等待返回 `CLOSED`）。
+    commits: Arc<CommitState>,
+    /// 与 `Core` 同一个 IO 后端：锁外 fsync 之后要触发 C3 崩溃点（DD-028）。
+    io: Arc<dyn IoBackend>,
 }
 
 impl std::fmt::Debug for DB {
@@ -5045,6 +5185,8 @@ impl DB {
         let want_bg =
             core.opts.background_compaction && core.opts.compaction_enabled && !core.opts.read_only;
         let want_bg_flush = core.opts.background_flush && !core.opts.read_only;
+        let commits = Arc::clone(&core.commits);
+        let io = Arc::clone(&core.io);
         let core = Arc::new(RwLock::new(core));
         let compact_mu = Arc::new(Mutex::new(()));
         let bg = if want_bg {
@@ -5065,6 +5207,8 @@ impl DB {
             dir,
             write_mu: Mutex::new(()),
             compact_mu,
+            commits: Arc::clone(&commits),
+            io,
         })
     }
 
@@ -5091,21 +5235,64 @@ impl DB {
     where
         F: FnOnce(&mut Core) -> Result<T, Error>,
     {
+        self.write_staged_mode(WalSyncMode::Deferred, f)
+    }
+
+    /// 同 [`Self::write_staged`]，但指定 WAL 同步模式（`write_async` 用 `Async`）。
+    ///
+    /// # 锁与 fsync（DD-132）
+    ///
+    /// 应用写只在 `db-write-mu` + `db-core` 短临界区内完成；随后**释放两把锁**
+    /// 再 fsync（组提交 leader 可合并同组写者）。因此 fsync 期间不持有任何
+    /// 写路径的锁（计划 §6 约束 2/3）。
+    fn write_staged_mode<T, F>(&self, mode: WalSyncMode, f: F) -> Result<T, Error>
+    where
+        F: FnOnce(&mut Core) -> Result<T, Error>,
+    {
         // LOCK-ORDER: L1 db-write-mu → L3 db-core（L3 只在短临界区内取）
-        let _writer = self.write_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let writer = self.write_mu.lock().unwrap_or_else(|e| e.into_inner());
         // 1) 写前泄压：WAL 逼近上限 / memtable 超限 / L0 到 Stop 时先做 staged 维护。
         self.relieve()?;
         // 2) 应用写入（短持写锁，不含长 IO）。
-        let out = {
+        let (out, target) = {
             let mut core = self.w();
-            let out = f(&mut core)?;
+            core.wal_sync_mode = mode;
+            let r = f(&mut core);
+            core.wal_sync_mode = WalSyncMode::Inline;
+            let out = r?;
             // 自动 GC 的空闲判据（S5）：任何一次成功写入都算"忙"。
             core.last_write_ms = core.opts.now_ms();
-            out
+            (out, core.pending_sync.take())
         };
-        // 3) 写后泄压：memtable 可能已超写缓冲 ⇒ staged flush（必要时连带 compaction）。
+        // 3) 锁外 fsync：组提交在这里合并（`Async` 没有同步点，直接跳过）。
+        drop(writer);
+        if mode != WalSyncMode::Async {
+            if let Some(t) = target {
+                self.drive_sync(&t)?;
+            }
+        }
+        // 4) 写后泄压：memtable 可能已超写缓冲 ⇒ staged flush（必要时连带 compaction）。
+        // LOCK-ORDER: L1 db-write-mu
+        let _writer = self.write_mu.lock().unwrap_or_else(|e| e.into_inner());
         self.relieve()?;
         Ok(out)
+    }
+
+    /// 锁外消费同步点：leader 失败时让写路径 fail-stop（转只读）。
+    fn drive_sync(&self, target: &SyncTarget) -> Result<(), Error> {
+        match self.commits.commit(target) {
+            Ok(()) => {
+                // C3：WAL 已落盘（可能是 leader 顺带刷的组）—— 此后崩溃必须能重放。
+                self.io.crash_point(CrashPoint::AfterWalSync)?;
+                Ok(())
+            }
+            Err(e) => {
+                if is_fatal_write_error(&e) {
+                    self.w().read_only = true;
+                }
+                Err(e)
+            }
+        }
     }
 
     /// 按水位做 staged flush / compaction（**不持 `core` 写锁执行长 IO**）。
@@ -5623,6 +5810,44 @@ impl DB {
         self.write_staged(|core| core.write_batch(batch))
     }
 
+    // ---- 组提交（F3 / DD-132） ----
+
+    /// 异步写：只把 WAL 写进页缓存，**不做 fsync**，返回一个可以等待的句柄。
+    ///
+    /// 返回即表示数据已可见（memtable 生效）、且已进入 OS 页缓存；真正的
+    /// 持久化由后续的 `handle.wait()` / 同步写 / `flush` 合并完成（组提交）。
+    /// `sync_writes=false` 时同样会 flush 到页缓存 —— 这是异步写的语义下限。
+    pub fn write_async(&self, batch: &WriteBatch) -> Result<CommitHandle, Error> {
+        let seqno = self.write_staged_mode(WalSyncMode::Async, |core| {
+            let before = core.seqno;
+            core.write_batch(batch)?;
+            Ok(core.seqno.max(before))
+        })?;
+        Ok(CommitHandle::new(Arc::clone(&self.commits), seqno))
+    }
+
+    /// 已持久化的最大 seqno（`<= seqno` 的写即使掉电也一定能恢复）。
+    pub fn durable_seqno(&self) -> u64 {
+        self.commits.durable()
+    }
+
+    /// 等到 `seqno` 持久化；超时返回 `Ok(false)`，`None` 表示一直等。
+    ///
+    /// `seqno` 超过已分配范围返回 `INVALID_OPTIONS`（写错了句柄）；DB 已关闭
+    /// 返回 `CLOSED`（可跨关等待的句柄语义）。
+    pub fn wait_durable(&self, seqno: u64, timeout: Option<Duration>) -> Result<bool, Error> {
+        {
+            let core = self.r();
+            if seqno > core.seqno {
+                return Err(Error::InvalidOptions(format!(
+                    "等待的 seqno {seqno} 超过已分配范围 {}",
+                    core.seqno
+                )));
+            }
+        }
+        self.commits.wait_durable(seqno, timeout)
+    }
+
     // ---- 自增序列（M4，DD-109） ----
 
     /// 取序列 `name` 的下一个值（`当前值 + step`，并持久化）。
@@ -5830,7 +6055,11 @@ impl DB {
         let lock = Arc::try_unwrap(self.core)
             .map_err(|_| Error::Corrupt("close 时仍有其他句柄持有 DB".into()))?;
         let core = lock.into_inner().unwrap_or_else(|e| e.into_inner());
-        core.close()
+        let r = core.close();
+        // 组提交收尾（DD-132）：唤醒所有等待者，让未完成的 `CommitHandle::wait()`
+        // 拿到 `CLOSED`（不因关闭而假装成功）。
+        self.commits.shutdown();
+        r
     }
 }
 

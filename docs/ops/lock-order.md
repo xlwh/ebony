@@ -58,10 +58,13 @@ worker 与手动维护（`compact_range` / `drop_range` / `drop_prefix` / `backu
 | L9 | `read-watermark` | `ebony/src/watermark.rs` | 快照/watch 的读水位注册表（DD-130/DD-131）：`db-core` 内只做一次计数表的增删查，临界区为纳秒级。与 `watch` 同层但**互不嵌套**；它不反向取 `db-core` |
 | L9 | `watch` | `ebony/src/watch.rs` | 订阅注册表 L9a（`Registry::lock`）与每订阅队列 L9b（`Inner::push`）：写路径持 `db-core` 时只做非阻塞入队。**固定先 L9a 后 L9b** —— `subscribe` / `publish` / `Subscription::drop` 都是"先拿注册表再拿队列"，反过来（drop 先 `close()` 再摘注册表）会与它们形成 ABBA |
 | L10 | `test-sink` | `*/mod tests` 内的计数器 | 测试专用，不参与生产路径 |
+| L11 | `wal-sync-mu` | `ebony/src/commit.rs` | 组提交 leader 门（DD-132）：同一时刻只有一个写者做 WAL fsync；轮转 / checkpoint / 关闭经它排空（`draining`）。**fsync 本身不持它** —— leader 置标志后放锁刷盘，再回来收尾 |
+| L12 | `wal-sync-mark` | `ebony/src/commit.rs` | 最新 WAL 同步标记（`seqno` / `offset` / 日志号 / 文件句柄）。追加路径在 `db-write-mu` 内登记一次（短临界区），leader 在 L11 临界区内快照它 |
 
 嵌套关系（低 → 高）：`db-write-mu` → `db-core` → `table-cache` → `block-cache`；
 `db-core` → `vlog-read`；`db-core` → `rate-limit`；`db-core` → `watch`
-（订阅投递只做非阻塞入队；注册表与队列同级，且不反向获取 `db-core`）。
+（订阅投递只做非阻塞入队；注册表与队列同级，且不反向获取 `db-core`）；
+`db-write-mu` → `wal-sync-mu` → `wal-sync-mark`（组提交，DD-132）。
 跨函数的固定顺序是 `db-write-mu` → `db-compact-mu` → `db-core`：手动维护先取
 写者锁、再取 compaction 锁、最后短持 `db-core`；后台 worker 只走后两段（它从不取
 `db-write-mu`），因此写者持 `db-write-mu` 等 worker 不会形成环。
@@ -81,6 +84,12 @@ worker 与手动维护（`compact_range` / `drop_range` / `drop_prefix` / `backu
   可以跑长 IO（那正是它的用途），但**永远不持 `db-core` 跑长 IO**。
 - 锁中毒不 `unwrap`：`DB` 用 `into_inner()` 继续服务（数据在磁盘上，重启可恢复；
   把库变成"永久不可用"比继续服务更糟），`TableCache` 返回 `Corrupt` 错误。
+- **WAL fsync 不持任何写路径锁**（DD-132）：同步写的 fsync 在 `db-write-mu` 与
+  `db-core` **都释放之后**执行（`DB::write_staged_mode` 的第 3 步），追加路径只
+  做页缓存 flush + 登记标记；leader 的 fsync 同样在 `wal-sync-mu` 之外。
+  例外只有两处，且都在写路径之外的维护动作里：轮转 / checkpoint / 关闭持
+  `db-core` 时取 `wal-sync-mu` 做排空（L3 → L11），以及 vLog 段的 fsync
+  （保持就地执行，不参与组提交）。
 
 ## 变更纪律
 
