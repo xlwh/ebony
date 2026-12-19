@@ -1,0 +1,12 @@
+readrandom	old	1	247747	3.1	9.7
+readrandom	new	1	262898	2.6	9.5
+readrandom	old	2	249065	2.7	9.8
+readrandom	new	2	264828	2.8	9.3
+readrandom	old	3	248233	2.7	9.8
+readrandom	new	3	255715	2.8	9.6
+seekrandom	old	1	2724	325.9	408.4
+seekrandom	new	1	2634	338.4	379.9
+seekrandom	old	2	2798	318.6	383.3
+seekrandom	new	2	2649	337.6	378.2
+seekrandom	old	3	2819	316.6	380.7
+seekrandom	new	3	2639	339.4	380.2

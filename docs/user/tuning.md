@@ -22,7 +22,7 @@ value 通常多大？
 └─ 半读半写     → 默认配置
 
 能接受丢数据吗？
-├─ 不能         → 保持 sync_writes = true（默认）
+├─ 不能         → 保持 sync_writes = true（默认），并用 write_async 合并 fsync（§2.11）
 └─ 能（日志/缓存）→ sync_writes = false，吞吐可提升一个数量级
 ```
 
@@ -222,6 +222,35 @@ o.vlog_gc_min_bytes = 1 << 30;
 观测：`ebony_gc_auto_total`（跑了几轮）、`ebony_gc_auto_errors_total`（失败轮数，
 自动 GC 的失败不会报给写者，只能看这个）、`ebony_vlog_gc_moved_bytes_total`。
 
+### 2.11 `group_commit`（默认 true）：同步写的 fsync 合并
+
+`sync_writes = true` 时每条写都要 fsync，但**同一时刻只有一次 fsync 真正在跑**：
+并发的 `write_async` 合并成一个提交组，先到的当 leader 落盘，其余等同一个 `SyncTarget`。
+
+```rust
+let h = db.write_async(&batch)?;   // 返回时不保证已持久
+h.wait()?;                          // 需要持久时再等，语义等价 write() 返回
+```
+
+`.93` 实测（100B 内联值、20k 条、`sync=1`，K = 每次 `wait` 前攒的写数）：
+
+| 配置 | ops/s | 相对 K=1 |
+|---|---|---|
+| K=1（逐条 fsync） | 2,633 | 1.0× |
+| K=8 | 19,526 | 7.4× |
+| K=32 | 64,544 | 24.5× |
+| K=128 | 177,702 | 67× |
+| RocksDB `--sync=1` 对照 | 2,645 | 1.0× |
+
+两条边界：
+
+- **只合并 WAL 的 fsync**。vLog 段的 fsync 仍然就地执行、不参与组提交，所以走 vLog 的值
+  （`> inline_max_bytes`，默认 512B）拿不到这个收益：4KB 值下 K=32 只有 2.4k ops/s，与 K=1 持平。
+- **K 不是配置项**，是调用侧的攒批（`write_async` × K 次 + 一次 `wait`）。
+  `group_commit=false` 是回退开关，退回"每条写自己 fsync"。
+
+实测数据与口径见 [2026-12-19 KPI 回归与 F3/F4 专项](../bench/2026-12-19-kpi-regression-f3-f4.md) §5。
+
 ---
 
 ## 3. 按场景给的具体配置
@@ -405,6 +434,7 @@ loop {
 ## 9. 相关文档
 
 - [`performance.md`](performance.md)：性能口径与实测数据（调参前必读）
+- [2026-12-19 KPI 回归与 F3/F4 专项](../bench/2026-12-19-kpi-regression-f3-f4.md)：组提交 K 扫描、`StreamIter` 对比、与 RocksDB 的最新比值
 - [`README.md`](README.md) §2：全部默认值表
 - [`troubleshooting.md`](troubleshooting.md)：调参后出问题怎么查
 - `../design/detailed/README.md`：DD 编号可查每个默认值的来龙去脉

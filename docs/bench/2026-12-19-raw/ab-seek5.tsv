@@ -1,0 +1,10 @@
+old	rep1	ops_per_s=2514 p50=355.1 p99=388.6
+new	rep1	ops_per_s=2614 p50=342.6 p99=380.8
+old	rep2	ops_per_s=2502 p50=356.6 p99=401.8
+new	rep2	ops_per_s=2550 p50=350.8 p99=404.3
+old	rep3	ops_per_s=2497 p50=357.3 p99=400.3
+new	rep3	ops_per_s=2572 p50=346.6 p99=394.9
+old	rep4	ops_per_s=2512 p50=355.1 p99=401.4
+new	rep4	ops_per_s=2529 p50=353.6 p99=401.0
+old	rep5	ops_per_s=2567 p50=347.1 p99=398.5
+new	rep5	ops_per_s=2538 p50=351.7 p99=406.8

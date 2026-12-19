@@ -1,0 +1,19 @@
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+     Running `target/release/examples/measure_stream_iter`
+行数 = 200000，100B 内联值
+stats = DbStats { level_files: [0, 0, 0, 0, 0, 0, 0, 6], level_bytes: [0, 0, 0, 0, 0, 0, 0, 6594944], sst_bytes: 6594944, memtable_bytes: 0, vlog_live_bytes: 0, vlog_garbage_bytes: 0, vlog_segments: 0, open_tables: 0, block_cache: BlockCacheStats { hits: 0, misses: 0, inserts: 0, evictions: 0, evict_blocked: 0, bytes_used: 0 }, seqno: 200000, snapshot_count: 0, min_retained_seqno: 200000, retained_versions: 200000, watcher_count: 0 }
+
+scan_range   全量:   39.08ms    195.4 ns/行
+ScanCursor batch=1     批数=200000  每行  8058.6 ns  每批重定位 ≈     7.86 µs
+ScanCursor batch=16    批数=12500   每行   693.4 ns  每批重定位 ≈     7.97 µs
+ScanCursor batch=64    批数=3125    每行   339.4 ns  每批重定位 ≈     9.22 µs
+ScanCursor batch=256   批数=782     每行   246.7 ns  每批重定位 ≈    13.13 µs
+ScanCursor batch=1024  批数=196     每行   218.7 ns  每批重定位 ≈    23.82 µs
+
+StreamIter   全量:   35.04ms    175.2 ns/行   RSS +0 KB
+  vs batch=1    : 46.00×  达标
+  vs batch=16   :  3.96×  达标
+  vs batch=64   :  1.94×  达标
+  vs batch=256  :  1.41×  未达标
+  vs batch=1024 :  1.25×  未达标
+子区间 20000 行: 3.081305ms   RSS +0 KB

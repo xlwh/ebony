@@ -18,7 +18,7 @@
 //! `BENCH\t<name>\tops\t<n>\tsecs\t<f>\tops_per_s\t<f>\tp50_us\t<f>\tp99_us\t<f>\tread_bytes\t<n>\twrite_bytes\t<n>`
 //! 其中 read_bytes/write_bytes 取自 `/proc/self/io`（仅 Linux；其他平台记 0）。
 
-use ebony::{Options, DB};
+use ebony::{Options, WriteBatch, DB};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -55,6 +55,11 @@ struct Args {
     vlog_verify: usize,
     /// mmap 预读建议（S3）：willneed（默认）/ random / none。
     mmap_advice: ebony::options::MapAdvice,
+    /// 组提交（DD-132）开关。默认与 `Options` 一致（开启）。
+    group_commit: bool,
+    /// `fillasync` 的提交组大小 K：每 K 条 `write_async` 后只 `wait` 最后一次
+    /// fsync。K=1 等价于逐条同步写。
+    async_group: u64,
 }
 
 impl Default for Args {
@@ -77,6 +82,8 @@ impl Default for Args {
             compression: 0,
             vlog_verify: 0,
             mmap_advice: ebony::options::MapAdvice::WillNeed,
+            group_commit: true,
+            async_group: 32,
             sync: false,
             flush_sync: true,
             bg_compaction: true,
@@ -121,6 +128,8 @@ fn parse_args() -> Args {
                     }
                 }
             }
+            "--group_commit" => a.group_commit = v().parse::<u8>().unwrap_or(1) != 0,
+            "--async_group" => a.async_group = v().parse().unwrap_or(a.async_group).max(1),
             "--bg_compaction" => a.bg_compaction = v().parse::<u8>().unwrap_or(1) != 0,
             "--bg_flush" => a.bg_flush = v().parse::<u8>().unwrap_or(1) != 0,
             "--gc_auto" => a.gc_auto = v().parse::<u8>().unwrap_or(1) != 0,
@@ -189,6 +198,7 @@ fn opts(a: &Args) -> Options {
     o.inline_max_bytes = a.inline_max;
     o.vlog_enabled = a.inline_max < a.value_size; // value 超过阈值才需要 vLog
     o.sync_writes = a.sync;
+    o.group_commit = a.group_commit;
     o.flush_sync = a.flush_sync;
     o.target_file_bytes = a.target_file_size;
     o.vlog_segment_bytes = a.vlog_segment;
@@ -266,6 +276,55 @@ fn main() {
             db.close().expect("close 失败");
             eprintln!(
                 "# flush_secs {flush_secs:.3} close_secs {:.3}",
+                t.elapsed().as_secs_f64()
+            );
+            (a.num, lat)
+        }
+        "fillasync" => {
+            // F3 组提交专项：每 K 条 `write_async` 只等最后一次 fsync。
+            // K=1 退化为"逐条同步写"，可与 `--sync 1 fillseq` 对齐比较。
+            if !a.use_existing_db {
+                let _ = std::fs::remove_dir_all(&a.db);
+            }
+            let db = DB::open(opts(&a)).expect("打开 DB 失败");
+            let g = a.async_group.max(1);
+            let mut lat = Vec::with_capacity(a.num as usize);
+            let mut pending = Vec::with_capacity(g as usize);
+            let mut groups = 0u64;
+            let mut wait_ns = 0u64;
+            for i in 0..a.num {
+                let k = key_of(i);
+                let mut b = WriteBatch::new();
+                b.put(&k, &value);
+                let s = Instant::now();
+                let h = db.write_async(&b).expect("write_async 失败");
+                lat.push(s.elapsed().as_nanos() as u64);
+                pending.push(h);
+                if pending.len() as u64 == g {
+                    let last = pending.pop().expect("组非空");
+                    let ws = Instant::now();
+                    last.wait().expect("wait 失败");
+                    wait_ns += ws.elapsed().as_nanos() as u64;
+                    groups += 1;
+                    pending.clear();
+                }
+            }
+            if let Some(last) = pending.pop() {
+                let ws = Instant::now();
+                last.wait().expect("wait 失败");
+                wait_ns += ws.elapsed().as_nanos() as u64;
+                groups += 1;
+                pending.clear();
+            }
+            let t = Instant::now();
+            db.flush().expect("flush 失败");
+            let flush_secs = t.elapsed().as_secs_f64();
+            let durable = db.durable_seqno();
+            let t = Instant::now();
+            db.close().expect("close 失败");
+            eprintln!(
+                "# async_group {g} groups {groups} wait_ms {:.1} flush_secs {flush_secs:.3} close_secs {:.3} durable_seqno {durable}",
+                wait_ns as f64 / 1e6,
                 t.elapsed().as_secs_f64()
             );
             (a.num, lat)
