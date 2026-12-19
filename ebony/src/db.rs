@@ -5122,6 +5122,144 @@ impl ReadHandle {
         out[0..4].copy_from_slice(&(count as u32).to_le_bytes());
         Ok((count, has_more))
     }
+
+    /// 流式迭代器（F4），见 [`DB::stream_iter`]。
+    pub fn stream_iter(&self, lo: Option<&[u8]>, hi: Option<&[u8]>) -> Result<StreamIter, Error> {
+        // 极短读锁：只取快照句柄与按区间剪枝后的 SST（不搬数据）。
+        let (snapshot, ssts) = {
+            let core = self.r();
+            let snapshot = core.snapshot_now();
+            let ssts = core.scan_ssts(&snapshot, lo, None, hi)?;
+            (snapshot, ssts)
+        };
+        // `MergingIter<'static>`：来源里没有借用 memtable 的游标（mem 侧用自有游标）。
+        let mut merge = MergingIter::new(None, ssts);
+        merge.set_read_seq(Some(snapshot.read_seq));
+        // 新鲜度顺序与 `scan_page` 相同：mem → 冻结 memtable → L0 → L1…。
+        // mem 来源之间由 seqno 决胜负（`read_seq` 已钉住），插入顺序不影响结果。
+        merge.add_owned_mem(snapshot.mem.owned_iter(lo));
+        for m in &snapshot.imm {
+            merge.add_owned_mem(m.owned_iter(lo));
+        }
+        if let Some(l) = lo {
+            // SST 侧的起点；mem 侧在 `owned_iter(lo)` 里已定位。
+            merge.seek(l)?;
+        }
+        Ok(StreamIter {
+            handle: self.clone(),
+            snapshot,
+            merge,
+            buf: RowBuf::default(),
+            key_out: Vec::new(),
+            value: Vec::new(),
+            stage: Vec::new(),
+            lo: lo.map(<[u8]>::to_vec),
+            hi: hi.map(<[u8]>::to_vec),
+        })
+    }
+}
+
+/// 流式迭代器吐出的一行：只在 `next()` 的调用栈内有效。
+///
+/// 不复用 `(Vec<u8>, Vec<u8>)` 是为了**零拷贝出栈**：`key` / `value` 直接指向
+/// 迭代器的复用缓冲，下一次 `next()` 会覆写它们。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntryRef<'a> {
+    pub key: &'a [u8],
+    pub value: &'a [u8],
+}
+
+/// 流式迭代器（F4）：**一次**建归并器，逐行前进。
+///
+/// 解决的问题：`ScanCursor` 每批都要重建归并器 —— 每个参与归并的 SST 都要
+/// 解析索引、载入 block、核对校验和。实测（200k 行、6 个 L7 文件）每次重定位
+/// ≈15µs，批大小 16 时每行成本 1.16µs vs 大批 0.22µs（5.4×）；批大小 1 时 74×。
+///
+/// 与游标相比的取舍：
+/// - 不再借用 `&DB`，持 `ReadHandle`（`Arc`）+ 快照，因此可以比 `DB` 活得久；
+/// - 每行在一次**极短**读锁内解值（只为读 vLog 与判 TTL），批间不持锁；
+/// - 内存与区间无关：每个来源最多驻留一个 block，加两个复用缓冲；
+/// - 只支持正向，且语义按快照（`scan_range` 同口径：TTL 过期行丢弃、墓碑不返回）。
+pub struct StreamIter {
+    /// 读句柄：每行短暂取读锁解值；也让迭代器在 `DB` 关闭后继续把已打开的
+    /// 快照读完（与游标同一条契约：句柄各自归还，不必先归还 db）。
+    handle: ReadHandle,
+    /// 建迭代器时的快照：水位一旦被 compaction/vLog GC 越过就返回 `SNAPSHOT_TOO_OLD`。
+    snapshot: ScanSnapshot,
+    /// 自有归并器（不含借用 memtable 的游标）。
+    merge: MergingIter<'static>,
+    buf: RowBuf,
+    /// 当前行的 key（`Row` 的借用不能跨迭代，故拷进这里）。
+    key_out: Vec<u8>,
+    value: Vec<u8>,
+    /// vLog 解压等用的中转缓冲（与 `scan_page` 同一套复用策略）。
+    stage: Vec<u8>,
+    lo: Option<Vec<u8>>,
+    hi: Option<Vec<u8>>,
+}
+
+impl StreamIter {
+    /// 下一行；`None` 表示读完（此后可继续调用，仍返回 `None`）。
+    ///
+    /// 返回的 [`EntryRef`] 借用 `self`，下一次调用即失效 —— 需要跨行保留就自行
+    /// `to_vec()`。
+    ///
+    /// 不实现 `Iterator`：`Item` 必须从 `&mut self` 借出（`EntryRef<'_>`），
+    /// 而 trait 要求 `Item` 与借用无关；改名又会背离"迭代器"的直觉。
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> Result<Option<EntryRef<'_>>, Error> {
+        if !self.advance()? {
+            return Ok(None);
+        }
+        Ok(Some(EntryRef {
+            key: self.key_out.as_slice(),
+            value: self.value.as_slice(),
+        }))
+    }
+
+    /// 前进到下一行**可返回**的行（跳过墓碑、TTL 过期行与区间外的行）；
+    /// `false` 表示读完。行内容留在 `key_out` / `value` 里。
+    ///
+    /// 单独成函数是为了让 `Row` 对 `buf` 的借用**不跨迭代**：`next` 若把
+    /// `row.key` 直接返回出去，借用就活过 `&mut self` 的整个生命周期，
+    /// 下一轮再借 `buf` 会被拒绝。代价是每行多一次 key 拷贝（user key 通常 <32B）。
+    fn advance(&mut self) -> Result<bool, Error> {
+        loop {
+            let Some(row) = self.merge.next_row(&mut self.buf)? else {
+                return Ok(false);
+            };
+            if let Some(h) = &self.hi {
+                if row.key >= h.as_slice() {
+                    return Ok(false); // 键升序 ⇒ 后续都不在区间内
+                }
+            }
+            if let Some(l) = &self.lo {
+                if row.key < l.as_slice() {
+                    continue; // 只用 SST 剪枝时首行可能早于 lo
+                }
+            }
+            self.value.clear();
+            {
+                // LOCK-ORDER: L3 db-core（只为解值与判 TTL，取锁时间与单行同量级）
+                let core = self.handle.r();
+                core.check_snapshot_age(&self.snapshot)?;
+                if core
+                    .row_payload_into(&row, &mut self.value, &mut self.stage, false)?
+                    .is_none()
+                {
+                    continue; // TTL 过期（DD-095）
+                }
+            }
+            self.key_out.clear();
+            self.key_out.extend_from_slice(row.key);
+            return Ok(true);
+        }
+    }
+
+    /// 本次迭代钉住的读水位（快照 seqno）。
+    pub fn read_seq(&self) -> u64 {
+        self.snapshot.read_seq
+    }
 }
 
 pub struct DB {
@@ -5701,6 +5839,21 @@ impl DB {
 
     pub fn stats(&self) -> DbStats {
         self.r().stats()
+    }
+
+    /// 流式迭代器（F4）：拿一次快照后**不再按批重定位**。
+    ///
+    /// 与 [`Self::scan_cursor`] 的差别：游标每批都要重建归并器（每个 SST 都要
+    /// 解析索引 + 载入 block），而 `StreamIter` 只建一次归并器，之后逐行前进。
+    /// 代价是它持有一部分读句柄（`Arc`），不能像游标那样借用 `&DB`，
+    /// 但可以比 `DB` 活得久。
+    ///
+    /// - `lo` 含、`hi` 不含，`None` 表示不限；
+    /// - 语义与 [`Self::scan_range`] 逐条一致（快照隔离、TTL 过期行丢弃、墓碑不返回）；
+    /// - 内存占用与区间大小无关：只有每来源一个 block（≈128KB 上限）+ 两个复用缓冲；
+    /// - 每行在一次**极短**读锁内解出值（只为读 vLog 与判 TTL），批间不持锁。
+    pub fn stream_iter(&self, lo: Option<&[u8]>, hi: Option<&[u8]>) -> Result<StreamIter, Error> {
+        self.read_handle().stream_iter(lo, hi)
     }
 
     /// 一致性校验（DD-094）：对**磁盘上的当前状态**跑 10 项检查，只读。

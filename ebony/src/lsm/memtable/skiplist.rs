@@ -32,6 +32,7 @@ use crate::types::value_ref::{ValueRef, VALUE_REF_SIZE};
 use std::cell::UnsafeCell;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::Arc;
 
 /// memtable 写入失败的原因。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -761,6 +762,66 @@ impl<'a> Iterator for SkipIter<'a> {
         // 第 0 层槽位必然存在。
         self.cur = unsafe { n_load_next(self.cur, 0) };
         Some(e)
+    }
+}
+
+/// **自有**正向迭代器（F4）：持 `Arc<SkipList>` 保证节点存活，自身不借用 `&SkipList`。
+///
+/// 与 [`SkipIter`] 的差别只有所有权：节点访问方式与可见性契约完全相同（节点只增不删、
+/// 读经 `Acquire`）。因此它可以被放进跨批存活、与 `DB` 无借用关系的结构里
+/// （`StreamIter` 的 memtable 来源）。
+///
+/// 借用期说明：`peek` 返回的 [`Entry`] 借用**本结构**，调用方必须立即用掉；
+/// 这也是这里不实现 `Iterator`（其 `Item` 无法借用 `&mut self`）而用
+/// `peek` / `advance` 两段式的原因。
+pub struct OwnedSkipIter {
+    list: Arc<SkipList>,
+    /// 当前节点；`NULL` 表示已读完。
+    cur: *mut u8,
+}
+
+// SAFETY: 迭代器只沿已发布节点的 `next[0]` 前进（节点只增不删），`Arc` 保证
+// arena 与 head 存活到最后一个句柄释放；原指针不指向任何线程局部状态。
+unsafe impl Send for OwnedSkipIter {}
+
+impl OwnedSkipIter {
+    /// 从最小 key 开始。
+    pub fn new(list: Arc<SkipList>) -> Self {
+        // SAFETY: head 是固定高度的哨兵节点，第 0 层槽位必然存在。
+        let cur = unsafe { n_load_next(list.head.as_ptr(), 0) };
+        OwnedSkipIter { list, cur }
+    }
+
+    /// 从第一条 `internal_key >= target` 开始（与 [`SkipList::iter_from`] 同口径）。
+    pub fn from_internal_key(list: Arc<SkipList>, target: &[u8]) -> Self {
+        let cur = list.find_ge(target).unwrap_or(NULL);
+        OwnedSkipIter { list, cur }
+    }
+
+    /// 当前条目；`None` 表示已读完。
+    pub fn peek(&mut self) -> Option<Entry<'_>> {
+        if self.cur.is_null() {
+            return None;
+        }
+        // SAFETY: cur 是已发布节点（构造时来自 head 的第 0 层或 `find_ge`）。
+        Some(unsafe { self.list.entry_of(self.cur) })
+    }
+
+    /// 前进一条（已读完时为空操作）。
+    pub fn advance(&mut self) {
+        if self.cur.is_null() {
+            return;
+        }
+        // SAFETY: 与 `SkipIter::next` 相同：cur 是已发布节点，第 0 层槽位必然存在。
+        self.cur = unsafe { n_load_next(self.cur, 0) };
+    }
+}
+
+impl std::fmt::Debug for OwnedSkipIter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OwnedSkipIter")
+            .field("done", &self.cur.is_null())
+            .finish()
     }
 }
 

@@ -445,6 +445,19 @@ impl StreamIter { pub fn next(&mut self) -> Result<Option<EntryRef<'_>>, Error>;
 - `EntryRef<'_>` 仍然是**借用**，只在 `next()` 的调用栈内有效 —— 这一点不妥协
   （跨 FFI 一律走"填到调用方缓冲"或"拷出"）。
 
+> **F4 落地修正**（三条，均不改变上面的语义）：
+> 1. 自引用确实没有出现：`MemCursorOwned` 不在自己身上缓冲借用 arena 的 `Entry`，
+>    而是每行把 user key 拷进复用缓冲，值字节只在 `take_into` 时从 arena **直接**
+>    拷进 `RowBuf`（不经中转）。但"持 `Arc` 且不借用 `&SkipList`"这一点仍然需要
+>    `OwnedSkipIter` 保存**已发布节点的裸指针**并沿第 0 层前进 —— 与既有 `SkipIter`
+>    完全同一套 unsafe 依据（节点只增不删、`Acquire` 可见性），不是新的自引用技巧。
+>    `MemTable.list` 随之改为 `Arc<SkipList>`（`insert` 本就吃 `&self`、走内部可变性，
+>    写路径零改动）。
+> 2. `Snapshot::iter` 在本实现的落地名字是 `DB::stream_iter` / `ReadHandle::stream_iter`：
+>    快照类型是 `ScanSnapshot`，它不带 vLog 句柄，解值仍需 `ReadHandle`。
+> 3. 每行一次**极短读锁**（只为读 vLog 与判 TTL，持锁时长与单行同量级），批间不持锁；
+>    因此 `StreamIter` 可独立于 `DB` 存活，且长区间迭代不阻塞写。
+
 ## 8. 分期与 DoD
 
 | 阶段 | 内容 | DoD |
@@ -561,3 +574,4 @@ manifest `version` 的编号（1/2/3）与"只增不复用"规则已登记为 **
 | 2026-12-19 | v2.1 | F1 落地：①§4.2 delta 改 **zigzag varint**（seqno 与 key 顺序无关，非负 delta 会下溢）；②块头存在性由 trailer `block_type` bit7 自描述，一个解析器吃 v1/v2；③v1 文件读侧虚拟 seqno = `meta.seqno_range.max`；④`verify` 增 "SST seqno 区间自洽" 检查；⑤`ebony-migrate --to-v2` + `Options::allow_v1_files_in_v2_dir`（默认 true，关掉则在打开阶段拒绝 v1 文件）；⑥DD-128/129 落库，DD-130~132 待 F2/F3 |
 | 2026-12-19 | v2.2 | F2 落地：①§5.3 定稿为**两个下界**（`reclaim_floor` 只增管报错 / `retention_floor` 管留版本，无读者时后者 = `seqno+1`）与 **compaction 锚点规则**（最新 + `seqno>=floor` + 一条锚点，删除 `num_versions_to_keep`）；②vLog GC 拆 `RefRole::{Dead,Movable,Pinned}`，只有全局最新版本的 ref 可搬移、`Pinned` 段整段跳过（搬老版本 = 复活老值）；③`watch` 补齐先订阅再扫、批 value=None、按 `up_to_seqno` 去重，`since` 太旧报 `SEQNO_TOO_OLD=16`（14 给 `SNAPSHOT_TOO_OLD`，15 留给 F3 `CLOSED`）；④C ABI 只增：`ebony_snapshot_new_at/_seqno`、`ebony_watch_new/poll/free`；⑤DD-130/131 落库，DD-132 待 F3 |
 | 2026-12-19 | v2.3 | F3 落地（G1）：①新增 `ebony/src/commit.rs`（`CommitState` / `SyncTarget{seqno,offset,log_number,file}` / `CommitHandle`），锁序新增 **L11 `wal-sync-mu`**（只做 leader 选举与 drain，fsync **不持它**）与 **L12 `wal-sync-mark`**；②同步写的 fsync 从 `write_inner` 挪到 `DB::write_staged_mode` 的第 3 步（`db-write-mu` 与 `db-core` 都已释放），vLog 段 fsync 保持就地（**范围说明：只有 WAL fsync 参与组提交**）；③轮转/checkpoint 经 `Core::rebind_wal_sync` 排空（等 leader 结束 → 换新标记 → 推进水位；`flush_sync=false` 只换标记不推进，避免"未落盘却说持久"）；④关闭时 `wait()` 返回 `CLOSED=15` 且**优先于**水位判断；⑤C 侧 `ebony_write_async` / `ebony_wait_durable` / `ebony_durable_seqno`，量测：8 线程 × 1000 批 → 2063 次 fsync（< 8000 门槛） |
+| 2026-12-19 | v2.4 | F4 落地（流式迭代器）：①`MemTable.list` 改 `Arc<SkipList>` + 新增 `OwnedSkipIter`（持 `Arc`、保存已发布节点裸指针，与 `SkipIter` 同一套 unsafe 依据），`MergingIter` 加 `Cursor::MemOwned` 与 `add_owned_mem`；②`MemCursorOwned` 每行只拷 user key，值字节在 `take_into` 时直接从 arena 拷进 `RowBuf` —— **没有自引用**（§7 落地修正）；③API 为 `DB::stream_iter` / `ReadHandle::stream_iter` + `StreamIter::next() -> Result<Option<EntryRef<'_>>, Error>`，每行一次极短读锁（vLog/TTL），批间不持锁，语义与 `scan_range` 同口径（快照隔离、TTL 过期丢弃、墓碑不返回）；④**准入量测**（200k 行、100B、6 个 L7 文件）：`ScanCursor` 每批重定位 ≈14.7µs（batch=1）/27µs（batch≥64），每行成本 batch=1 14.9µs、batch=16 1.15µs vs 大批 0.22µs；`StreamIter` **170.6ns/行**，相对 batch=16 **6.7×**、batch=1 **87×**（门槛 1.5×，达标）；⑤内存与区间无关：整库 200k 行与 1/10 子区间迭代的 RSS 增量均为 **0KB**；⑥证据：`ebony/tests/stream_iter.rs`（3 个用例，含 TTL/墓碑/子区间/快照隔离对比 `scan_range`）、`ebony/examples/measure_stream_iter.rs` |

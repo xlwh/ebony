@@ -18,14 +18,19 @@ pub mod arena;
 pub mod skiplist;
 
 pub use arena::Arena;
-pub use skiplist::{Entry, MemError, MemPayload, SkipIter, SkipIterRev, SkipList, MAX_HEIGHT};
+pub use skiplist::{
+    Entry, MemError, MemPayload, OwnedSkipIter, SkipIter, SkipIterRev, SkipList, MAX_HEIGHT,
+};
 
 use crate::types::internal_key::{append_into, user_key_of, ValueKind};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 /// 单个 memtable。
 pub struct MemTable {
-    list: SkipList,
+    /// 用 `Arc` 持有：`StreamIter` 的自有迭代器需要在不借用 `&MemTable` 的前提下
+    /// 保证节点内存存活（`MemTable` 只增不删，写路径经 `insert(&self)` 走内部可变性）。
+    list: Arc<SkipList>,
     /// 本 memtable 对应的 WAL 文件号（M5）。
     log_number: u64,
     /// 已写入的最大 seqno（原子：读侧统计用）。
@@ -53,7 +58,7 @@ impl MemTable {
     /// 带分配上限的构造（**故障演练用**）：超过上限后写入返回 `MemError::AllocFailed`。
     pub fn with_alloc_limit(log_number: u64, limit: Option<usize>) -> Self {
         MemTable {
-            list: SkipList::with_seed_and_limit(0x9E37_79B9_7F4A_7C15, limit),
+            list: Arc::new(SkipList::with_seed_and_limit(0x9E37_79B9_7F4A_7C15, limit)),
             log_number,
             max_seqno: AtomicU64::new(0),
             count: AtomicU64::new(0),
@@ -62,7 +67,7 @@ impl MemTable {
 
     pub fn with_seed(log_number: u64, seed: u64) -> Self {
         MemTable {
-            list: SkipList::with_seed(seed),
+            list: Arc::new(SkipList::with_seed(seed)),
             log_number,
             max_seqno: AtomicU64::new(0),
             count: AtomicU64::new(0),
@@ -185,6 +190,20 @@ impl MemTable {
     pub fn iter_from(&self, user_key: &[u8]) -> SkipIter<'_> {
         let probe = crate::types::internal_key::lookup_key(user_key);
         self.list.iter_from(&probe)
+    }
+
+    /// **自有**正向迭代器（F4）：从 `user_key` 起，持 `Arc` 不借用 `self`。
+    ///
+    /// `lo = None` 表示从最小 key 开始。`StreamIter` 用它作为 memtable 来源。
+    pub fn owned_iter(&self, lo: Option<&[u8]>) -> OwnedSkipIter {
+        let list = Arc::clone(&self.list);
+        match lo {
+            None => OwnedSkipIter::new(list),
+            Some(k) => {
+                let probe = crate::types::internal_key::lookup_key(k);
+                OwnedSkipIter::from_internal_key(list, &probe)
+            }
+        }
     }
 
     /// 反向迭代：从 `< user_key` 的最后一条开始递减（M3）。

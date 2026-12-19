@@ -48,8 +48,8 @@ pub use backup::{BackupReport, RestoreReport};
 pub use commit::CommitHandle;
 pub use db::{now_unix_ms, Clock, RESERVED_KEY_BYTES};
 pub use db::{
-    DbStats, DropOutcome, Error, ErrorCode, Options, ScanCursor, ScanSnapshot, WriteBatch, WriteOp,
-    DB,
+    DbStats, DropOutcome, EntryRef, Error, ErrorCode, Options, ScanCursor, ScanSnapshot,
+    StreamIter, WriteBatch, WriteOp, DB,
 };
 pub use namespace::Namespace;
 pub use watch::{Change, ChangeBatch, ChangeKind, Subscription, Watcher};

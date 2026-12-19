@@ -21,7 +21,7 @@
 //! SST 游标一次只驻留**一个 block**（≤ `block_bytes`），memtable 游标是跳表引用。
 //! 因此归并的内存占用与"总数据量"无关，只与"来源数 × 单块大小"有关。
 
-use crate::lsm::memtable::{Entry, SkipIter, SkipIterRev};
+use crate::lsm::memtable::{Entry, OwnedSkipIter, SkipIter, SkipIterRev};
 use crate::lsm::sst::reader::RawBlock;
 use crate::lsm::sst::{SstError, SstReader, SstValue};
 use crate::types::sst_block::{decode_entry_impl, locate_in_table, Block, COMPRESSION_NONE};
@@ -158,6 +158,99 @@ impl<'a, I: Iterator<Item = Entry<'a>>> MemCursor<'a, I> {
                 }
             }
         }
+    }
+}
+
+/// **自有** memtable 游标（F4）：持 [`OwnedSkipIter`]，不借用 `&MemTable`。
+///
+/// 与 [`MemCursor`] 的差别只有一处：它不能把借用跳表内存的 [`Entry`] 缓冲在自己
+/// 里面（那会变成自引用），因此**当前条目的 user key 拷进复用缓冲**，SEQNO 与
+/// `value_ref` 只记值；值字节仍在 `take_into` 时才从 arena 拷一次（不额外中转）。
+///
+/// 代价是每条一次 key 拷贝（user key 通常 <32B），换来整个迭代器可以与 `DB`
+/// 无关地长期存活 —— 这正是 `StreamIter` 不重新定位的前提。
+struct MemCursorOwned {
+    it: OwnedSkipIter,
+    /// 当前条目是否已装进下面的字段。
+    ready: bool,
+    /// 当前条目的 user key（复用缓冲）。
+    key: Vec<u8>,
+    seqno: u64,
+    value_ref: ValueRef,
+}
+
+impl MemCursorOwned {
+    fn new(it: OwnedSkipIter) -> Self {
+        let mut c = MemCursorOwned {
+            it,
+            ready: false,
+            key: Vec::new(),
+            seqno: 0,
+            value_ref: ValueRef::TOMBSTONE,
+        };
+        c.reload();
+        c
+    }
+
+    /// 把迭代器当前条目装进字段（只复制 key）。
+    fn reload(&mut self) {
+        match self.it.peek() {
+            Some(e) => {
+                self.key.clear();
+                self.key.extend_from_slice(e.user_key());
+                self.seqno = e.seqno();
+                self.value_ref = e.value_ref;
+                self.ready = true;
+            }
+            None => self.ready = false,
+        }
+    }
+
+    fn peek_key(&mut self) -> Option<&[u8]> {
+        if self.ready {
+            Some(self.key.as_slice())
+        } else {
+            None
+        }
+    }
+
+    fn peek_seqno(&mut self) -> u64 {
+        if self.ready {
+            self.seqno
+        } else {
+            0
+        }
+    }
+
+    /// 吐掉当前条目；`mode` 决定值复制到什么程度（语义同 [`MemCursor::take_into`]）。
+    fn take_into(&mut self, out: &mut RowBuf, mode: Take) {
+        if mode != Take::Skip {
+            out.value_ref = Some(self.value_ref);
+            out.value.clear();
+            out.has_value = false;
+            out.expires_at = None;
+            // peek 借用立刻用完：只把需要的字节拷进 `out`。
+            if let Some(e) = self.it.peek() {
+                if let Some(v) = e.inline {
+                    match mode {
+                        Take::Skip => unreachable!("上面已返回"),
+                        Take::Full => {
+                            out.value.extend_from_slice(v);
+                            out.has_value = true;
+                        }
+                        Take::KeyOnly => {
+                            if self.value_ref.is_expire() {
+                                let n = v.len().min(EXPIRY_PREFIX);
+                                out.value.extend_from_slice(&v[..n]);
+                                out.expires_at = expiry_prefix(v);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.it.advance();
+        self.reload();
     }
 }
 
@@ -557,6 +650,8 @@ impl SstCursorRev {
 enum Cursor<'a> {
     Mem(MemCursor<'a, SkipIter<'a>>),
     MemRev(MemCursor<'a, SkipIterRev<'a>>),
+    /// 自有 memtable 游标（F4）：不借用跳表，可与迭代器同寿。
+    MemOwned(MemCursorOwned),
     Sst(SstCursor),
     SstRev(SstCursorRev),
 }
@@ -566,6 +661,7 @@ impl Cursor<'_> {
         match self {
             Cursor::Mem(c) => Ok(c.peek_key()),
             Cursor::MemRev(c) => Ok(c.peek_key()),
+            Cursor::MemOwned(c) => Ok(c.peek_key()),
             Cursor::Sst(c) => c.peek_key(),
             Cursor::SstRev(c) => c.peek_key(),
         }
@@ -576,6 +672,7 @@ impl Cursor<'_> {
         match self {
             Cursor::Mem(c) => Ok(c.peek_seqno()),
             Cursor::MemRev(c) => Ok(c.peek_seqno()),
+            Cursor::MemOwned(c) => Ok(c.peek_seqno()),
             Cursor::Sst(c) => c.peek_seqno(),
             Cursor::SstRev(c) => c.peek_seqno(),
         }
@@ -588,6 +685,10 @@ impl Cursor<'_> {
                 Ok(())
             }
             Cursor::MemRev(c) => {
+                c.take_into(out, mode);
+                Ok(())
+            }
+            Cursor::MemOwned(c) => {
                 c.take_into(out, mode);
                 Ok(())
             }
@@ -657,9 +758,26 @@ impl<'a> MergingIter<'a> {
     /// 因此调用方必须按**新→旧**顺序依次调用本方法。
     pub fn add_mem(&mut self, it: SkipIter<'a>) {
         // memtable 存在时插在它后面，否则插到最前面（没有 mem 来源的场景）。
-        let at = usize::from(matches!(self.cursors.first(), Some(Cursor::Mem(_))));
+        let at = usize::from(matches!(
+            self.cursors.first(),
+            Some(Cursor::Mem(_) | Cursor::MemOwned(_))
+        ));
         self.cursors
             .insert(at, Cursor::Mem(MemCursor { it, peeked: None }));
+    }
+
+    /// 插入一个**自有** memtable 来源（F4 `StreamIter`）。
+    ///
+    /// 位置规则与 [`Self::add_mem`] 相同（mem 来源之后、L0 之前），调用顺序同样
+    /// 必须按**新→旧**。与 `add_mem` 的区别是迭代器持 `Arc`、不借用跳表，
+    /// 因此 `MergingIter` 可以不绑任何借用生命周期。
+    pub fn add_owned_mem(&mut self, it: OwnedSkipIter) {
+        let at = usize::from(matches!(
+            self.cursors.first(),
+            Some(Cursor::Mem(_) | Cursor::MemOwned(_))
+        ));
+        self.cursors
+            .insert(at, Cursor::MemOwned(MemCursorOwned::new(it)));
     }
 
     /// 把所有 **SST** 游标定位到第一条 `key >= target`（DD-076）。

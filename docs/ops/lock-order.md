@@ -29,6 +29,10 @@ worker 与手动维护（`compact_range` / `drop_range` / `drop_prefix` / `backu
 `ebony/tests/concurrency.rs::long_scan_does_not_block_point_reads` 就是这条的守卫
 —— 把 `DB::r()` 改成也取写锁，该用例立刻失败（已验证过）。
 
+流式迭代器（F4 `StreamIter`）同样只碰 `core` 读锁：`next()` 每行取一次读锁
+（只为读 vLog 与判 TTL，持锁时长与单行同量级），行与行之间不持锁、也不嵌套
+其它锁 —— 归并器本身在锁外前进，因此长区间迭代不阻塞写，**不需要新增锁层**。
+
 写锁是**短临界区**（写入 12.8µs 级，见 `docs/bench/2026-12-09-rocksdb-comparison.md`）。
 `Core` 内部还有若干**局部锁**（缓存、限速器、缓冲池），都只包住一次容器访问。
 
