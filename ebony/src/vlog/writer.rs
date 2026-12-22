@@ -192,7 +192,9 @@ struct DeltaBase {
 /// delta 生效所需的最小公共前缀长度（太短省不下字节）。
 const DELTA_MIN_PREFIX: usize = 32;
 /// delta 基值缓存：最多缓存多少个 key 的上一版普通值（FIFO 淘汰）。
-const DELTA_MAX_KEYS: usize = 128;
+const DELTA_MAX_KEYS: usize = 1024;
+/// delta 基值缓存：全部基值副本的总内存预算（超过就先淘汰最旧 key）。
+const DELTA_MAX_TOTAL_BASE: usize = 4 * 1024 * 1024;
 /// delta 基值缓存：单个基值最大字节数（更大的值不缓存，避免内存膨胀）。
 const DELTA_MAX_BASE: usize = 64 * 1024;
 
@@ -323,6 +325,8 @@ pub struct VlogWriter {
     delta_bases: HashMap<Vec<u8>, DeltaBase>,
     /// 基值表的 FIFO 淘汰队列（按插入顺序）。
     delta_fifo: VecDeque<Vec<u8>>,
+    /// 基值缓存当前的副本字节总数（配合 [`DELTA_MAX_TOTAL_BASE`] 淘汰）。
+    delta_base_bytes: usize,
     /// 冷搬迁上下文中禁止建 delta 依赖（`append_cold` 期间为 true）。
     suppress_delta: bool,
     /// 去重索引：值/块指纹 → 目标位置 + 最近访问序号，**跨段存活**。
@@ -432,6 +436,7 @@ impl VlogWriter {
             delta: VlogDelta::default(),
             delta_bases: HashMap::new(),
             delta_fifo: VecDeque::new(),
+            delta_base_bytes: 0,
             suppress_delta: false,
             dedup_index: HashMap::new(),
             dedup_tick: 0,
@@ -592,6 +597,7 @@ impl VlogWriter {
         self.dedup_index.retain(|_, s| s.seg != seg_id);
         // delta 基值落在该段上的候选一并失效（基值会被搬走/删除，旧偏移会悬空）。
         self.delta_bases.retain(|_, b| b.seg != seg_id);
+        self.delta_base_bytes = self.delta_bases.values().map(|b| b.value.len()).sum();
     }
 
     /// 设置去重索引条目上限（P1-④：达到上限按 LRU 淘汰，默认 [`DEDUP_MAX_ENTRIES`]）。
@@ -1111,15 +1117,22 @@ impl VlogWriter {
             off: r.offset() as u32,
             value: value.to_vec(),
         };
-        if self.delta_bases.insert(key.to_vec(), base).is_none() {
+        self.delta_base_bytes += base.value.len();
+        if let Some(old) = self.delta_bases.insert(key.to_vec(), base) {
+            self.delta_base_bytes -= old.value.len();
+        } else {
             self.delta_fifo.push_back(key.to_vec());
         }
-        while self.delta_bases.len() > DELTA_MAX_KEYS {
+        while self.delta_bases.len() > DELTA_MAX_KEYS
+            || self.delta_base_bytes > DELTA_MAX_TOTAL_BASE
+        {
             let Some(old) = self.delta_fifo.pop_front() else {
                 break;
             };
             // 队列是 FIFO 的惰性删除：已失效（被 forget_segment 摘掉）的项直接跳过。
-            self.delta_bases.remove(&old);
+            if let Some(b) = self.delta_bases.remove(&old) {
+                self.delta_base_bytes -= b.value.len();
+            }
         }
     }
 

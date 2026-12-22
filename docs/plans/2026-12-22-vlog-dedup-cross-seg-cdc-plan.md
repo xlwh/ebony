@@ -236,8 +236,8 @@ GC（`gc_once`）三处配合：
 ### 7.6 P2-② 前缀增量编码（delta）
 
 - **写入**：仅热写普通路径（`append_plain`，非 `suppress_delta`）且 `len >= vlog_delta_min_len`；
-  writer 维护有界 FIFO 基值缓存 `delta_bases`（按 key 记 `(seg, off, value)`，最多 128 个 key、
-  单基值 ≤64 KB）；公共前缀 ≥ 32 B 且 `suffix_len + 16 < value.len()` 且 entry 不超段时写 delta，
+  writer 维护有界 FIFO 基值缓存 `delta_bases`（按 key 记 `(seg, off, value)`，最多 1024 个 key、
+  总副本 ≤4 MB、单基值 ≤64 KB）；公共前缀 ≥ 32 B 且 `suffix_len + 16 < value.len()` 且 entry 不超段时写 delta，
   否则写普通条目；写成功后 `note_ref_from(源段, 基值段)` 建跨段 pin，并把原文登记为新的基值
   （同一 key 的后续版本都相对最新普通基值编码，不产生链式依赖）；
 - **值的基值约束**：基值必须是未压缩、非 `VLOG_META_READER_MASK` 的普通条目；同段要求
