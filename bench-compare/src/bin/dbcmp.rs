@@ -38,6 +38,9 @@ enum ValuePattern {
     Mixed,
     /// CDC 口径：每条值 = 各不相同的随机开头 + 固定主体（局部相同）。
     Shared,
+    /// delta 口径（P2-②）：每条值仅末尾 8 B 为自增版本号，其余字节跨版本固定，
+    /// 模拟"记录主体不变、只重写尾部版本号/时间戳"的版本化值负载。
+    Versioned,
 }
 
 impl ValuePattern {
@@ -47,6 +50,7 @@ impl ValuePattern {
             "random" => Some(Self::Random),
             "mixed" => Some(Self::Mixed),
             "shared" => Some(Self::Shared),
+            "versioned" => Some(Self::Versioned),
             _ => None,
         }
     }
@@ -56,6 +60,7 @@ impl ValuePattern {
             Self::Random => "random",
             Self::Mixed => "mixed",
             Self::Shared => "shared",
+            Self::Versioned => "versioned",
         }
     }
 }
@@ -194,7 +199,7 @@ fn parse_args() -> Args {
                 match ValuePattern::parse(&raw) {
                     Some(p) => a.value_pattern = p,
                     None => {
-                        eprintln!("--value_pattern 只接受 z|random|mixed，得到 {raw}");
+                        eprintln!("--value_pattern 只接受 z|random|mixed|shared|versioned，得到 {raw}");
                         std::process::exit(2);
                     }
                 }
@@ -305,6 +310,8 @@ struct ValueGen {
     pos: usize,
     /// `shared` 口径：每调用一次把前 8 字节改写成自增序号，保证每条值互不相同。
     shared: bool,
+    /// `versioned` 口径：每调用一次把**末尾** 8 字节改写成自增版本号。
+    versioned: bool,
     seq: u64,
 }
 
@@ -312,6 +319,7 @@ impl ValueGen {
     fn new(pattern: ValuePattern, vsize: usize) -> Self {
         let vsize = vsize.max(1);
         let mut shared = false;
+        let mut versioned = false;
         let buf = match pattern {
             ValuePattern::Z => vec![0x5Au8; vsize],
             // 64 块轮转：单条完全随机（压缩比 = 1.0）；跨条重复只为省内存，
@@ -352,8 +360,18 @@ impl ValueGen {
                 }
                 buf
             }
+            ValuePattern::Versioned => {
+                versioned = true;
+                let mut r = RocksRandom::new(0x1357_9BDF);
+                let mut b = vec![0u8; vsize];
+                for x in b.iter_mut() {
+                    *x = r.uniform(256) as u8;
+                }
+                // 末尾 8 字节在 `next_value` 里改写成自增版本号，前缀跨版本固定。
+                b
+            }
         };
-        Self { buf, vsize, pos: 0, shared, seq: 0 }
+        Self { buf, vsize, pos: 0, shared, versioned, seq: 0 }
     }
 
     fn next_value(&mut self) -> &[u8] {
@@ -361,6 +379,14 @@ impl ValueGen {
             let bytes = self.seq.to_le_bytes();
             let n = self.buf.len().min(8);
             self.buf[..n].copy_from_slice(&bytes[..n]);
+            self.seq = self.seq.wrapping_add(1);
+            return &self.buf[..self.vsize];
+        }
+        if self.versioned {
+            let bytes = self.seq.to_le_bytes();
+            let n = self.buf.len().min(8);
+            let start = self.buf.len() - n;
+            self.buf[start..].copy_from_slice(&bytes[..n]);
             self.seq = self.seq.wrapping_add(1);
             return &self.buf[..self.vsize];
         }
@@ -447,6 +473,12 @@ fn report_vlog_stats(db: &DB) {
             st.vlog_cdc_chunks,
             st.vlog_cdc_chunk_refs,
             st.vlog_cdc_saved_bytes
+        );
+    }
+    if st.vlog_delta_values > 0 {
+        eprintln!(
+            "# vlog_delta values {} saved_bytes {}",
+            st.vlog_delta_values, st.vlog_delta_saved_bytes
         );
     }
     if st.vlog_compressed_bytes == 0 {
