@@ -338,6 +338,36 @@ pub fn validate(o: &Options) -> Result<(), OptionsError> {
             ),
         });
     }
+    // 18（P1-② / P2-①）：冷段写入优化选项
+    if o.vlog_cold_compression > 1 {
+        return Err(OptionsError::Invalid {
+            field: "vlog_cold_compression",
+            reason: format!("只支持 0（关）/ 1（开），当前 {}", o.vlog_cold_compression),
+        });
+    }
+    if o.vlog_cdc_cold_only > 1 {
+        return Err(OptionsError::Invalid {
+            field: "vlog_cdc_cold_only",
+            reason: format!("只支持 0（关）/ 1（开），当前 {}", o.vlog_cdc_cold_only),
+        });
+    }
+    if o.vlog_cdc_compress > 1 {
+        return Err(OptionsError::Invalid {
+            field: "vlog_cdc_compress",
+            reason: format!("只支持 0（关）/ 1（开），当前 {}", o.vlog_cdc_compress),
+        });
+    }
+    if !cfg!(feature = "zstd") && (o.vlog_cold_compression != 0 || o.vlog_cdc_compress != 0) {
+        return Err(OptionsError::Invalid {
+            field: if o.vlog_cold_compression != 0 {
+                "vlog_cold_compression"
+            } else {
+                "vlog_cdc_compress"
+            },
+            reason: "本二进制未启用 `zstd` 特性，无法压缩 vLog；请设为 0 或换用带 `zstd` 的构建"
+                .to_string(),
+        });
+    }
     Ok(())
 }
 
@@ -464,6 +494,24 @@ impl OptionsBuilder {
     /// CDC 目标平均块长（默认 2048，范围 [256, 64KB]）。
     pub fn vlog_cdc_chunk(mut self, v: u32) -> Self {
         self.opts.vlog_cdc_chunk = v;
+        self
+    }
+
+    /// 冷段压缩（P2-①）：仅 GC 搬迁冷段时 zstd（0 = 关，1 = 开）。
+    pub fn vlog_cold_compression(mut self, v: u8) -> Self {
+        self.opts.vlog_cold_compression = v;
+        self
+    }
+
+    /// CDC 仅对冷数据（GC 搬迁）启用（P1-②，0 = 关，1 = 开）。
+    pub fn vlog_cdc_cold_only(mut self, v: u8) -> Self {
+        self.opts.vlog_cdc_cold_only = v;
+        self
+    }
+
+    /// CDC 块同时 zstd 压缩（P1-②，0 = 关，1 = 开）。
+    pub fn vlog_cdc_compress(mut self, v: u8) -> Self {
+        self.opts.vlog_cdc_compress = v;
         self
     }
 

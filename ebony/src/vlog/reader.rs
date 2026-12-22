@@ -307,6 +307,14 @@ impl VlogReader {
             )));
         }
         if p.is_block() {
+            if p.is_compressed() {
+                let mut buf = Vec::new();
+                if let Err(e) = decode_value_into(&p, &mut buf) {
+                    self.note_decode_err(&e);
+                    return Err(e.into());
+                }
+                return Ok(buf);
+            }
             return Ok(p.value.to_vec());
         }
         let mut buf = Vec::new();

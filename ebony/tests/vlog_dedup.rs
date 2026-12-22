@@ -677,4 +677,202 @@ fn cdc_option_is_validated() {
     let mut o = cdc_opts(d.path());
     o.vlog_cdc_min_len = 32;
     assert!(DB::open(o).is_err(), "vlog_cdc_min_len 下限 64");
+
+    for field in ["vlog_cold_compression", "vlog_cdc_cold_only", "vlog_cdc_compress"] {
+        let d = TempDir::new(&format!("cold_validate_{field}"));
+        let mut o = cdc_opts(d.path());
+        match field {
+            "vlog_cold_compression" => o.vlog_cold_compression = 2,
+            "vlog_cdc_cold_only" => o.vlog_cdc_cold_only = 2,
+            _ => o.vlog_cdc_compress = 2,
+        }
+        assert!(DB::open(o).is_err(), "{field} 只接受 0/1");
+    }
+}
+
+/// P2-①：冷段压缩只在 GC 搬迁时生效，热写路径不压。
+#[test]
+fn cold_compression_applies_on_gc_migration() {
+    let d = TempDir::new("cold_compress");
+    let mut o = dedup_opts(d.path());
+    o.vlog_dedup = 0;
+    o.vlog_compression = 0;
+    o.vlog_compression_min_len = 256;
+    o.vlog_cold_compression = 1;
+    o.vlog_segment_bytes = 256 * 1024;
+    o.target_file_bytes = 4 * 1024;
+    let db = DB::open(o.clone()).unwrap();
+
+    // 8 条高可压缩的存活值（16KB × 8）放进同一段，再塞满会被覆盖的垃圾。
+    let comp = vec![b'a'; 16 * 1024];
+    for i in 0..8u64 {
+        db.put(format!("keep{i:04}").as_bytes(), &comp).unwrap();
+    }
+    let junk = 24u64;
+    for i in 0..junk {
+        db.put(format!("junk{i:04}").as_bytes(), &random_value(700 + i, 8 * 1024))
+            .unwrap();
+    }
+    db.flush().unwrap();
+    let hot_written = db.metrics().vlog_write_bytes;
+    assert!(
+        hot_written >= 8 * 16 * 1024,
+        "热写路径不应压缩：物理写入 {hot_written}"
+    );
+
+    // 覆盖垃圾 key，让含 keep 的旧段成为高垃圾率候选。
+    for i in 0..junk {
+        db.put(format!("junk{i:04}").as_bytes(), &random_value(900 + i, 8 * 1024))
+            .unwrap();
+    }
+    db.flush().unwrap();
+
+    let mut ran = 0;
+    let mut moved_entries = 0u64;
+    let mut moved_bytes = 0u64;
+    while let Some(out) = db.gc_once().unwrap() {
+        ran += 1;
+        moved_entries += out.moved_entries;
+        moved_bytes += out.moved_bytes;
+        if ran > 100 {
+            break;
+        }
+    }
+    assert!(ran > 0, "应能选到垃圾段");
+    assert!(moved_entries >= 8, "存活条目应被搬迁：{moved_entries}");
+    let _ = moved_bytes; // GcOutcome 记的是逻辑搬移字节，不是物理大小
+    // 物理校验：.vlog 文件总量应远小于未压缩时的 8×16KB 存活值。
+    // 压缩后存活 keep ≈ 几 KB；两轮垃圾（最新版本 24×8KB）≈192KB。
+    let mut seg_bytes = 0u64;
+    for ent in std::fs::read_dir(d.path()).unwrap() {
+        let ent = ent.unwrap();
+        if ent.file_name().to_string_lossy().ends_with(".vlog") {
+            seg_bytes += ent.metadata().unwrap().len();
+        }
+    }
+    assert!(
+        seg_bytes < 250 * 1024,
+        "冷段搬迁应压缩存活值：.vlog 总大小 {seg_bytes}（未压缩应 ≥ 320KB）"
+    );
+
+    for i in 0..8u64 {
+        assert_eq!(
+            db.get(format!("keep{i:04}").as_bytes()).unwrap().as_deref(),
+            Some(comp.as_slice()),
+            "GC 后 keep{i:04} 读错"
+        );
+    }
+    drop(db);
+    let db = DB::open(o).unwrap();
+    for i in 0..8u64 {
+        assert_eq!(
+            db.get(format!("keep{i:04}").as_bytes()).unwrap().as_deref(),
+            Some(comp.as_slice()),
+            "GC + 重开后 keep{i:04} 读错"
+        );
+    }
+}
+
+/// P1-②：`vlog_cdc_cold_only` 让热写路径不切块，只在 GC 搬迁时切块去重。
+#[test]
+fn cdc_cold_only_skips_hot_writes() {
+    let d = TempDir::new("cdc_cold_only");
+    let mut o = cdc_opts(d.path());
+    o.vlog_cdc_cold_only = 1;
+    o.vlog_segment_bytes = 128 * 1024;
+    o.target_file_bytes = 4 * 1024;
+    let db = DB::open(o.clone()).unwrap();
+
+    let body = random_value(6543, 4096);
+    let n = 12u64;
+    for i in 0..n {
+        let val = prefixed_value(&random_value(40_000 + i, 200), &body);
+        db.put(format!("k{i:04}").as_bytes(), &val).unwrap();
+    }
+    db.flush().unwrap();
+    assert_eq!(
+        db.stats().vlog_cdc_values,
+        0,
+        "冷段模式下热写路径不应分块"
+    );
+
+    // 覆盖出垃圾，GC 搬迁时对存活大值切块。
+    for i in 0..n {
+        db.put(format!("junk{i:04}").as_bytes(), &random_value(60_000 + i, 6 * 1024))
+            .unwrap();
+    }
+    db.flush().unwrap();
+    for i in 0..n {
+        db.put(format!("junk{i:04}").as_bytes(), &random_value(70_000 + i, 6 * 1024))
+            .unwrap();
+    }
+    db.flush().unwrap();
+
+    let mut ran = 0;
+    while let Some(_out) = db.gc_once().unwrap() {
+        ran += 1;
+        if ran > 100 {
+            break;
+        }
+    }
+    assert!(ran > 0, "应能选到垃圾段");
+    assert!(
+        db.stats().vlog_cdc_values > 0,
+        "GC 搬迁冷段时应启用分块：{}",
+        db.stats().vlog_cdc_values
+    );
+    for i in 0..n {
+        let expect = prefixed_value(&random_value(40_000 + i, 200), &body);
+        assert_eq!(
+            db.get(format!("k{i:04}").as_bytes()).unwrap().as_deref(),
+            Some(expect.as_slice()),
+            "GC 后 k{i:04} 读错"
+        );
+    }
+    drop(db);
+    let db = DB::open(o).unwrap();
+    for i in 0..n {
+        let expect = prefixed_value(&random_value(40_000 + i, 200), &body);
+        assert_eq!(
+            db.get(format!("k{i:04}").as_bytes()).unwrap().as_deref(),
+            Some(expect.as_slice()),
+            "GC + 重开后 k{i:04} 读错"
+        );
+    }
+}
+
+/// P1-②：CDC 块压缩与分块叠放，读路径能正确解压块。
+#[test]
+fn cdc_block_compression_roundtrip() {
+    let d = TempDir::new("cdc_block_zstd");
+    let mut o = cdc_opts(d.path());
+    o.vlog_cdc_compress = 1;
+    o.vlog_compression_level = 1;
+    let db = DB::open(o.clone()).unwrap();
+    // 可压缩主体：同一份大 body，不同前缀 ⇒ 多个块复用。
+    let body = vec![b'z'; 8192];
+    for i in 0..8u64 {
+        let val = prefixed_value(&random_value(50_000 + i, 200), &body);
+        db.put(format!("b{i:04}").as_bytes(), &val).unwrap();
+    }
+    db.flush().unwrap();
+    assert!(db.stats().vlog_cdc_values > 0, "应走分块路径");
+    for i in 0..8u64 {
+        let val = prefixed_value(&random_value(50_000 + i, 200), &body);
+        assert_eq!(
+            db.get(format!("b{i:04}").as_bytes()).unwrap().as_deref(),
+            Some(val.as_slice()),
+            "压缩块回读错 b{i:04}"
+        );
+    }
+    drop(db);
+    let db = DB::open(o).unwrap();
+    for i in 0..8u64 {
+        let val = prefixed_value(&random_value(50_000 + i, 200), &body);
+        assert_eq!(
+            db.get(format!("b{i:04}").as_bytes()).unwrap().as_deref(),
+            Some(val.as_slice()),
+            "重开后压缩块读错 b{i:04}"
+        );
+    }
 }

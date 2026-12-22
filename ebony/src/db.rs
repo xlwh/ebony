@@ -469,6 +469,18 @@ pub struct Options {
     pub vlog_cdc_min_len: u32,
     /// CDC 目标平均块长（字节，默认 2048；实际块长落在 `[avg/4, avg*4]`）。
     pub vlog_cdc_chunk: u32,
+    /// vLog **冷段压缩**（P2-①）：0 = 关（默认），1 = 开。
+    ///
+    /// 只在 GC 搬迁冷段时对未压缩条目启用 zstd（复用 `vlog_compression_level`
+    /// 与 `vlog_compression_min_len`），热写路径不付压缩成本；保留空间收益
+    /// 而消除写路径的压缩代价。
+    pub vlog_cold_compression: u8,
+    /// CDC 仅对冷数据（GC 搬迁）启用（P1-②）：0 = 关（默认，热路径也切块），
+    /// 1 = 热写路径不切块，只在 GC 搬迁冷段时切块去重，降低写放大。
+    pub vlog_cdc_cold_only: u8,
+    /// CDC 块同时启用 zstd 压缩（P1-②：分块与压缩可叠放）：0 = 关（默认），1 = 开。
+    /// 块按 `vlog_compression_level` 压缩，压不动回退原样块。
+    pub vlog_cdc_compress: u8,
     /// 自动 vLog GC（S5）：后台 worker 在**空闲窗口**里自己跑一轮 GC。
     ///
     /// 触发条件：开关打开 + 只读库除外 + 距最近一次写入 ≥
@@ -653,6 +665,9 @@ impl Options {
             vlog_cdc: 0,
             vlog_cdc_min_len: 1024,
             vlog_cdc_chunk: 2048,
+            vlog_cold_compression: 0,
+            vlog_cdc_cold_only: 0,
+            vlog_cdc_compress: 0,
             // 默认关：自动回收会改变磁盘状态，先给开关做 A/B（S5）。
             vlog_gc_auto: false,
             vlog_gc_idle_ms: 3000,
@@ -1522,6 +1537,16 @@ impl Core {
                 min_len: opts.vlog_cdc_min_len as usize,
                 avg_chunk: opts.vlog_cdc_chunk as usize,
             });
+            vlog_writer.set_cdc_cold_only(opts.vlog_cdc_cold_only != 0);
+            if opts.vlog_cdc_compress != 0 {
+                vlog_writer.set_cdc_block_compress(true, opts.vlog_compression_level);
+            }
+        }
+        if opts.vlog_cold_compression != 0 {
+            vlog_writer.set_cold_compression(
+                opts.vlog_compression_level,
+                opts.vlog_compression_min_len as usize,
+            );
         }
         let mut vlog_reader = VlogReader::new(Arc::clone(&io), &opts.dir);
         vlog_reader.set_verified_capacity(opts.vlog_verify_entries);
@@ -4458,9 +4483,9 @@ impl Core {
         for (key, payload) in batch {
             let r = match payload {
                 GcPayload::Raw(raw) => self.vlog_writer.append_raw(raw)?,
-                // 引用条目不能原样搬（目标偏移指向**旧段**），必须先解引用再重写；
-                // 若去重开着且目标已先搬进新段，重写时会自动再落成一条引用。
-                GcPayload::Value(v) => self.vlog_writer.append(key, v)?,
+                // 引用/冷数据条目不能原样搬（引用目标指向**旧段**，冷数据可能需压缩/
+                // 分块），走 `append_cold`：热路径不压不切块，冷搬迁按配置启用。
+                GcPayload::Value(v) => self.vlog_writer.append_cold(key, v)?,
             };
             new_refs.push((key.clone(), r));
         }
@@ -4711,8 +4736,38 @@ impl Core {
             }
             // P3：读**原始字节**而不是解压后的逻辑值，直接原样搬。
             let raw = self.vlog_reader.read_entry_bytes(seg_id, *off, *total)?;
+            // 冷数据优化（P2-① 冷段压缩 / P1-② 冷段 CDC）：未压缩、非引用/分块/块的
+            // 普通条目转走逻辑值路径，由 `append_cold` 决定是否压缩/切块；
+            // 已压缩条目仍原样搬运（不重压，保持 P3 的零重写收益）。
+            let cold_rewrite = {
+                use crate::types::vlog_entry::{
+                    VLOG_META_COMPRESSED, VLOG_META_DEDUP_MASK,
+                };
+                let meta = raw.get(4).copied().unwrap_or(0);
+                let vlen = if raw.len() >= 11 {
+                    u32::from_le_bytes([raw[7], raw[8], raw[9], raw[10]]) as usize
+                } else {
+                    0
+                };
+                let cold_cdc = self.opts.vlog_cdc != 0 && self.opts.vlog_cdc_cold_only != 0;
+                let cold_comp = self.opts.vlog_cold_compression != 0;
+                if (cold_cdc || cold_comp)
+                    && meta & (VLOG_META_COMPRESSED | VLOG_META_DEDUP_MASK) == 0
+                {
+                    let mut min_len = usize::MAX;
+                    if cold_comp {
+                        min_len = min_len.min(self.opts.vlog_compression_min_len as usize);
+                    }
+                    if cold_cdc {
+                        min_len = min_len.min(self.opts.vlog_cdc_min_len as usize);
+                    }
+                    vlen >= min_len
+                } else {
+                    false
+                }
+            };
             // 引用条目的字节里只有 8 字节 `[logical_len][target_off]`，原样搬会指错段。
-            let payload = if crate::types::vlog_entry::is_dedup_ref_raw(&raw) {
+            let payload = if crate::types::vlog_entry::is_dedup_ref_raw(&raw) || cold_rewrite {
                 let (_k, v) = self.vlog_reader.read_entry_raw(seg_id, *off, *total)?;
                 GcPayload::Value(v)
             } else {

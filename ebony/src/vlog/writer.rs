@@ -261,6 +261,17 @@ pub struct VlogWriter {
     dedup: VlogDedup,
     /// CDC 分块参数。
     cdc: VlogCdc,
+    /// 冷段压缩（P2-①）：仅 `append_cold`（GC 搬迁冷段）时启用，复用 level/min_len。
+    cold_compress: bool,
+    cold_level: i32,
+    cold_min_len: usize,
+    /// 当前处于冷搬迁上下文（`append_cold`）时为 true。
+    cold_ctx: bool,
+    /// CDC 仅对冷搬迁生效（P1-②）：热写路径跳过切块，降低写放大。
+    cdc_cold_only: bool,
+    /// CDC 块也做 zstd 压缩（P1-②：压缩与分块可叠放），压缩级别。
+    cdc_block_compress: bool,
+    cdc_block_level: i32,
     /// 去重索引：值/块指纹 → 目标位置 + 最近访问序号，**跨段存活**。
     ///
     /// 指向的段被 GC 释放时由 [`Self::release_seg_id`] 摘除；达到上限后按
@@ -352,6 +363,13 @@ impl VlogWriter {
             compression: VlogCompression::default(),
             dedup: VlogDedup::default(),
             cdc: VlogCdc::default(),
+            cold_compress: false,
+            cold_level: 1,
+            cold_min_len: 1024,
+            cold_ctx: false,
+            cdc_cold_only: false,
+            cdc_block_compress: false,
+            cdc_block_level: 1,
             dedup_index: HashMap::new(),
             dedup_tick: 0,
             dedup_lru: VecDeque::new(),
@@ -386,6 +404,24 @@ impl VlogWriter {
     /// 设置 CDC 分块参数（必须在第一次 `append` 之前调用）。
     pub fn set_cdc(&mut self, cfg: VlogCdc) {
         self.cdc = cfg;
+    }
+
+    /// 开启冷段压缩（P2-①）：只影响 [`Self::append_cold`]，热写路径不压。
+    pub fn set_cold_compression(&mut self, level: i32, min_len: usize) {
+        self.cold_compress = true;
+        self.cold_level = level;
+        self.cold_min_len = min_len;
+    }
+
+    /// CDC 仅在冷搬迁（GC）时启用（P1-②）：热写路径不切块。
+    pub fn set_cdc_cold_only(&mut self, v: bool) {
+        self.cdc_cold_only = v;
+    }
+
+    /// CDC 块同时启用 zstd 压缩（P1-②：分块与压缩叠放）。
+    pub fn set_cdc_block_compress(&mut self, enabled: bool, level: i32) {
+        self.cdc_block_compress = enabled;
+        self.cdc_block_level = level;
     }
 
     /// 写成引用的条目数。
@@ -639,7 +675,9 @@ impl VlogWriter {
     /// 每条一次 syscall，写吞吐被 pwrite 卡在 ~80K ops/s。
     pub fn append(&mut self, key: &[u8], value: &[u8]) -> Result<ValueRef, VlogError> {
         let dedup = self.dedup.enabled && value.len() >= self.dedup.min_len;
-        let cdc = self.cdc.enabled && value.len() >= self.cdc.min_len;
+        let cdc = self.cdc.enabled
+            && value.len() >= self.cdc.min_len
+            && (!self.cdc_cold_only || self.cold_ctx);
         if dedup {
             let fp = fingerprint(value);
             if let Some(r) = self.try_append_ref(fp, key, value)? {
@@ -744,8 +782,8 @@ impl VlogWriter {
                 hits += 1;
                 continue;
             }
-            // 新块：key 为空、meta=BLOCK，原样存（不再压缩）。
-            let r = self.append_zone(&[], chunk, VLOG_META_DEDUP_BLOCK, chunk.len())?;
+            // 新块：key 为空、meta=BLOCK；开启块压缩时 zstd（与压缩叠放）。
+            let r = self.append_block(chunk)?;
             self.remember_block(fp, &r);
             descs.push((chunk.len() as u32, r.seg_id(), r.offset() as u32));
         }
@@ -785,6 +823,97 @@ impl VlogWriter {
     /// 块是切片，整值是完整值，长度不同 ⇒ 指纹必然不同）。
     fn remember_block(&mut self, fp: u128, r: &ValueRef) {
         self.remember_value(fp, r);
+    }
+
+    /// 写一个 CDC 块：开启块压缩时先试 zstd，压不动按原样存。
+    fn append_block(&mut self, chunk: &[u8]) -> Result<ValueRef, VlogError> {
+        if self.cdc_block_compress {
+            #[cfg(feature = "zstd")]
+            {
+                let meta = VLOG_META_COMPRESSED
+                    | (VLOG_CODEC_ZSTD << VLOG_META_CODEC_SHIFT)
+                    | VLOG_META_DEDUP_BLOCK;
+                if let Some(r) = with_compressed_zone(chunk, self.cdc_block_level, |zone| {
+                    self.append_zone(&[], zone, meta, chunk.len())
+                }) {
+                    return r;
+                }
+            }
+        }
+        self.append_zone(&[], chunk, VLOG_META_DEDUP_BLOCK, chunk.len())
+    }
+
+    /// 冷搬迁追加（P2-① / P1-②）：GC 搬迁冷段时使用。
+    ///
+    /// 与热路径 [`Self::append`] 的区别：
+    /// - 冷段压缩（[`Self::set_cold_compression`]）与冷段 CDC（`cdc_cold_only`）
+    ///   只在这里生效，热写路径不付压缩/切块成本；
+    /// - 去重仍按整值索引先试引用，保证跨段去重收益不丢。
+    pub fn append_cold(&mut self, key: &[u8], value: &[u8]) -> Result<ValueRef, VlogError> {
+        let prev = self.cold_ctx;
+        self.cold_ctx = true;
+        let res = self.append_cold_inner(key, value);
+        self.cold_ctx = prev;
+        res
+    }
+
+    fn append_cold_inner(&mut self, key: &[u8], value: &[u8]) -> Result<ValueRef, VlogError> {
+        let dedup = self.dedup.enabled && value.len() >= self.dedup.min_len;
+        let cdc = self.cdc.enabled && value.len() >= self.cdc.min_len;
+        if dedup {
+            let fp = fingerprint(value);
+            if let Some(r) = self.try_append_ref(fp, key, value)? {
+                return Ok(r);
+            }
+            if cdc {
+                if let Some(r) = self.try_append_chunked(key, value)? {
+                    self.remember_value(fp, &r);
+                    return Ok(r);
+                }
+            }
+            if let Some(r) = self.try_append_cold_compressed(key, value)? {
+                self.remember_value(fp, &r);
+                return Ok(r);
+            }
+            // 退回常规整值路径；关掉 cold_ctx 避免重复尝试切块。
+            let prev = self.cold_ctx;
+            self.cold_ctx = false;
+            let r = self.append_plain(key, value);
+            self.cold_ctx = prev;
+            let r = r?;
+            self.remember_value(fp, &r);
+            return Ok(r);
+        }
+        if cdc {
+            if let Some(r) = self.try_append_chunked(key, value)? {
+                return Ok(r);
+            }
+        }
+        if let Some(r) = self.try_append_cold_compressed(key, value)? {
+            return Ok(r);
+        }
+        self.append_plain(key, value)
+    }
+
+    /// 冷段压缩：开启且值不短于 `cold_min_len` 时尝试 zstd。
+    fn try_append_cold_compressed(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<Option<ValueRef>, VlogError> {
+        if !self.cold_compress || value.len() < self.cold_min_len {
+            return Ok(None);
+        }
+        #[cfg(feature = "zstd")]
+        {
+            let meta = VLOG_META_COMPRESSED | (VLOG_CODEC_ZSTD << VLOG_META_CODEC_SHIFT);
+            if let Some(r) = with_compressed_zone(value, self.cold_level, |zone| {
+                self.append_zone(key, zone, meta, value.len())
+            }) {
+                return r.map(Some);
+            }
+        }
+        Ok(None)
     }
 
     /// 常规路径：按配置先试 zstd，压不动就存原文。

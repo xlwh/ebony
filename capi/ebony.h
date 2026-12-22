@@ -215,7 +215,10 @@ enum {
     EBONY_OPT_VLOG_DEDUP_MIN_LEN = 35,          /* 小于该字节数的值不参与去重，默认 1024；范围 [64, 64KB] */
     EBONY_OPT_VLOG_CDC = 36,                    /* 0 = 不切块（默认），1 = CDC 分块去重 */
     EBONY_OPT_VLOG_CDC_MIN_LEN = 37,            /* 小于该字节数的值不做 CDC 切块，默认 1024；范围 [64, 1MB] */
-    EBONY_OPT_VLOG_CDC_CHUNK = 38               /* CDC 目标平均块长，默认 2048；范围 [256, 64KB] */
+    EBONY_OPT_VLOG_CDC_CHUNK = 38,              /* CDC 目标平均块长，默认 2048；范围 [256, 64KB] */
+    EBONY_OPT_VLOG_COLD_COMPRESSION = 39,       /* 0 = 关（默认），1 = GC 搬迁冷段时 zstd（热写不压） */
+    EBONY_OPT_VLOG_CDC_COLD_ONLY = 40,          /* 0 = 关（默认），1 = 仅 GC 搬迁冷段做 CDC（热写不切块） */
+    EBONY_OPT_VLOG_CDC_COMPRESS = 41            /* 0 = 关（默认），1 = CDC 块同时 zstd 压缩 */
 };
 
 /* 浮点字段（只接受 set_f64）。 */

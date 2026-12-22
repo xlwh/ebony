@@ -260,9 +260,11 @@ pub fn decode_value_into(
     parsed: &ParsedVlogEntry<'_>,
     out: &mut Vec<u8>,
 ) -> Result<(), DecodeError> {
-    // 引用 / 分块 / 块条目没有独立的逻辑值：必须由 `VlogReader` 解引用。这里显式报错，
+    // 引用 / 分块条目没有独立的逻辑值：必须由 `VlogReader` 解引用。这里显式报错，
     // 绝不能把引用字节当成值交给调用方（否则是静默错误数据）。
-    if parsed.needs_reader() {
+    // 块条目（BLOCK）允许解压：块压缩（P1-②）时 value 区同样是 `[logical_len][zstd]`，
+    // 由 reader 的 `read_block` 解出块字节。
+    if parsed.meta & (VLOG_META_DEDUP_REF | VLOG_META_DEDUP_CHUNKS) != 0 {
         return Err(DecodeError::RefNeedsReader);
     }
     if !parsed.is_compressed() {

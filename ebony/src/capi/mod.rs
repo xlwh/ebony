@@ -1725,6 +1725,12 @@ pub const EBONY_OPT_VLOG_CDC: i32 = 36;
 pub const EBONY_OPT_VLOG_CDC_MIN_LEN: i32 = 37;
 /// CDC 目标平均块长（字节，[256, 65536]）。
 pub const EBONY_OPT_VLOG_CDC_CHUNK: i32 = 38;
+/// vLog 冷段压缩（P2-①）：0 = 关，1 = GC 搬迁冷段时 zstd（热写路径不压）。
+pub const EBONY_OPT_VLOG_COLD_COMPRESSION: i32 = 39;
+/// CDC 仅对冷数据（GC 搬迁）启用（P1-②）：0 = 关，1 = 开。
+pub const EBONY_OPT_VLOG_CDC_COLD_ONLY: i32 = 40;
+/// CDC 块同时 zstd 压缩（P1-②）：0 = 关，1 = 开。
+pub const EBONY_OPT_VLOG_CDC_COMPRESS: i32 = 41;
 /// 只有 `ebony_options_set_f64` 接受它（`vlog_gc_threshold` 是 `(0,1)` 的浮点）。
 pub const EBONY_OPT_VLOG_GC_THRESHOLD: i32 = 100;
 
@@ -1821,6 +1827,15 @@ fn set_u64_field(o: &mut Options, field: i32, v: u64) -> Result<(), Error> {
         EBONY_OPT_VLOG_CDC => o.vlog_cdc = as_u8("vlog_cdc", v)?,
         EBONY_OPT_VLOG_CDC_MIN_LEN => o.vlog_cdc_min_len = as_u32("vlog_cdc_min_len", v)?,
         EBONY_OPT_VLOG_CDC_CHUNK => o.vlog_cdc_chunk = as_u32("vlog_cdc_chunk", v)?,
+        EBONY_OPT_VLOG_COLD_COMPRESSION => {
+            o.vlog_cold_compression = as_u8("vlog_cold_compression", v)?
+        }
+        EBONY_OPT_VLOG_CDC_COLD_ONLY => {
+            o.vlog_cdc_cold_only = as_u8("vlog_cdc_cold_only", v)?
+        }
+        EBONY_OPT_VLOG_CDC_COMPRESS => {
+            o.vlog_cdc_compress = as_u8("vlog_cdc_compress", v)?
+        }
         EBONY_OPT_VLOG_GC_THRESHOLD => {
             return Err(Error::InvalidOptions(
                 "参数 vlog_gc_threshold 是浮点，请用 ebony_options_set_f64".into(),

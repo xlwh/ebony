@@ -95,6 +95,9 @@ struct Args {
     vlog_cdc_min_len: u32,
     /// CDC 目标平均块长。
     vlog_cdc_chunk: u32,
+    vlog_cold_compression: u8,
+    vlog_cdc_cold_only: u8,
+    vlog_cdc_compress: u8,
     sync: bool,
     /// `Options::flush_sync`：flush 是否同步落盘（默认 1，与历史行为一致）。
     flush_sync: bool,
@@ -150,6 +153,9 @@ impl Default for Args {
             vlog_cdc: 0,
             vlog_cdc_min_len: 1024,
             vlog_cdc_chunk: 2048,
+            vlog_cold_compression: 0,
+            vlog_cdc_cold_only: 0,
+            vlog_cdc_compress: 0,
             vlog_verify: 0,
             mmap_advice: ebony::options::MapAdvice::WillNeed,
             group_commit: true,
@@ -213,6 +219,15 @@ fn parse_args() -> Args {
                 a.vlog_cdc_min_len = v().parse().unwrap_or(a.vlog_cdc_min_len)
             }
             "--vlog_cdc_chunk" => a.vlog_cdc_chunk = v().parse().unwrap_or(a.vlog_cdc_chunk),
+            "--vlog_cold_compression" => {
+                a.vlog_cold_compression = v().parse().unwrap_or(a.vlog_cold_compression)
+            }
+            "--vlog_cdc_cold_only" => {
+                a.vlog_cdc_cold_only = v().parse().unwrap_or(a.vlog_cdc_cold_only)
+            }
+            "--vlog_cdc_compress" => {
+                a.vlog_cdc_compress = v().parse().unwrap_or(a.vlog_cdc_compress)
+            }
             "--sync" => a.sync = v().parse::<u8>().unwrap_or(1) != 0,
             "--flush_sync" => a.flush_sync = v().parse::<u8>().unwrap_or(1) != 0,
             "--compaction_sync" => a.compaction_sync = v().parse::<u8>().unwrap_or(1) != 0,
@@ -465,6 +480,9 @@ fn opts(a: &Args) -> Options {
     o.vlog_cdc = a.vlog_cdc;
     o.vlog_cdc_min_len = a.vlog_cdc_min_len;
     o.vlog_cdc_chunk = a.vlog_cdc_chunk;
+    o.vlog_cold_compression = a.vlog_cold_compression;
+    o.vlog_cdc_cold_only = a.vlog_cdc_cold_only;
+    o.vlog_cdc_compress = a.vlog_cdc_compress;
     o.vlog_verify_entries = a.vlog_verify;
     o.mmap_advice = a.mmap_advice;
     o.background_compaction = a.bg_compaction;
