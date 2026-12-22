@@ -252,3 +252,5 @@ GC（`gc_once`）三处配合：
   C API 42/43、dbcmp、run_compare.sh 同步；
 - **测试**：`delta_values_are_encoded_and_read_back`、`delta_survives_gc_and_reopen`、
   `delta_option_is_validated_and_min_len_respected`。
+- **远端实测**（冷段 CDC / 块压缩 / 冷压缩 / delta 及重启重建代价）：已回填
+  `docs/bench/2026-12-19-kpi-round.md` §12。
