@@ -1603,7 +1603,41 @@ impl Core {
         if !db.read_only {
             db.sync_all_vlog_segments()?;
         }
+        // P1-03：重启后 writer 的进程内去重索引是空的；从已有段重建，
+        // 否则跨重启的重复值全部退化为整值写入（长跑库的跨段去重只在单次进程内有效）。
+        db.rebuild_vlog_dedup_index();
         Ok(db)
+    }
+
+    /// 重启后重建去重索引（P1-03）。
+    ///
+    /// 只在开启去重或 CDC 时扫描；跳过 Dead 段与 `committed_len == 0` 的段。
+    /// 扫描失败（损坏段）不阻断打开：读路径本身会报错，这里只是少了几个索引命中。
+    fn rebuild_vlog_dedup_index(&mut self) {
+        if !self.opts.vlog_enabled
+            || (self.opts.vlog_dedup == 0 && self.opts.vlog_cdc == 0)
+        {
+            return;
+        }
+        let segs: Vec<(u32, u64)> = self
+            .version
+            .segments
+            .iter()
+            .filter(|s| s.state != SegmentState::Dead && s.committed_len > 0)
+            .map(|s| (s.seg_id, s.committed_len))
+            .collect();
+        let reader = Arc::clone(&self.vlog_reader);
+        for (seg_id, committed) in segs {
+            self.vlog_writer.restore_segment(seg_id);
+            let w = &mut self.vlog_writer;
+            let _ = reader.scan_segment_for_index(seg_id, committed, |off, _meta, _key, val| {
+                if off <= u32::MAX as u64 {
+                    let fp = VlogWriter::value_fingerprint(val);
+                    w.index_existing(fp, seg_id, off as u32);
+                }
+                Ok(())
+            });
+        }
     }
 
     /// 把所有非 Dead 的 vLog 段 fsync 到当前长度（DD-074，仅 open 时调用）。

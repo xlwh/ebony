@@ -123,6 +123,31 @@ fn repeated_values_become_refs_and_read_back() {
     }
 }
 
+/// P1-③：重开后去重索引必须从已有段重建，跨重启的重复值仍走引用。
+#[test]
+fn dedup_index_is_rebuilt_after_reopen() {
+    let d = TempDir::new("dedup_rebuild");
+    let o = dedup_opts(d.path());
+    {
+        let db = DB::open(o.clone()).unwrap();
+        db.put(b"base", &value_of(1, 4096)).unwrap();
+        db.flush().unwrap();
+    }
+    let db = DB::open(o.clone()).unwrap();
+    let before = db.stats().vlog_dedup_refs;
+    db.put(b"dup-after-reopen", &value_of(1, 4096)).unwrap();
+    let st = db.stats();
+    assert!(
+        st.vlog_dedup_refs > before,
+        "重开后写相同值应命中引用：before={before} after={}",
+        st.vlog_dedup_refs
+    );
+    assert_eq!(
+        db.get(b"dup-after-reopen").unwrap().as_deref(),
+        Some(value_of(1, 4096).as_slice())
+    );
+}
+
 #[test]
 fn distinct_values_produce_no_refs() {
     let d = TempDir::new("dedup_distinct");

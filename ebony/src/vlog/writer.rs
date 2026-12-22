@@ -35,7 +35,7 @@ use crate::types::vlog_entry::{
 use crate::types::vlog_entry::{VLOG_CODEC_ZSTD, VLOG_META_CODEC_SHIFT};
 use crate::vlog::segment::segment_file_name;
 use crate::vlog::VlogError;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -151,8 +151,19 @@ impl Default for VlogCdc {
     }
 }
 
-/// 去重表的条目上限：挡住 `min_len` 开得过小导致的内存膨胀。
-const DEDUP_MAX_ENTRIES: usize = 1 << 21;
+/// 去重表的默认条目上限：挡住 `min_len` 开得过小导致的内存膨胀。
+///
+/// 达到上限后按 LRU 淘汰最久未命中的条目（P1-④），而不是直接拒绝登记：
+/// 旧行为在表满后对新值永远去重失效，长跑库会悄悄退化。
+pub const DEDUP_MAX_ENTRIES: usize = 1 << 21;
+
+/// 去重索引条目：目标位置 + 最近访问序号（LRU 用）。
+#[derive(Debug, Clone, Copy)]
+struct DedupSlot {
+    seg: u32,
+    off: u32,
+    tick: u64,
+}
 
 /// gear 哈希表（const 生成，保证跨进程/跨版本确定性）。
 const GEAR_TABLE: [u64; 256] = gen_gear_table();
@@ -250,10 +261,19 @@ pub struct VlogWriter {
     dedup: VlogDedup,
     /// CDC 分块参数。
     cdc: VlogCdc,
-    /// 去重索引：值/块指纹 → `(seg_id, off)`，**跨段存活**。
+    /// 去重索引：值/块指纹 → 目标位置 + 最近访问序号，**跨段存活**。
     ///
-    /// 指向的段被 GC 释放时由 [`Self::release_seg_id`] 摘除。
-    dedup_index: HashMap<u128, (u32, u32)>,
+    /// 指向的段被 GC 释放时由 [`Self::release_seg_id`] 摘除；达到上限后按
+    /// LRU 淘汰最久未命中的条目（P1-④）。
+    dedup_index: HashMap<u128, DedupSlot>,
+    /// 逻辑时钟：每次命中/登记递增，用于 LRU 淘汰。
+    dedup_tick: u64,
+    /// LRU 队列：`(指纹, tick)`，惰性删除（过期项在淘汰/压缩时跳过）。
+    dedup_lru: VecDeque<(u128, u64)>,
+    /// 去重索引条目上限（默认 [`DEDUP_MAX_ENTRIES`]）。
+    dedup_max: usize,
+    /// 因上限而淘汰的条目数（指标用）。
+    dedup_evictions: u64,
     /// 仍然存活的段号（活跃 + 已封）；用于校验索引目标有效。
     live_segs: HashSet<u32>,
     /// 段级 out-refs：`seg_id -> 本段引用到的其它段号`（活跃段也在内，随写随记）。
@@ -333,6 +353,10 @@ impl VlogWriter {
             dedup: VlogDedup::default(),
             cdc: VlogCdc::default(),
             dedup_index: HashMap::new(),
+            dedup_tick: 0,
+            dedup_lru: VecDeque::new(),
+            dedup_max: DEDUP_MAX_ENTRIES,
+            dedup_evictions: 0,
             live_segs: HashSet::new(),
             out_refs: BTreeMap::new(),
             dirty_refs: BTreeSet::new(),
@@ -449,7 +473,104 @@ impl VlogWriter {
     /// 两处调用：GC 释放段时（引用目标没了），以及 GC **开始**搬运某段前
     /// （避免把搬过去的整值又引用回正在被回收的旧段，导致该段永远 pin 住）。
     pub fn forget_segment(&mut self, seg_id: u32) {
-        self.dedup_index.retain(|_, (s, _)| *s != seg_id);
+        self.dedup_index.retain(|_, s| s.seg != seg_id);
+    }
+
+    /// 设置去重索引条目上限（P1-④：达到上限按 LRU 淘汰，默认 [`DEDUP_MAX_ENTRIES`]）。
+    pub fn set_dedup_max_entries(&mut self, max: usize) {
+        self.dedup_max = max.max(1);
+    }
+
+    /// 因上限被淘汰的索引条目数（指标用）。
+    pub fn dedup_evictions(&self) -> u64 {
+        self.dedup_evictions
+    }
+
+    /// 当前去重索引条目数（测试/指标用）。
+    pub fn dedup_entries(&self) -> usize {
+        self.dedup_index.len()
+    }
+
+    /// 把重启前已存在的段登记为「存活」（P1-③ 重建索引前调用）。
+    ///
+    /// 只进 `live_segs`，不进 `sealed`：段元数据由 manifest/`Version` 负责，
+    /// 这里只让 `lookup_alive` 的存活校验放行旧段。
+    pub fn restore_segment(&mut self, seg_id: u32) {
+        self.live_segs.insert(seg_id);
+    }
+
+    /// 把已存在段里的一条值登记进索引（P1-③ 重启重建用）。
+    pub fn index_existing(&mut self, fp: u128, seg_id: u32, off: u32) {
+        self.remember_at(fp, seg_id, off);
+    }
+
+    /// 值的去重指纹（与 CDC 块共用同一函数，供上层重建索引使用）。
+    pub fn value_fingerprint(value: &[u8]) -> u128 {
+        fingerprint(value)
+    }
+
+    /// LRU 时钟递增。
+    fn next_tick(&mut self) -> u64 {
+        self.dedup_tick = self.dedup_tick.wrapping_add(1);
+        self.dedup_tick
+    }
+
+    /// 命中/刷新一条索引的访问时间。
+    fn touch_dedup(&mut self, fp: u128) {
+        let tick = self.next_tick();
+        if let Some(slot) = self.dedup_index.get_mut(&fp) {
+            slot.tick = tick;
+            self.dedup_lru.push_back((fp, tick));
+            self.maybe_compact_lru();
+        }
+    }
+
+    /// 淘汰一条最久未命中（tick 最小）的索引。
+    ///
+    /// 队列是惰性删除的：弹出项若与索引里的 tick 不一致（已被刷新或已删除）就跳过。
+    fn evict_one(&mut self) {
+        while let Some((fp, tick)) = self.dedup_lru.pop_front() {
+            if self.dedup_index.get(&fp).map(|s| s.tick) == Some(tick) {
+                self.dedup_index.remove(&fp);
+                self.dedup_evictions += 1;
+                return;
+            }
+        }
+        // 队列已空但索引非空（理论不可达）：兜底摘一条，保证上限有效。
+        if let Some(fp) = self.dedup_index.keys().next().copied() {
+            self.dedup_index.remove(&fp);
+            self.dedup_evictions += 1;
+        }
+    }
+
+    /// LRU 队列过长时按 tick 重排压缩（清掉惰性删除项）。
+    fn maybe_compact_lru(&mut self) {
+        let limit = self.dedup_max.saturating_mul(4).max(1024);
+        if self.dedup_lru.len() <= limit {
+            return;
+        }
+        let mut v: Vec<(u128, u64)> = self
+            .dedup_index
+            .iter()
+            .map(|(fp, slot)| (*fp, slot.tick))
+            .collect();
+        v.sort_unstable_by_key(|x| x.1);
+        self.dedup_lru = v.into();
+    }
+
+    /// 登记一条索引（统一入口：已存在则刷新 LRU，满则先淘汰）。
+    fn remember_at(&mut self, fp: u128, seg: u32, off: u32) {
+        if self.dedup_index.contains_key(&fp) {
+            self.touch_dedup(fp);
+            return;
+        }
+        if self.dedup_index.len() >= self.dedup_max {
+            self.evict_one();
+        }
+        let tick = self.next_tick();
+        self.dedup_index.insert(fp, DedupSlot { seg, off, tick });
+        self.dedup_lru.push_back((fp, tick));
+        self.maybe_compact_lru();
     }
 
     /// 全部段级 out-refs（含活跃段尚未持久化的部分）；GC 用它算 pin 集合。
@@ -587,10 +708,11 @@ impl VlogWriter {
     }
 
     /// 索引命中且目标段仍存活 ⇒ 返回 `(seg_id, off)`。
-    fn lookup_alive(&self, fp: u128) -> Option<(u32, u32)> {
-        let &(seg, off) = self.dedup_index.get(&fp)?;
-        if self.live_segs.contains(&seg) {
-            Some((seg, off))
+    fn lookup_alive(&mut self, fp: u128) -> Option<(u32, u32)> {
+        let slot = *self.dedup_index.get(&fp)?;
+        if self.live_segs.contains(&slot.seg) {
+            self.touch_dedup(fp);
+            Some((slot.seg, slot.off))
         } else {
             None
         }
@@ -656,12 +778,7 @@ impl VlogWriter {
             // 单段 > 4GB 时偏移装不进引用（默认段长 256MB，这里只是防御）。
             return;
         }
-        if self.dedup_index.len() >= DEDUP_MAX_ENTRIES && !self.dedup_index.contains_key(&fp) {
-            return;
-        }
-        self.dedup_index
-            .entry(fp)
-            .or_insert((r.seg_id(), r.offset() as u32));
+        self.remember_at(fp, r.seg_id(), r.offset() as u32);
     }
 
     /// 登记一个 CDC 块。块与整值共用同一张索引（指纹空间不发生冲突：
@@ -1271,6 +1388,34 @@ mod tests {
             w2.active_meta().unwrap().vlog_format,
             crate::types::version_edit::VLOG_FORMAT_RAW
         );
+    }
+
+    /// P1-④：索引满后按 LRU 淘汰最久未命中的条目，命中会刷新访问时间。
+    #[test]
+    fn dedup_index_evicts_lru_when_full() {
+        use crate::vlog::VlogDedup;
+        let d = TempDir::new("dedup_lru");
+        let mut w = VlogWriter::create(Arc::new(SyncIo::new()), &d.path, 1 << 20, 1);
+        w.set_dedup(VlogDedup {
+            enabled: true,
+            min_len: 64,
+        });
+        w.set_dedup_max_entries(2);
+        let v = |b: u8| vec![b; 128];
+        w.append(b"k1", &v(1)).unwrap();
+        w.append(b"k2", &v(2)).unwrap();
+        // 命中 v1 刷新其访问时间 ⇒ 满表时 v2 先被淘汰。
+        w.append(b"k3", &v(1)).unwrap();
+        assert_eq!(w.dedup_refs(), 1);
+        w.append(b"k4", &v(3)).unwrap();
+        assert_eq!(w.dedup_entries(), 2);
+        assert_eq!(w.dedup_evictions(), 1);
+        // v1 仍在索引里（再写仍命中引用）；v2 已被淘汰（再写不命中）。
+        w.append(b"k5", &v(1)).unwrap();
+        assert_eq!(w.dedup_refs(), 2, "刚命中过的值不应被淘汰");
+        w.append(b"k6", &v(2)).unwrap();
+        assert_eq!(w.dedup_refs(), 2, "被淘汰的值应退化为整值写入");
+        assert_eq!(w.dedup_entries(), 2, "索引长度不得超过上限");
     }
 
     /// P3：损坏的原始字节必须拒收，不能把损坏搬进新段。

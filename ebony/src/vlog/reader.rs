@@ -589,6 +589,66 @@ impl VlogReader {
         Ok(count)
     }
 
+    /// 重启后重建去重索引用：扫描段内所有可独立索引的条目（P1-③）。
+    ///
+    /// 回调参数：`(段内偏移, meta, key, 用于指纹的逻辑值)`。
+    /// 覆盖普通值、压缩值（解压为逻辑值）与 CDC 块（原样值）；
+    /// 跳过引用条目、分块表与 delta 条目（它们本身不承载独立值指纹，
+    /// 跳过只影响命中率不影响正确性）。返回扫描到的条目数。
+    pub fn scan_segment_for_index<F>(
+        &self,
+        seg_id: u32,
+        committed_len: u64,
+        mut f: F,
+    ) -> Result<u64, VlogError>
+    where
+        F: FnMut(u64, u8, &[u8], &[u8]) -> Result<(), VlogError>,
+    {
+        let file = self.open_segment(seg_id)?;
+        let mut count = 0u64;
+        let mut off = 0u64;
+        let mut value = Vec::new();
+        while off + VLOG_HEADER_SIZE as u64 <= committed_len {
+            let header = match file.pread(off, VLOG_HEADER_SIZE) {
+                Ok(h) if h.len() == VLOG_HEADER_SIZE => h,
+                _ => break,
+            };
+            let klen = u16::from_le_bytes([header[5], header[6]]) as usize;
+            let vlen = u32::from_le_bytes([header[7], header[8], header[9], header[10]]) as usize;
+            let total = (4 + 7 + klen + vlen + padding_for(klen, vlen)) as u64;
+            if off + total > committed_len {
+                break;
+            }
+            let buf = match file.pread(off, total as usize) {
+                Ok(b) if b.len() as u64 == total => b,
+                _ => break,
+            };
+            match parse_entry(&buf, 0) {
+                Ok(e) => {
+                    let meta = e.meta;
+                    if meta & crate::types::vlog_entry::VLOG_META_DEDUP_MASK != 0 {
+                        off += e.total_len as u64;
+                        continue;
+                    }
+                    let logical: &[u8] = if e.is_compressed() {
+                        value.clear();
+                        if crate::types::vlog_entry::decode_value_into(&e, &mut value).is_err() {
+                            break;
+                        }
+                        &value
+                    } else {
+                        e.value
+                    };
+                    f(off, meta, e.key, logical)?;
+                    count += 1;
+                    off += e.total_len as u64;
+                }
+                Err(_) => break,
+            }
+        }
+        Ok(count)
+    }
+
     /// 按已知长度读回单条 entry，返回 `(key, value)`。
     ///
     /// GC 分批拷贝用：第一遍流式扫描只留下 `(off, total)` 这类**元数据**，
