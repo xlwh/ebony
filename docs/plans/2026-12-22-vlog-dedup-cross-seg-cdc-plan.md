@@ -170,5 +170,5 @@ GC（`gc_once`）三处配合：
 - [x] db：`persist_dirty_seg_refs`、flush/GC 接线、GC exclude/forget
 - [x] options / capi / dbcmp / run_compare.sh 接线
 - [x] 单测 + 集成测试 12 例；全量测试与 clippy 绿
-- [ ] 远端 `192.168.1.93` 复测：跨段（小段口径 d0/d1）、CDC（`VPAT=shared`，c0 vs c1，
-      含 GC 后复测）→ 回填 `docs/bench/2026-12-19-kpi-round.md` §11
+- [x] 远端 `192.168.1.93` 复测：跨段（4 MB 小段口径 d0/d1）、CDC（`VPAT=shared`，c0 vs
+      chunk=2048/512，含覆盖写+GC+重开）→ 已回填 `docs/bench/2026-12-19-kpi-round.md` §11
