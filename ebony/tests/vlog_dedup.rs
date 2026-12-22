@@ -386,16 +386,22 @@ fn pinned_segment_becomes_collectable_after_refs_die() {
     db.flush().unwrap();
 
     let mut ran = 0;
-    while let Some(_out) = db.gc_once().unwrap() {
+    let mut collected_target = false;
+    while let Some(out) = db.gc_once().unwrap() {
         ran += 1;
+        if out.seg_id == target_seg {
+            collected_target = true;
+        }
         if ran > 100 {
             break;
         }
     }
     assert!(ran > 0, "应有段被回收");
+    // 注意不能断言 `segment_ids()` 不含 target_seg：段号会被释放并复用，
+    // 后续 GC 搬运撑满活跃段新建的段可能恰好拿到同一个号。直接看 GC 结果。
     assert!(
-        !db.vlog_stats().segment_ids().contains(&target_seg),
-        "引用都死掉后段 {target_seg} 应可回收，当前 {:?}",
+        collected_target,
+        "引用都死掉后段 {target_seg} 应被 GC 回收，当前 {:?}",
         db.vlog_stats().segment_ids()
     );
 
@@ -873,6 +879,205 @@ fn cdc_block_compression_roundtrip() {
             db.get(format!("b{i:04}").as_bytes()).unwrap().as_deref(),
             Some(val.as_slice()),
             "重开后压缩块读错 b{i:04}"
+        );
+    }
+}
+
+/// 目录下所有 `.vlog` 段文件的物理字节总和（用于验证陈旧块回收）。
+fn vlog_dir_bytes(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    for ent in std::fs::read_dir(dir).unwrap() {
+        let ent = ent.unwrap();
+        if ent.file_name().to_string_lossy().ends_with(".vlog") {
+            total += ent.metadata().unwrap().len();
+        }
+    }
+    total
+}
+
+/// P1-①：源段还活着但引用条目已死时，陈旧 pin 要被精化清掉，目标段才可回收。
+#[test]
+fn stale_pin_is_refined_for_live_source_segment() {
+    let d = TempDir::new("pin_refine");
+    let mut o = dedup_opts(d.path());
+    o.vlog_segment_bytes = 64 * 1024;
+    o.target_file_bytes = 4 * 1024;
+    let db = DB::open(o.clone()).unwrap();
+
+    // ① 段 S：先放一个一直存活的基准值 v0，再用唯一 8KB 值把 S 填满并顶到段 T。
+    let base_val = value_of(4242, 4096);
+    db.put(b"v0", &base_val).unwrap();
+    let mut in_s_pad: Vec<String> = Vec::new();
+    let mut n = 0u64;
+    loop {
+        let before = db.vlog_stats().segment_ids().len();
+        let k = format!("pad{n:04}");
+        db.put(k.as_bytes(), &random_value(50_000 + n, 8192))
+            .unwrap();
+        n += 1;
+        let after = db.vlog_stats().segment_ids().len();
+        if after == before {
+            in_s_pad.push(k);
+        }
+        if after >= 2 {
+            break;
+        }
+    }
+    let s_seg = *db.vlog_stats().segment_ids().iter().min().unwrap();
+    assert!(in_s_pad.len() >= 4, "S 段应已写入多条垃圾：{}", in_s_pad.len());
+
+    // ② 段 T：写一条指向 S 里 v0 的整值引用 key `r`，再写入足够的唯一活值把 T 封段
+    //    （T 非活跃，GC 时 pin 精化才会扫它；且 T 存活率高，自身不会被回收）。
+    db.put(b"r", &base_val).unwrap();
+    let keeps: Vec<(String, Vec<u8>)> = (0..4u64)
+        .map(|i| {
+            let k = format!("keep{i:04}");
+            let v = random_value(60_000 + i, 8192);
+            db.put(k.as_bytes(), &v).unwrap();
+            (k, v)
+        })
+        .collect();
+    let mut roll_keys: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut m = 0u64;
+    loop {
+        let k = format!("roll{m:04}");
+        let v = random_value(70_000 + m, 8192);
+        db.put(k.as_bytes(), &v).unwrap();
+        roll_keys.push((k, v));
+        m += 1;
+        if db.vlog_stats().segment_ids().len() >= 3 {
+            break;
+        }
+    }
+    assert!(db.stats().vlog_dedup_refs >= 1, "r 应写成指向 S 的引用");
+
+    // ③ 覆盖 `r`（T 里的引用条目变死）和 S 里的填充 key（把 S 变成高垃圾率段）。
+    //    T 仍保有大量活值不会被回收 —— 没有 pin 精化时 S 会被这条死引用永久钉死。
+    let r_new = random_value(99_999, 512);
+    db.put(b"r", &r_new).unwrap();
+    for (i, k) in in_s_pad.iter().enumerate() {
+        db.put(k.as_bytes(), &random_value(80_000 + i as u64, 512))
+            .unwrap();
+    }
+    db.flush().unwrap();
+
+    let mut ran = 0;
+    let mut collected_s = false;
+    while let Some(out) = db.gc_once().unwrap() {
+        ran += 1;
+        if out.seg_id == s_seg {
+            collected_s = true;
+        }
+        if ran > 100 {
+            break;
+        }
+    }
+    assert!(ran > 0, "应能选到垃圾段");
+    assert!(
+        collected_s,
+        "陈旧 pin 清掉后段 {s_seg} 应被回收，当前 {:?}",
+        db.vlog_stats().segment_ids()
+    );
+
+    assert_eq!(db.get(b"v0").unwrap().as_deref(), Some(base_val.as_slice()));
+    assert_eq!(db.get(b"r").unwrap().as_deref(), Some(r_new.as_slice()));
+    for (k, v) in &keeps {
+        assert_eq!(
+            db.get(k.as_bytes()).unwrap().as_deref(),
+            Some(v.as_slice()),
+            "GC 后 {k} 读错"
+        );
+    }
+    for (k, v) in &roll_keys {
+        assert_eq!(
+            db.get(k.as_bytes()).unwrap().as_deref(),
+            Some(v.as_slice()),
+            "GC 后 {k} 读错"
+        );
+    }
+    for (i, k) in in_s_pad.iter().enumerate() {
+        let want = random_value(80_000 + i as u64, 512);
+        assert_eq!(
+            db.get(k.as_bytes()).unwrap().as_deref(),
+            Some(want.as_slice()),
+            "GC 后 {k} 读错"
+        );
+    }
+    drop(db);
+    let db = DB::open(o).unwrap();
+    assert_eq!(db.get(b"v0").unwrap().as_deref(), Some(base_val.as_slice()));
+    assert_eq!(db.get(b"r").unwrap().as_deref(), Some(r_new.as_slice()));
+    for (k, v) in &keeps {
+        assert_eq!(
+            db.get(k.as_bytes()).unwrap().as_deref(),
+            Some(v.as_slice()),
+            "重开后 {k} 读错"
+        );
+    }
+}
+
+/// P1-①：CDC 分块表被覆盖后，块成为陈旧块；GC 应能回收只含陈旧块的段。
+#[test]
+fn stale_cdc_blocks_are_reclaimed() {
+    let d = TempDir::new("cdc_stale_blocks");
+    let mut o = cdc_opts(d.path());
+    o.vlog_segment_bytes = 64 * 1024;
+    o.target_file_bytes = 4 * 1024;
+    let db = DB::open(o.clone()).unwrap();
+
+    // ① 写一个 300KB 随机大值：切成约 300 个块写满好几个段，分块表落在末尾段。
+    let big = random_value(424_242, 300 * 1024);
+    db.put(b"big", &big).unwrap();
+    assert!(db.stats().vlog_cdc_values >= 1, "大值应走分块表");
+
+    // ② 再写一批唯一活值，把写有分块表的段顶满封段，并让含分块表的段保有活值
+    //    （该段不会因为自身全垃圾先被回收，陈旧块只能靠精化后的块存活性统计回收）。
+    let mut keeps: Vec<(String, Vec<u8>)> = Vec::new();
+    for i in 0..20u64 {
+        let k = format!("keep{i:04}");
+        let v = random_value(90_000 + i, 8192);
+        db.put(k.as_bytes(), &v).unwrap();
+        keeps.push((k, v));
+    }
+    db.flush().unwrap();
+
+    let seg_bytes_before = vlog_dir_bytes(d.path());
+
+    // ③ 覆盖 big：分块表条目变死 ⇒ 块不再被任何存活条目引用。
+    let small = random_value(777_777, 200);
+    db.put(b"big", &small).unwrap();
+    db.flush().unwrap();
+
+    let mut ran = 0;
+    while let Some(_out) = db.gc_once().unwrap() {
+        ran += 1;
+        if ran > 100 {
+            break;
+        }
+    }
+    assert!(ran > 0, "应能选到垃圾段");
+    let seg_bytes_after = vlog_dir_bytes(d.path());
+    assert!(
+        seg_bytes_before.saturating_sub(seg_bytes_after) >= 200 * 1024,
+        "陈旧块应被回收：before={seg_bytes_before} after={seg_bytes_after}"
+    );
+
+    assert_eq!(db.get(b"big").unwrap().as_deref(), Some(small.as_slice()));
+    for (k, v) in &keeps {
+        assert_eq!(
+            db.get(k.as_bytes()).unwrap().as_deref(),
+            Some(v.as_slice()),
+            "GC 后 {k} 读错"
+        );
+    }
+    drop(db);
+    let db = DB::open(o).unwrap();
+    assert_eq!(db.get(b"big").unwrap().as_deref(), Some(small.as_slice()));
+    for (k, v) in &keeps {
+        assert_eq!(
+            db.get(k.as_bytes()).unwrap().as_deref(),
+            Some(v.as_slice()),
+            "重开后 {k} 读错"
         );
     }
 }

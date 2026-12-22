@@ -657,6 +657,51 @@ impl VlogReader {
         Ok(count)
     }
 
+    /// 顺序扫段的**原始条目**（不解压、不拼接引用、只验 CRC），供 GC 的
+    /// pin 精化与 CDC 陈旧块回收统计使用（P1-①）。
+    ///
+    /// 与 [`Self::scan_segment_streaming`] 的差别：**包含**块条目
+    /// （`VLOG_META_DEDUP_BLOCK`），也不需要物化成功。回调参数：
+    /// `(段内偏移, 整条物理字节数, meta, key, 原始值区字节)`。
+    pub fn scan_segment_raw<F>(
+        &self,
+        seg_id: u32,
+        committed_len: u64,
+        mut f: F,
+    ) -> Result<u64, VlogError>
+    where
+        F: FnMut(u64, usize, u8, &[u8], &[u8]) -> Result<(), VlogError>,
+    {
+        let file = self.open_segment(seg_id)?;
+        let mut count = 0u64;
+        let mut off = 0u64;
+        while off + VLOG_HEADER_SIZE as u64 <= committed_len {
+            let header = match file.pread(off, VLOG_HEADER_SIZE) {
+                Ok(h) if h.len() == VLOG_HEADER_SIZE => h,
+                _ => break,
+            };
+            let klen = u16::from_le_bytes([header[5], header[6]]) as usize;
+            let vlen = u32::from_le_bytes([header[7], header[8], header[9], header[10]]) as usize;
+            let total = (4 + 7 + klen + vlen + padding_for(klen, vlen)) as u64;
+            if off + total > committed_len {
+                break;
+            }
+            let buf = match file.pread(off, total as usize) {
+                Ok(b) if b.len() as u64 == total => b,
+                _ => break,
+            };
+            match parse_entry(&buf, 0) {
+                Ok(e) => {
+                    f(off, e.total_len, e.meta, e.key, e.value)?;
+                    count += 1;
+                    off += e.total_len as u64;
+                }
+                Err(_) => break,
+            }
+        }
+        Ok(count)
+    }
+
     /// 按已知长度读回单条 entry，返回 `(key, value)`。
     ///
     /// GC 分批拷贝用：第一遍流式扫描只留下 `(off, total)` 这类**元数据**，

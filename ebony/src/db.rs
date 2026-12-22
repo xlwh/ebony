@@ -785,6 +785,38 @@ enum GcPayload {
     Value(Vec<u8>),
 }
 
+/// 从一条原始条目（meta + 原始值区）提取它**跨段引用**的目标段号（P1-①）。
+///
+/// 覆盖整值去重引用 `[logical_len][seg][off]` 与分块表
+/// `[logical_len][count]` + `count×[len][seg][off]`；普通值/压缩值/块没有跨段引用。
+/// 返回 `Err(())` 表示形态异常（调用方必须保守保留原 pin）。
+fn entry_out_targets(
+    meta: u8,
+    zone: &[u8],
+    out: &mut std::collections::BTreeSet<u32>,
+) -> Result<(), ()> {
+    use crate::types::vlog_entry::{VLOG_META_DEDUP_CHUNKS, VLOG_META_DEDUP_REF};
+    if meta & VLOG_META_DEDUP_REF != 0 {
+        if zone.len() < 12 {
+            return Err(());
+        }
+        out.insert(u32::from_le_bytes([zone[4], zone[5], zone[6], zone[7]]));
+    } else if meta & VLOG_META_DEDUP_CHUNKS != 0 {
+        if zone.len() < 6 {
+            return Err(());
+        }
+        let count = u16::from_le_bytes([zone[4], zone[5]]) as usize;
+        if count == 0 || zone.len() < 6 + count * 12 {
+            return Err(());
+        }
+        for i in 0..count {
+            let b = 6 + i * 12 + 4;
+            out.insert(u32::from_le_bytes([zone[b], zone[b + 1], zone[b + 2], zone[b + 3]]));
+        }
+    }
+    Ok(())
+}
+
 /// 单个 vLog 段的精确重算结果（05 篇 §6.2 第 4 步）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VlogRecount {
@@ -1825,7 +1857,9 @@ impl Core {
                     *r != seg_id && self.version.segments.iter().any(|s| s.seg_id == *r)
                 })
                 .collect();
-            if !refs.is_empty() {
+            // 空 refs 且版本里本来就没有边 ⇒ 不必写；否则要写一条空 `SegmentRefs`
+            // 把旧边清掉（P1-① pin 精化会清掉陈旧边）。
+            if !refs.is_empty() || self.version.segment_out_refs(seg_id).is_some() {
                 edits.push(VersionEdit::SegmentRefs { seg_id, refs });
             }
         }
@@ -4606,6 +4640,112 @@ impl Core {
             && self.vlog_stats.global_discardable() < total
     }
 
+    /// 段级 pin 精化（P1-①）：清掉已无存活引用条目支撑的跨段边。
+    ///
+    /// out-refs 是**段级**记录：源段里的引用条目可能已经全部被覆盖（死引用），
+    /// 但仍把目标段钉死，目标段永远进不了 GC 候选。这里对每个有 out-refs 的
+    /// 非活跃源段：
+    /// 1. `scan_segment_raw` 扫出所有引用条目（整值去重引用 / 分块表），
+    ///    解析它们指向的目标段号；
+    /// 2. 逐条用 `ref_role` 判活，只保留**存活条目**的目标；
+    /// 3. 目标集合变了就 `set_out_refs` 并落盘（空集也会写一条空 `SegmentRefs`
+    ///    清掉旧边，next round 不再重复扫）。
+    ///
+    /// 活跃段仍在追加，不扫（保守保留它的全部边）；源段已不在版本里则直接清边；
+    /// 扫描或解析异常时保守保留原边（宁可多 pin，不能误删活数据）。
+    fn refine_seg_pins(&mut self, active_id: Option<u32>) -> Result<bool, Error> {
+        let mut by_src: std::collections::BTreeMap<u32, std::collections::BTreeSet<u32>> =
+            std::collections::BTreeMap::new();
+        for (src, refs) in &self.version.seg_refs {
+            by_src
+                .entry(*src)
+                .or_default()
+                .extend(refs.iter().copied());
+        }
+        for (src, refs) in self.vlog_writer.all_out_refs() {
+            by_src.entry(src).or_default().extend(refs.into_iter());
+        }
+        if by_src.is_empty() {
+            return Ok(false);
+        }
+        let known: std::collections::BTreeSet<u32> =
+            self.version.segments.iter().map(|s| s.seg_id).collect();
+        let mut changed = false;
+        for (src, targets) in by_src {
+            if Some(src) == active_id {
+                continue; // 活跃段还在追加：保守保留
+            }
+            if !known.contains(&src) {
+                self.vlog_writer.set_out_refs(src, &[]);
+                changed = true;
+                continue;
+            }
+            let committed = self.vlog_stats.total_bytes(src);
+            if committed == 0 {
+                continue; // 段长未知：不冒险清边
+            }
+            // 只存引用条目的轻量元数据，闭包内不碰 self。
+            let mut refs: Vec<(u64, u32, Vec<u8>, Vec<u32>)> = Vec::new();
+            let mut malformed = false;
+            {
+                use crate::types::vlog_entry::{VLOG_META_DEDUP_CHUNKS, VLOG_META_DEDUP_REF};
+                let scan = self.vlog_reader.scan_segment_raw(
+                    src,
+                    committed,
+                    |off, _total, meta, key, zone| {
+                        if meta & (VLOG_META_DEDUP_REF | VLOG_META_DEDUP_CHUNKS) == 0 {
+                            return Ok(());
+                        }
+                        let mut set = std::collections::BTreeSet::new();
+                        if entry_out_targets(meta, zone, &mut set).is_err() {
+                            malformed = true;
+                            return Ok(());
+                        }
+                        if !set.is_empty() {
+                            refs.push((
+                                off,
+                                zone.len() as u32,
+                                key.to_vec(),
+                                set.into_iter().collect(),
+                            ));
+                        }
+                        Ok(())
+                    },
+                );
+                if scan.is_err() {
+                    continue; // 保守：扫描失败保留原边
+                }
+            }
+            if malformed {
+                continue; // 保守：解析异常保留原边
+            }
+            let mut live_targets: std::collections::BTreeSet<u32> =
+                std::collections::BTreeSet::new();
+            for (off, vlen, key, targets) in &refs {
+                let old = ValueRef::vlog(src, *off, *vlen);
+                if self.ref_role(key, old)? != RefRole::Dead {
+                    live_targets.extend(targets.iter().copied());
+                }
+            }
+            let new_targets: Vec<u32> = live_targets
+                .into_iter()
+                .filter(|r| *r != src && known.contains(r))
+                .collect();
+            let old_targets: Vec<u32> = targets
+                .into_iter()
+                .filter(|r| *r != src && known.contains(r))
+                .collect();
+            if new_targets != old_targets {
+                self.vlog_writer.set_out_refs(src, &new_targets);
+                changed = true;
+            }
+        }
+        if changed {
+            self.persist_dirty_seg_refs()?;
+        }
+        Ok(changed)
+    }
+
     pub fn gc_once(&mut self) -> Result<Option<GcOutcome>, Error> {
         self.ensure_writable("vlog_gc")?;
         // vLog 实体一旦回收，更早的快照就可能缺值：把回收下界推到当前保留水位。
@@ -4617,7 +4757,11 @@ impl Core {
         };
         // 活跃段 + 所有被引用的段（版本里的 pin ∪ 内存里尚未落盘的 out-refs）都不能回收：
         // 被引用段的字节还活着，删了等于把别处的值一起删掉。
-        let mut exclude: Vec<u32> = self.vlog_writer.active_seg_id().into_iter().collect();
+        //
+        // P1-①：先做 pin 精化，死引用条目支撑的陈旧边不再 pin 目标段。
+        let active_id = self.vlog_writer.active_seg_id();
+        self.refine_seg_pins(active_id)?;
+        let mut exclude: Vec<u32> = active_id.into_iter().collect();
         let mut pinned: std::collections::BTreeSet<u32> = self.version.pinned_segments();
         for (_src, refs) in self.vlog_writer.all_out_refs() {
             pinned.extend(refs);
@@ -4661,11 +4805,48 @@ impl Core {
         for seg_id in candidates {
             let committed = self.vlog_stats.total_bytes(seg_id);
             let mut metas: Vec<GcEntryMeta> = Vec::new();
-            self.vlog_reader.scan_segment_streaming(
+            // 块条目单独收：它们没有 key、不能单独搬（随分块表重写），只用于
+            // CDC 陈旧块回收统计（P1-①）。
+            let mut blocks: Vec<(u64, usize)> = Vec::new();
+            // 分块表条目的块描述符（与 `metas` 下标对齐），用于判定块存活性。
+            let mut chunk_descs: Vec<(usize, Vec<(u32, u32)>)> = Vec::new();
+            self.vlog_reader.scan_segment_raw(
                 seg_id,
                 committed,
-                |off, total, vlen, key, _value| {
-                    metas.push((off, total, key.to_vec(), vlen as usize));
+                |off, total, meta, key, zone| {
+                    use crate::types::vlog_entry::{
+                        VLOG_META_DEDUP_BLOCK, VLOG_META_DEDUP_CHUNKS,
+                    };
+                    if meta & VLOG_META_DEDUP_BLOCK != 0 {
+                        blocks.push((off, total));
+                        return Ok(());
+                    }
+                    if meta & VLOG_META_DEDUP_CHUNKS != 0 && zone.len() >= 6 {
+                        let count = u16::from_le_bytes([zone[4], zone[5]]) as usize;
+                        if count > 0 && zone.len() >= 6 + count * 12 {
+                            let descs: Vec<(u32, u32)> = (0..count)
+                                .map(|i| {
+                                    let b = 6 + i * 12 + 4;
+                                    (
+                                        u32::from_le_bytes([
+                                            zone[b],
+                                            zone[b + 1],
+                                            zone[b + 2],
+                                            zone[b + 3],
+                                        ]),
+                                        u32::from_le_bytes([
+                                            zone[b + 4],
+                                            zone[b + 5],
+                                            zone[b + 6],
+                                            zone[b + 7],
+                                        ]),
+                                    )
+                                })
+                                .collect();
+                            chunk_descs.push((metas.len(), descs));
+                        }
+                    }
+                    metas.push((off, total, key.to_vec(), zone.len()));
                     Ok(())
                 },
             )?;
@@ -4692,6 +4873,27 @@ impl Core {
                 }
                 live.push(alive);
                 if !alive {
+                    garbage_bytes += *total as u64;
+                }
+            }
+            // CDC 陈旧块回收（P1-①）：块没有 key，存活性取决于是否被**存活的**
+            // 分块表引用（同段；跨段引用由 pin 保护目标段，目标段不会被选中）。
+            // 存活分块表指向的块随表一起重写（算活字节，避免把活数据当垃圾反复搬）；
+            // 其余块是陈旧块，计入垃圾字节，本段回收时一并释放。
+            let mut live_block_offs: std::collections::BTreeSet<u64> =
+                std::collections::BTreeSet::new();
+            for (idx, descs) in &chunk_descs {
+                if !live.get(*idx).copied().unwrap_or(false) {
+                    continue;
+                }
+                for (belong_seg, boff) in descs {
+                    if *belong_seg == seg_id {
+                        live_block_offs.insert(*boff as u64);
+                    }
+                }
+            }
+            for (off, total) in &blocks {
+                if !live_block_offs.contains(off) {
                     garbage_bytes += *total as u64;
                 }
             }

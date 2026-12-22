@@ -645,6 +645,25 @@ impl VlogWriter {
             .collect()
     }
 
+    /// 覆盖某段的 out-refs（P1-① pin 精化用）：与旧值不同才标脏，
+    /// 空集表示清掉该源段的全部跨段边（`take_dirty_refs` 会产出空 `SegmentRefs`）。
+    pub fn set_out_refs(&mut self, seg_id: u32, refs: &[u32]) {
+        let set: BTreeSet<u32> = refs.iter().copied().filter(|r| *r != seg_id).collect();
+        let unchanged = match self.out_refs.get(&seg_id) {
+            Some(old) => *old == set,
+            None => set.is_empty(),
+        };
+        if unchanged {
+            return;
+        }
+        if set.is_empty() {
+            self.out_refs.remove(&seg_id);
+        } else {
+            self.out_refs.insert(seg_id, set);
+        }
+        self.dirty_refs.insert(seg_id);
+    }
+
     /// 当前活跃段的 out-refs（供上层在 `AddSegment` 同批写 `SegmentRefs`）。
     pub fn out_refs_of(&self, seg_id: u32) -> Vec<u32> {
         self.out_refs
