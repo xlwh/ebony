@@ -895,6 +895,154 @@ fn vlog_dir_bytes(dir: &Path) -> u64 {
     total
 }
 
+/// 开 delta 前缀增量编码的小参数配置（去重关，避免同值被整值引用先截胡）。
+fn delta_opts(dir: &Path) -> Options {
+    let mut o = dedup_opts(dir);
+    o.vlog_dedup = 0;
+    o.vlog_delta = 1;
+    o.vlog_delta_min_len = 256;
+    o
+}
+
+/// P2-②：同 key 版本化值只改尾部时写成 delta，读回/重开都还原正确。
+#[test]
+fn delta_values_are_encoded_and_read_back() {
+    let d = TempDir::new("delta_basic");
+    let db = DB::open(delta_opts(d.path())).unwrap();
+    let prefix = random_value(1001, 3072);
+    let make = |ver: u64| {
+        let mut v = prefix.clone();
+        v.extend_from_slice(&random_value(2000 + ver, 1024));
+        v
+    };
+    // 第 0 版是普通条目（建立基值），后续 9 版只改尾部 ⇒ delta。
+    db.put(b"ver", &make(0)).unwrap();
+    for ver in 1..10u64 {
+        let val = make(ver);
+        db.put(b"ver", &val).unwrap();
+        assert_eq!(
+            db.get(b"ver").unwrap().as_deref(),
+            Some(val.as_slice()),
+            "第 {ver} 版读错"
+        );
+    }
+    let st = db.stats();
+    assert!(
+        st.vlog_delta_values >= 9,
+        "后续版本应写成 delta：{}",
+        st.vlog_delta_values
+    );
+    assert!(
+        st.vlog_delta_saved_bytes >= 9 * 3000,
+        "delta 省下字节偏小：{}",
+        st.vlog_delta_saved_bytes
+    );
+
+    drop(db);
+    let db = DB::open(delta_opts(d.path())).unwrap();
+    assert_eq!(
+        db.get(b"ver").unwrap().as_deref(),
+        Some(make(9).as_slice()),
+        "重开后读错"
+    );
+}
+
+/// P2-②：delta 条目跨段引用基值（基值段被 pin）；GC 把 delta 解引用重写后仍正确。
+#[test]
+fn delta_survives_gc_and_reopen() {
+    let d = TempDir::new("delta_gc");
+    let mut o = delta_opts(d.path());
+    o.vlog_segment_bytes = 64 * 1024;
+    o.target_file_bytes = 4 * 1024;
+    let db = DB::open(o.clone()).unwrap();
+
+    let prefix = random_value(4242, 3072);
+    let make = |ver: u64| {
+        let mut v = prefix.clone();
+        v.extend_from_slice(&random_value(5000 + ver, 1024));
+        v
+    };
+    // 多轮覆盖 + 穿插唯一垃圾值把段顶满滚动，delta 条目跨段引用早期基值。
+    for ver in 0..20u64 {
+        db.put(b"ver", &make(ver)).unwrap();
+        db.put(
+            format!("j{ver:04}").as_bytes(),
+            &random_value(9000 + ver, 8192),
+        )
+        .unwrap();
+    }
+    db.flush().unwrap();
+    for ver in 0..20u64 {
+        db.put(
+            format!("j{ver:04}").as_bytes(),
+            &random_value(9500 + ver, 512),
+        )
+        .unwrap();
+    }
+    db.flush().unwrap();
+    assert!(
+        db.stats().vlog_delta_values >= 10,
+        "应有 delta 条目：{}",
+        db.stats().vlog_delta_values
+    );
+
+    let mut ran = 0;
+    while let Some(_out) = db.gc_once().unwrap() {
+        ran += 1;
+        if ran > 100 {
+            break;
+        }
+    }
+    assert!(ran > 0, "应能选到垃圾段");
+    assert_eq!(
+        db.get(b"ver").unwrap().as_deref(),
+        Some(make(19).as_slice()),
+        "GC 后读错"
+    );
+
+    drop(db);
+    let db = DB::open(o).unwrap();
+    assert_eq!(
+        db.get(b"ver").unwrap().as_deref(),
+        Some(make(19).as_slice()),
+        "GC + 重开后读错"
+    );
+}
+
+/// P2-②：delta 选项校验与小值不编码。
+#[test]
+fn delta_option_is_validated_and_min_len_respected() {
+    let d = TempDir::new("delta_validate");
+    let mut o = delta_opts(d.path());
+    o.vlog_delta = 2;
+    assert!(DB::open(o).is_err(), "vlog_delta 只接受 0/1");
+
+    let d = TempDir::new("delta_validate2");
+    let mut o = delta_opts(d.path());
+    o.vlog_delta_min_len = 63;
+    assert!(DB::open(o).is_err(), "vlog_delta_min_len 下限 64");
+
+    let d = TempDir::new("delta_validate3");
+    let mut o = delta_opts(d.path());
+    o.vlog_delta_min_len = 65537;
+    assert!(DB::open(o).is_err(), "vlog_delta_min_len 上限 65536");
+
+    // 值小于 min_len 时不走 delta（即使前后共享前缀）。
+    let d = TempDir::new("delta_min_len");
+    let mut o = delta_opts(d.path());
+    o.vlog_delta_min_len = 4096;
+    let db = DB::open(o).unwrap();
+    let prefix = random_value(777, 1024);
+    let mut v0 = prefix.clone();
+    v0.extend_from_slice(&random_value(1, 1024));
+    let mut v1 = prefix.clone();
+    v1.extend_from_slice(&random_value(2, 1024));
+    db.put(b"k", &v0).unwrap();
+    db.put(b"k", &v1).unwrap();
+    assert_eq!(db.stats().vlog_delta_values, 0, "小于 min_len 不应编码");
+    assert_eq!(db.get(b"k").unwrap().as_deref(), Some(v1.as_slice()));
+}
+
 /// P1-①：源段还活着但引用条目已死时，陈旧 pin 要被精化清掉，目标段才可回收。
 #[test]
 fn stale_pin_is_refined_for_live_source_segment() {

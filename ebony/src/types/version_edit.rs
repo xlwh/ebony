@@ -248,11 +248,16 @@ pub const VLOG_FORMAT_ENTRY_DEDUP: u8 = 2;
 pub const VLOG_FORMAT_ENTRY_CDC: u8 = 4;
 /// 段内含 **CDC 去重块** entry（key 恒为空）。
 pub const VLOG_FORMAT_ENTRY_BLOCK: u8 = 8;
+/// 段内含 **delta 前缀增量** entry（P2-②）。
+pub const VLOG_FORMAT_ENTRY_DELTA: u8 = 16;
 /// 同时含压缩 entry 与引用 entry（位掩码取或的结果）。
 pub const VLOG_FORMAT_ENTRY_ZSTD_DEDUP: u8 = VLOG_FORMAT_ENTRY_ZSTD | VLOG_FORMAT_ENTRY_DEDUP;
 /// 当前二进制认识的格式上限（含）。
-pub const VLOG_FORMAT_MAX_KNOWN: u8 =
-    VLOG_FORMAT_ENTRY_ZSTD | VLOG_FORMAT_ENTRY_DEDUP | VLOG_FORMAT_ENTRY_CDC | VLOG_FORMAT_ENTRY_BLOCK;
+pub const VLOG_FORMAT_MAX_KNOWN: u8 = VLOG_FORMAT_ENTRY_ZSTD
+    | VLOG_FORMAT_ENTRY_DEDUP
+    | VLOG_FORMAT_ENTRY_CDC
+    | VLOG_FORMAT_ENTRY_BLOCK
+    | VLOG_FORMAT_ENTRY_DELTA;
 
 /// 段内 entry 的存储格式（[`VLOG_FORMAT_RAW`] / [`VLOG_FORMAT_ENTRY_ZSTD`] /
 /// [`VLOG_FORMAT_ENTRY_DEDUP`] / [`VLOG_FORMAT_ENTRY_ZSTD_DEDUP`] /
@@ -757,6 +762,7 @@ mod tests {
             VLOG_FORMAT_ENTRY_ZSTD_DEDUP,
             VLOG_FORMAT_ENTRY_CDC,
             VLOG_FORMAT_ENTRY_BLOCK,
+            VLOG_FORMAT_ENTRY_DELTA,
             VLOG_FORMAT_MAX_KNOWN,
         ] {
             let mut m = segment_meta(5);
@@ -916,14 +922,14 @@ mod tests {
     #[test]
     fn segment_unknown_vlog_format_is_rejected() {
         // 老版本靠这条拒绝"含新格式 entry 的库"，避免把未知字节当值读出来。
-        // 0x10 超出 `VLOG_FORMAT_MAX_KNOWN`（0x0F，压缩/去重/CDC/块四位掩码）。
+        // 0x20 超出 `VLOG_FORMAT_MAX_KNOWN`（0x1F，压缩/去重/CDC/块/delta 五位掩码）。
         let mut buf = Vec::new();
         segment_meta(5).encode_into(&mut buf);
         let end = buf.len();
-        buf[end - 7] = 16;
+        buf[end - 7] = 32;
         assert!(matches!(
             SegmentMeta::decode_from(&buf, 0),
-            Err(DecodeError::BadPadding { byte: 16 })
+            Err(DecodeError::BadPadding { byte: 32 })
         ));
     }
 

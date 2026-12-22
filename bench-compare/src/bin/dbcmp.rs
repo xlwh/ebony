@@ -98,6 +98,10 @@ struct Args {
     vlog_cold_compression: u8,
     vlog_cdc_cold_only: u8,
     vlog_cdc_compress: u8,
+    /// vLog delta 前缀增量编码（P2-②）：0 = 关，1 = 开。
+    vlog_delta: u8,
+    /// 小于该长度的值不做 delta 编码。
+    vlog_delta_min_len: u32,
     sync: bool,
     /// `Options::flush_sync`：flush 是否同步落盘（默认 1，与历史行为一致）。
     flush_sync: bool,
@@ -156,6 +160,8 @@ impl Default for Args {
             vlog_cold_compression: 0,
             vlog_cdc_cold_only: 0,
             vlog_cdc_compress: 0,
+            vlog_delta: 0,
+            vlog_delta_min_len: 256,
             vlog_verify: 0,
             mmap_advice: ebony::options::MapAdvice::WillNeed,
             group_commit: true,
@@ -227,6 +233,10 @@ fn parse_args() -> Args {
             }
             "--vlog_cdc_compress" => {
                 a.vlog_cdc_compress = v().parse().unwrap_or(a.vlog_cdc_compress)
+            }
+            "--vlog_delta" => a.vlog_delta = v().parse().unwrap_or(a.vlog_delta),
+            "--vlog_delta_min_len" => {
+                a.vlog_delta_min_len = v().parse().unwrap_or(a.vlog_delta_min_len)
             }
             "--sync" => a.sync = v().parse::<u8>().unwrap_or(1) != 0,
             "--flush_sync" => a.flush_sync = v().parse::<u8>().unwrap_or(1) != 0,
@@ -483,6 +493,8 @@ fn opts(a: &Args) -> Options {
     o.vlog_cold_compression = a.vlog_cold_compression;
     o.vlog_cdc_cold_only = a.vlog_cdc_cold_only;
     o.vlog_cdc_compress = a.vlog_cdc_compress;
+    o.vlog_delta = a.vlog_delta;
+    o.vlog_delta_min_len = a.vlog_delta_min_len;
     o.vlog_verify_entries = a.vlog_verify;
     o.mmap_advice = a.mmap_advice;
     o.background_compaction = a.bg_compaction;

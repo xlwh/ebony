@@ -207,6 +207,9 @@ impl VlogReader {
                 "seg {seg_id} off {offset}: 块条目不是用户值"
             )));
         }
+        if parsed.is_delta() {
+            return self.materialize_delta(map, seg_id, offset, parsed, out);
+        }
         if !parsed.is_dedup_ref() {
             return self.materialize_value(seg_id, offset, parsed, out);
         }
@@ -241,7 +244,13 @@ impl VlogReader {
             )));
         }
         let start = out.len();
-        if let Err(e) = self.materialize_value(target_seg, target_off as u64, &target, out) {
+        // 目标允许是 delta（引用 → delta → 普通基值，最多两跳；delta 基值禁止再解引用，无环）。
+        let res = if target.is_delta() {
+            self.materialize_delta(read_map, target_seg, target_off as u64, &target, out)
+        } else {
+            self.materialize_value(target_seg, target_off as u64, &target, out)
+        };
+        if let Err(e) = res {
             out.truncate(start);
             return Err(e);
         }
@@ -250,6 +259,65 @@ impl VlogReader {
             out.truncate(start);
             return Err(VlogError::Corrupt(format!(
                 "seg {seg_id} off {offset}: 引用声明 {logical_len} 字节，目标解出 {got} 字节"
+            )));
+        }
+        Ok(())
+    }
+
+    /// 解码 delta（前缀增量）条目（P2-②）。
+    ///
+    /// 值区 = `[logical_len][base_seg][base_off][prefix_len][suffix]`，逻辑值等于
+    /// 基值前 `prefix_len` 字节 + `suffix`。基值必须是**未压缩且非引用/分块/增量**的
+    /// 普通条目（不允许链式）；同段时要求 `base_off < offset`。
+    fn materialize_delta(
+        &self,
+        map: Option<&Arc<dyn MappedBytes>>,
+        seg_id: u32,
+        offset: u64,
+        parsed: &ParsedVlogEntry<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), VlogError> {
+        let (logical_len, base_seg, base_off, prefix_len, suffix) = parsed.delta_ref()?;
+        if base_seg == seg_id && base_off as u64 >= offset {
+            return Err(VlogError::Corrupt(format!(
+                "seg {seg_id} off {offset}: delta 基值 {base_off} 不在前方"
+            )));
+        }
+        let base_map = if base_seg == seg_id {
+            None
+        } else {
+            self.map_of(base_seg)
+        };
+        let read_map = if base_seg == seg_id {
+            map
+        } else {
+            base_map.as_ref()
+        };
+        let entry = self.read_entry_at(read_map, base_seg, base_off as u64)?;
+        let base = parse_entry(&entry, 0)?;
+        if base.meta
+            & (crate::types::vlog_entry::VLOG_META_READER_MASK
+                | crate::types::vlog_entry::VLOG_META_COMPRESSED)
+            != 0
+        {
+            return Err(VlogError::Corrupt(format!(
+                "seg {seg_id} off {offset}: delta 基值 ({base_seg},{base_off}) 必须是未压缩普通条目"
+            )));
+        }
+        if base.value.len() < prefix_len {
+            return Err(VlogError::Corrupt(format!(
+                "seg {seg_id} off {offset}: delta 前缀 {prefix_len} 超出基值长度 {}",
+                base.value.len()
+            )));
+        }
+        let start = out.len();
+        out.extend_from_slice(&base.value[..prefix_len]);
+        out.extend_from_slice(suffix);
+        if (out.len() - start) as u64 != logical_len {
+            let got = out.len() - start;
+            out.truncate(start);
+            return Err(VlogError::Corrupt(format!(
+                "seg {seg_id} off {offset}: delta 声明 {logical_len} 字节，拼出 {got} 字节"
             )));
         }
         Ok(())
@@ -301,9 +369,9 @@ impl VlogReader {
         let map = self.map_of(seg_id);
         let entry = self.read_entry_at(map.as_ref(), seg_id, off)?;
         let p = parse_entry(&entry, 0)?;
-        if p.is_dedup_ref() || p.is_chunked() {
+        if p.is_dedup_ref() || p.is_chunked() || p.is_delta() {
             return Err(VlogError::Corrupt(format!(
-                "seg {seg_id} off {off}: 块条目不能是引用/分块表"
+                "seg {seg_id} off {off}: 块条目不能是引用/分块表/增量"
             )));
         }
         if p.is_block() {
@@ -634,7 +702,7 @@ impl VlogReader {
             match parse_entry(&buf, 0) {
                 Ok(e) => {
                     let meta = e.meta;
-                    if meta & crate::types::vlog_entry::VLOG_META_DEDUP_MASK != 0 {
+                    if meta & crate::types::vlog_entry::VLOG_META_READER_MASK != 0 {
                         off += e.total_len as u64;
                         continue;
                     }

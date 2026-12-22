@@ -25,6 +25,7 @@
 //! | 15 | `vlog_compression ∈ {0,1}`、`level ∈ [-7,19]`、`min_len ≤ 64KB` | 非法档位/阈值静默失效 |
 //! | 16 | `vlog_dedup ∈ {0,1}`、`dedup_min_len ∈ [64B, 64KB]` | 引用本身 12B，阈值过小纯放大 |
 //! | 17 | `vlog_cdc ∈ {0,1}`、`cdc_min_len ∈ [64B, 1MB]`、`cdc_chunk ∈ [256B, 64KB]` | 块长越界导致命中率归零或表项过大 |
+//! | 19 | `vlog_delta ∈ {0,1}`、`delta_min_len ∈ [64B, 64KB]` | 阈值过小纯放大（16B 头 + 后缀） |
 
 use crate::db::Options;
 use std::fmt;
@@ -357,6 +358,22 @@ pub fn validate(o: &Options) -> Result<(), OptionsError> {
             reason: format!("只支持 0（关）/ 1（开），当前 {}", o.vlog_cdc_compress),
         });
     }
+    // 19（P2-②）：delta 前缀增量编码
+    if o.vlog_delta > 1 {
+        return Err(OptionsError::Invalid {
+            field: "vlog_delta",
+            reason: format!("只支持 0（关）/ 1（开），当前 {}", o.vlog_delta),
+        });
+    }
+    if o.vlog_delta_min_len < 64 || o.vlog_delta_min_len as u64 > 64 * 1024 {
+        return Err(OptionsError::Invalid {
+            field: "vlog_delta_min_len",
+            reason: format!(
+                "必须在 [64, 65536]（delta 头本身 16B，太小不划算），当前 {}",
+                o.vlog_delta_min_len
+            ),
+        });
+    }
     if !cfg!(feature = "zstd") && (o.vlog_cold_compression != 0 || o.vlog_cdc_compress != 0) {
         return Err(OptionsError::Invalid {
             field: if o.vlog_cold_compression != 0 {
@@ -512,6 +529,18 @@ impl OptionsBuilder {
     /// CDC 块同时 zstd 压缩（P1-②，0 = 关，1 = 开）。
     pub fn vlog_cdc_compress(mut self, v: u8) -> Self {
         self.opts.vlog_cdc_compress = v;
+        self
+    }
+
+    /// delta 前缀增量编码（P2-②，0 = 关，1 = 开）。
+    pub fn vlog_delta(mut self, v: u8) -> Self {
+        self.opts.vlog_delta = v;
+        self
+    }
+
+    /// 小于该长度的值不做 delta 编码（默认 256B，范围 [64B, 64KB]）。
+    pub fn vlog_delta_min_len(mut self, v: u32) -> Self {
+        self.opts.vlog_delta_min_len = v;
         self
     }
 

@@ -65,6 +65,9 @@ VCDC_CHUNK=${VCDC_CHUNK:-2048}
 VCOLD=${VCOLD:-0}
 VCDC_COLD_ONLY=${VCDC_COLD_ONLY:-0}
 VCDC_COMPRESS=${VCDC_COMPRESS:-0}
+# vLog delta 前缀增量编码（仅 ebony 侧有，P2-②）：0 = 关，1 = 开。
+VDELTA=${VDELTA:-0}
+VDELTA_MIN_LEN=${VDELTA_MIN_LEN:-256}
 
 EBN_COMMON=(--num "$NUM" --value_size "$VSIZE" --inline_max "$MIN_BLOB"
   --block_size "$BLOCK" --target_file_size "$TARGET_FILE" --write_buffer "$WRITE_BUF"
@@ -75,7 +78,8 @@ EBN_COMMON=(--num "$NUM" --value_size "$VSIZE" --inline_max "$MIN_BLOB"
   --vlog_dedup "$VDEDUP" --vlog_dedup_min_len "$VDEDUP_MIN_LEN"
   --vlog_cdc "$VCDC" --vlog_cdc_min_len "$VCDC_MIN_LEN" --vlog_cdc_chunk "$VCDC_CHUNK"
   --vlog_cold_compression "$VCOLD" --vlog_cdc_cold_only "$VCDC_COLD_ONLY"
-  --vlog_cdc_compress "$VCDC_COMPRESS")
+  --vlog_cdc_compress "$VCDC_COMPRESS"
+  --vlog_delta "$VDELTA" --vlog_delta_min_len "$VDELTA_MIN_LEN")
 DBB_COMMON=(--num="$NUM" --value_size="$VSIZE" --enable_blob_files=1
   --min_blob_size="$MIN_BLOB" --blob_file_size="$BLOB_FILE"
   --compression_type="$RCOMP" --blob_compression_type="$RCOMP"
@@ -113,6 +117,7 @@ fi
   echo "vlog_dedup=ebony:$VDEDUP/min$VDEDUP_MIN_LEN（ebony 独有的整值去重，可跨段，rocksdb 无对应能力）"
   echo "vlog_cdc=ebony:$VCDC/min$VCDC_MIN_LEN/chunk$VCDC_CHUNK（ebony 独有的 CDC 分块去重，rocksdb 无对应能力）"
   echo "vlog_cold=ebony:comp=$VCOLD/cdc_cold_only=$VCDC_COLD_ONLY/cdc_compress=$VCDC_COMPRESS（ebony 独有的冷段写优化）"
+  echo "vlog_delta=ebony:$VDELTA/min$VDELTA_MIN_LEN（ebony 独有的前缀增量编码，rocksdb 无对应能力）"
   echo "ebony=$(sha256sum "$EBN" 2>/dev/null | cut -d' ' -f1)"
   echo "rocksdb_db_bench=$(sha256sum "$DBB" 2>/dev/null | cut -d' ' -f1)"
 } > "$OUT/env.txt"
@@ -202,7 +207,7 @@ measure() {
   rm -f "$opsf" "$p50f" "$p99f" "$wf" "$dbf"
 }
 
-echo "=== 配置：num=$NUM value=$VSIZE reads=$READS seek=$SEEK seek_reads=$SEEK_READS threads=$THREADS repeat=$REPEAT taskset=${TASKSET_CPU:-none} drop_cache=${DROP_CACHE:-1} value_pattern=$VPAT comp=ebony:$COMP/rocks:$RCOMP vlog_comp=ebony:$VCOMP@L$VCOMP_LEVEL vlog_dedup=$VDEDUP vlog_cdc=$VCDC vlog_cold=$VCOLD/$VCDC_COLD_ONLY/$VCDC_COMPRESS ==="
+echo "=== 配置：num=$NUM value=$VSIZE reads=$READS seek=$SEEK seek_reads=$SEEK_READS threads=$THREADS repeat=$REPEAT taskset=${TASKSET_CPU:-none} drop_cache=${DROP_CACHE:-1} value_pattern=$VPAT comp=ebony:$COMP/rocks:$RCOMP vlog_comp=ebony:$VCOMP@L$VCOMP_LEVEL vlog_dedup=$VDEDUP vlog_cdc=$VCDC vlog_cold=$VCOLD/$VCDC_COLD_ONLY/$VCDC_COMPRESS vlog_delta=$VDELTA ==="
 echo "=== 配平：min_blob=$MIN_BLOB blob_file=$BLOB_FILE block=$BLOCK target=$TARGET_FILE wbuf=$WRITE_BUF bloom=$BLOOM 压缩=ebony:$COMP/rocks:$RCOMP sync=off vlog_comp=ebony:$VCOMP@L$VCOMP_LEVEL ==="
 echo "=== 环境：$(cat /proc/loadavg) ==="
 

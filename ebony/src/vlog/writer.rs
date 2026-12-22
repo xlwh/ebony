@@ -24,12 +24,13 @@ use crate::io::{IoBackend, OpenOpts, SyncKind, UnifiedFile};
 use crate::types::value_ref::ValueRef;
 use crate::types::version_edit::{
     SegmentMeta, SegmentState, VLOG_FORMAT_ENTRY_BLOCK, VLOG_FORMAT_ENTRY_CDC,
-    VLOG_FORMAT_ENTRY_DEDUP, VLOG_FORMAT_ENTRY_ZSTD, VLOG_FORMAT_RAW,
+    VLOG_FORMAT_ENTRY_DEDUP, VLOG_FORMAT_ENTRY_DELTA, VLOG_FORMAT_ENTRY_ZSTD, VLOG_FORMAT_RAW,
 };
 use crate::types::vlog_entry::{
-    append_entry, encoded_len, VLOG_CHUNK_DESC_LEN, VLOG_CHUNK_HDR_LEN, VLOG_HEADER_SIZE,
-    VLOG_META_COMPRESSED, VLOG_META_DEDUP_BLOCK, VLOG_META_DEDUP_CHUNKS, VLOG_META_DEDUP_MASK,
-    VLOG_META_DEDUP_REF, VLOG_REF_ZONE_LEN, VLOG_VALUE_LEN_PREFIX,
+    append_entry, encoded_len, VLOG_CHUNK_DESC_LEN, VLOG_CHUNK_HDR_LEN, VLOG_DELTA_HDR_LEN,
+    VLOG_HEADER_SIZE, VLOG_META_COMPRESSED, VLOG_META_DEDUP_BLOCK, VLOG_META_DEDUP_CHUNKS,
+    VLOG_META_DEDUP_REF, VLOG_META_DELTA, VLOG_META_READER_MASK, VLOG_REF_ZONE_LEN,
+    VLOG_VALUE_LEN_PREFIX,
 };
 #[cfg(feature = "zstd")]
 use crate::types::vlog_entry::{VLOG_CODEC_ZSTD, VLOG_META_CODEC_SHIFT};
@@ -68,6 +69,8 @@ struct Active {
     has_cdc: bool,
     /// 本段是否出现过 CDC 去重块条目。
     has_block: bool,
+    /// 本段是否出现过 delta 前缀增量条目（P2-②）。
+    has_delta: bool,
 }
 
 /// vLog 逐条压缩参数（方案 §2.6）。
@@ -150,6 +153,48 @@ impl Default for VlogCdc {
         }
     }
 }
+
+/// vLog **delta 前缀增量编码**参数（P2-②）。
+///
+/// 语义：同一 key 的新值与上一版普通值（基值）公共前缀 ≥ [`DELTA_MIN_PREFIX`]
+/// 且编码后明显更省时，只写 `[头 16B][后缀]`；读取时从基值（同段或跨段）拼回。
+///
+/// 三条边界：
+/// - **基值必须是未压缩普通条目**（不链式：增量不能以增量/引用/分块/压缩为基值）；
+/// - **基值所在段被 `SegmentRefs` pin 住**（与整值去重同一套 pin 机制），
+///   基值条目在 GC 判活时随增量存亡（增量被打包成值时基值不再被依赖）；
+/// - **只走热写路径**：GC 冷搬迁不建 delta 依赖（避免冷段互相钉死）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VlogDelta {
+    /// `false` = 不做 delta（默认）。
+    pub enabled: bool,
+    /// 小于该长度的值不做 delta（16B 头 + 后缀不划算）。
+    pub min_len: usize,
+}
+
+impl Default for VlogDelta {
+    fn default() -> Self {
+        VlogDelta {
+            enabled: false,
+            min_len: 256,
+        }
+    }
+}
+
+/// delta 基值候选：上一版普通条目的物理位置 + 值副本（供求公共前缀）。
+#[derive(Debug, Clone)]
+struct DeltaBase {
+    seg: u32,
+    off: u32,
+    value: Vec<u8>,
+}
+
+/// delta 生效所需的最小公共前缀长度（太短省不下字节）。
+const DELTA_MIN_PREFIX: usize = 32;
+/// delta 基值缓存：最多缓存多少个 key 的上一版普通值（FIFO 淘汰）。
+const DELTA_MAX_KEYS: usize = 128;
+/// delta 基值缓存：单个基值最大字节数（更大的值不缓存，避免内存膨胀）。
+const DELTA_MAX_BASE: usize = 64 * 1024;
 
 /// 去重表的默认条目上限：挡住 `min_len` 开得过小导致的内存膨胀。
 ///
@@ -272,6 +317,14 @@ pub struct VlogWriter {
     /// CDC 块也做 zstd 压缩（P1-②：压缩与分块可叠放），压缩级别。
     cdc_block_compress: bool,
     cdc_block_level: i32,
+    /// delta 前缀增量编码参数（P2-②）。
+    delta: VlogDelta,
+    /// delta 基值表：key → 上一版普通值的物理位置 + 值缓存（有界）。
+    delta_bases: HashMap<Vec<u8>, DeltaBase>,
+    /// 基值表的 FIFO 淘汰队列（按插入顺序）。
+    delta_fifo: VecDeque<Vec<u8>>,
+    /// 冷搬迁上下文中禁止建 delta 依赖（`append_cold` 期间为 true）。
+    suppress_delta: bool,
     /// 去重索引：值/块指纹 → 目标位置 + 最近访问序号，**跨段存活**。
     ///
     /// 指向的段被 GC 释放时由 [`Self::release_seg_id`] 摘除；达到上限后按
@@ -302,6 +355,9 @@ pub struct VlogWriter {
     dedup_refs: u64,
     /// 引用省下的字节数（`logical_len - 引用值区`，累加）。
     dedup_saved_bytes: u64,
+    /// 写成 delta 前缀增量的条目数 / 相对整值省下的字节数。
+    delta_values: u64,
+    delta_saved_bytes: u64,
     /// 写成 CDC 分块表的值数 / 块数 / 块命中数 / 省下字节数。
     cdc_values: u64,
     cdc_chunks: u64,
@@ -338,6 +394,9 @@ fn seg_format(a: &Active) -> u8 {
     if a.has_block {
         f |= VLOG_FORMAT_ENTRY_BLOCK;
     }
+    if a.has_delta {
+        f |= VLOG_FORMAT_ENTRY_DELTA;
+    }
     f
 }
 
@@ -370,6 +429,10 @@ impl VlogWriter {
             cdc_cold_only: false,
             cdc_block_compress: false,
             cdc_block_level: 1,
+            delta: VlogDelta::default(),
+            delta_bases: HashMap::new(),
+            delta_fifo: VecDeque::new(),
+            suppress_delta: false,
             dedup_index: HashMap::new(),
             dedup_tick: 0,
             dedup_lru: VecDeque::new(),
@@ -384,6 +447,8 @@ impl VlogWriter {
             uncompressed_bytes: 0,
             dedup_refs: 0,
             dedup_saved_bytes: 0,
+            delta_values: 0,
+            delta_saved_bytes: 0,
             cdc_values: 0,
             cdc_chunks: 0,
             cdc_chunk_refs: 0,
@@ -422,6 +487,21 @@ impl VlogWriter {
     pub fn set_cdc_block_compress(&mut self, enabled: bool, level: i32) {
         self.cdc_block_compress = enabled;
         self.cdc_block_level = level;
+    }
+
+    /// 设置 delta 前缀增量编码参数（P2-②，必须在第一次 `append` 之前调用）。
+    pub fn set_delta(&mut self, cfg: VlogDelta) {
+        self.delta = cfg;
+    }
+
+    /// 写成 delta 前缀增量的条目数。
+    pub fn delta_values(&self) -> u64 {
+        self.delta_values
+    }
+
+    /// delta 相对整值省下的字节数。
+    pub fn delta_saved_bytes(&self) -> u64 {
+        self.delta_saved_bytes
     }
 
     /// 写成引用的条目数。
@@ -510,6 +590,8 @@ impl VlogWriter {
     /// （避免把搬过去的整值又引用回正在被回收的旧段，导致该段永远 pin 住）。
     pub fn forget_segment(&mut self, seg_id: u32) {
         self.dedup_index.retain(|_, s| s.seg != seg_id);
+        // delta 基值落在该段上的候选一并失效（基值会被搬走/删除，旧偏移会悬空）。
+        self.delta_bases.retain(|_, b| b.seg != seg_id);
     }
 
     /// 设置去重索引条目上限（P1-④：达到上限按 LRU 淘汰，默认 [`DEDUP_MAX_ENTRIES`]）。
@@ -869,10 +951,13 @@ impl VlogWriter {
     ///   只在这里生效，热写路径不付压缩/切块成本；
     /// - 去重仍按整值索引先试引用，保证跨段去重收益不丢。
     pub fn append_cold(&mut self, key: &[u8], value: &[u8]) -> Result<ValueRef, VlogError> {
-        let prev = self.cold_ctx;
+        let prev_cold = self.cold_ctx;
+        let prev_sup = self.suppress_delta;
         self.cold_ctx = true;
+        self.suppress_delta = true;
         let res = self.append_cold_inner(key, value);
-        self.cold_ctx = prev;
+        self.cold_ctx = prev_cold;
+        self.suppress_delta = prev_sup;
         res
     }
 
@@ -935,8 +1020,17 @@ impl VlogWriter {
         Ok(None)
     }
 
-    /// 常规路径：按配置先试 zstd，压不动就存原文。
+    /// 常规路径：先试 delta（P2-②，仅热写路径），再按配置试 zstd，压不动就存原文。
     fn append_plain(&mut self, key: &[u8], value: &[u8]) -> Result<ValueRef, VlogError> {
+        // P2-②：有同 key 基值且公共前缀够长时写前缀增量（冷搬迁不建 delta 依赖）。
+        if self.delta.enabled
+            && !self.suppress_delta
+            && value.len() >= self.delta.min_len
+        {
+            if let Some(r) = self.try_append_delta(key, value)? {
+                return Ok(r);
+            }
+        }
         let cfg = self.compression;
         if cfg.enabled && value.len() >= cfg.min_len {
             // 没有 zstd 特性时 `Options::validate` 已经拒绝开启压缩，这里直接走原文。
@@ -952,7 +1046,81 @@ impl VlogWriter {
                 // 压不动（随机数据 / 编码器创建失败）：按原样存，零损失。
             }
         }
-        self.append_zone(key, value, 0, value.len())
+        let r = self.append_zone(key, value, 0, value.len())?;
+        // 原文条目才可作为后续 delta 的基值（压缩/引用/分块条目都不满足"未压缩普通条目"）。
+        self.remember_delta_base(key, &r, value);
+        Ok(r)
+    }
+
+    /// delta 前缀增量编码（P2-②）：与同 key 上一版普通值求公共前缀，够长且明显更省
+    /// 就写 `[logical_len][base_seg][base_off][prefix_len][suffix]`，返回 `None` 表示不划算。
+    fn try_append_delta(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<Option<ValueRef>, VlogError> {
+        let (zone, base_seg) = {
+            let Some(base) = self.delta_bases.get(key) else {
+                return Ok(None);
+            };
+            if !self.live_segs.contains(&base.seg) {
+                return Ok(None);
+            }
+            let limit = base.value.len().min(value.len());
+            let mut p = 0usize;
+            while p < limit && base.value[p] == value[p] {
+                p += 1;
+            }
+            if p < DELTA_MIN_PREFIX {
+                return Ok(None);
+            }
+            let suffix = &value[p..];
+            let zone_len = VLOG_DELTA_HDR_LEN + suffix.len();
+            // 只有明显更省才写 delta（至少省 16B 以上），否则存原文更简单也利于做新基值。
+            if zone_len + 16 > value.len() {
+                return Ok(None);
+            }
+            if encoded_len(key.len(), zone_len) as u64 > self.seg_size - RESERVED_TAIL {
+                return Ok(None);
+            }
+            let mut zone = Vec::with_capacity(zone_len);
+            zone.extend_from_slice(&(value.len() as u32).to_le_bytes());
+            zone.extend_from_slice(&base.seg.to_le_bytes());
+            zone.extend_from_slice(&base.off.to_le_bytes());
+            zone.extend_from_slice(&(p as u32).to_le_bytes());
+            zone.extend_from_slice(suffix);
+            (zone, base.seg)
+        };
+        let logical_len = value.len();
+        let zone_len = zone.len();
+        let r = self.append_zone(key, &zone, VLOG_META_DELTA, logical_len)?;
+        // 跨段依赖：与整值去重同一套 pin（源段 → 基值段），基值段在增量存活期间不被回收。
+        self.note_ref_from(r.seg_id(), base_seg);
+        self.delta_values += 1;
+        self.delta_saved_bytes += (logical_len - zone_len) as u64;
+        Ok(Some(r))
+    }
+
+    /// 把一条原文普通条目登记为该 key 的 delta 基值候选（有界 FIFO 淘汰）。
+    fn remember_delta_base(&mut self, key: &[u8], r: &ValueRef, value: &[u8]) {
+        if value.len() > DELTA_MAX_BASE || r.offset() > u32::MAX as u64 {
+            return;
+        }
+        let base = DeltaBase {
+            seg: r.seg_id(),
+            off: r.offset() as u32,
+            value: value.to_vec(),
+        };
+        if self.delta_bases.insert(key.to_vec(), base).is_none() {
+            self.delta_fifo.push_back(key.to_vec());
+        }
+        while self.delta_bases.len() > DELTA_MAX_KEYS {
+            let Some(old) = self.delta_fifo.pop_front() else {
+                break;
+            };
+            // 队列是 FIFO 的惰性删除：已失效（被 forget_segment 摘掉）的项直接跳过。
+            self.delta_bases.remove(&old);
+        }
     }
 
     /// 把"值区"编码进活跃段。
@@ -985,11 +1153,11 @@ impl VlogWriter {
             )));
         }
         let meta = entry[4];
-        if meta & VLOG_META_DEDUP_MASK != 0 {
-            // 引用/分块表的段号+偏移、块条目的位置都是"相对当前布局"的，原样搬家会
-            // 指错段或让引用方落到旧偏移；必须先解引用/拼接再重写。
+        if meta & VLOG_META_READER_MASK != 0 {
+            // 引用/分块表的段号+偏移、delta 的基值位置、块条目的位置都是"相对当前布局"的，
+            // 原样搬家会指错段或让引用方落到旧偏移；必须先解引用/拼接再重写。
             return Err(VlogError::Corrupt(
-                "引用/分块/块条目不能用 append_raw 搬运，须先解引用".to_string(),
+                "引用/分块/块/delta 条目不能用 append_raw 搬运，须先解引用".to_string(),
             ));
         }
         let klen = u16::from_le_bytes([entry[5], entry[6]]) as usize;
@@ -1063,6 +1231,9 @@ impl VlogWriter {
             }
             if meta & VLOG_META_DEDUP_BLOCK != 0 {
                 a.has_block = true;
+            }
+            if meta & VLOG_META_DELTA != 0 {
+                a.has_delta = true;
             }
             (a.seg_id, offset)
         };
@@ -1201,6 +1372,7 @@ impl VlogWriter {
             has_dedup: false,
             has_cdc: false,
             has_block: false,
+            has_delta: false,
         });
         Ok(())
     }

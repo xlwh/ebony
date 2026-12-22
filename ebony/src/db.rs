@@ -205,6 +205,10 @@ pub struct DbStats {
     pub vlog_cdc_chunk_refs: u64,
     /// CDC 省下的字节数（`值长 - 分块表值区`，累加）。
     pub vlog_cdc_saved_bytes: u64,
+    /// 写成 **delta 前缀增量**的条目数（P2-②）。
+    pub vlog_delta_values: u64,
+    /// delta 相对整值省下的字节数（累加）。
+    pub vlog_delta_saved_bytes: u64,
     /// 解压失败次数（“能过 CRC 但解不开”）。
     pub vlog_decompress_errors: u64,
     pub open_tables: usize,
@@ -481,6 +485,15 @@ pub struct Options {
     /// CDC 块同时启用 zstd 压缩（P1-②：分块与压缩可叠放）：0 = 关（默认），1 = 开。
     /// 块按 `vlog_compression_level` 压缩，压不动回退原样块。
     pub vlog_cdc_compress: u8,
+    /// vLog **delta 前缀增量编码**（P2-②）：0 = 关（默认），1 = 开。
+    ///
+    /// 同一 key 的新值与上一版普通值（缓存于 writer 内的有界基值表）公共前缀
+    /// ≥ 32B 且明显更省时，只写 `[头 16B][后缀]`，读取时拼回基值前缀。
+    /// 适用于"版本化值/只改尾部少量字节"的写负载；基值必须是未压缩普通条目
+    /// （不链式），基值所在段被 `SegmentRefs` pin 住。
+    pub vlog_delta: u8,
+    /// delta 编码的最小值长（默认 256B，范围 [64B, 64KB]）。
+    pub vlog_delta_min_len: u32,
     /// 自动 vLog GC（S5）：后台 worker 在**空闲窗口**里自己跑一轮 GC。
     ///
     /// 触发条件：开关打开 + 只读库除外 + 距最近一次写入 ≥
@@ -668,6 +681,8 @@ impl Options {
             vlog_cold_compression: 0,
             vlog_cdc_cold_only: 0,
             vlog_cdc_compress: 0,
+            vlog_delta: 0,
+            vlog_delta_min_len: 256,
             // 默认关：自动回收会改变磁盘状态，先给开关做 A/B（S5）。
             vlog_gc_auto: false,
             vlog_gc_idle_ms: 3000,
@@ -785,17 +800,20 @@ enum GcPayload {
     Value(Vec<u8>),
 }
 
-/// 从一条原始条目（meta + 原始值区）提取它**跨段引用**的目标段号（P1-①）。
+/// 从一条原始条目（meta + 原始值区）提取它**跨段引用**的目标段号（P1-① / P2-②）。
 ///
-/// 覆盖整值去重引用 `[logical_len][seg][off]` 与分块表
-/// `[logical_len][count]` + `count×[len][seg][off]`；普通值/压缩值/块没有跨段引用。
+/// 覆盖整值去重引用 `[logical_len][seg][off]`、分块表
+/// `[logical_len][count]` + `count×[len][seg][off]` 与 delta
+/// `[logical_len][base_seg][base_off][prefix_len]`；普通值/压缩值/块没有跨段引用。
 /// 返回 `Err(())` 表示形态异常（调用方必须保守保留原 pin）。
 fn entry_out_targets(
     meta: u8,
     zone: &[u8],
     out: &mut std::collections::BTreeSet<u32>,
 ) -> Result<(), ()> {
-    use crate::types::vlog_entry::{VLOG_META_DEDUP_CHUNKS, VLOG_META_DEDUP_REF};
+    use crate::types::vlog_entry::{
+        VLOG_META_DEDUP_CHUNKS, VLOG_META_DEDUP_REF, VLOG_META_DELTA,
+    };
     if meta & VLOG_META_DEDUP_REF != 0 {
         if zone.len() < 12 {
             return Err(());
@@ -813,6 +831,11 @@ fn entry_out_targets(
             let b = 6 + i * 12 + 4;
             out.insert(u32::from_le_bytes([zone[b], zone[b + 1], zone[b + 2], zone[b + 3]]));
         }
+    } else if meta & VLOG_META_DELTA != 0 {
+        if zone.len() < 16 {
+            return Err(());
+        }
+        out.insert(u32::from_le_bytes([zone[4], zone[5], zone[6], zone[7]]));
     }
     Ok(())
 }
@@ -1579,6 +1602,13 @@ impl Core {
                 opts.vlog_compression_level,
                 opts.vlog_compression_min_len as usize,
             );
+        }
+        // delta 前缀增量编码（P2-②）：默认关。
+        if opts.vlog_delta != 0 {
+            vlog_writer.set_delta(crate::vlog::VlogDelta {
+                enabled: true,
+                min_len: opts.vlog_delta_min_len as usize,
+            });
         }
         let mut vlog_reader = VlogReader::new(Arc::clone(&io), &opts.dir);
         vlog_reader.set_verified_capacity(opts.vlog_verify_entries);
@@ -2633,6 +2663,8 @@ impl Core {
             vlog_cdc_chunks: self.vlog_writer.cdc_chunks(),
             vlog_cdc_chunk_refs: self.vlog_writer.cdc_chunk_refs(),
             vlog_cdc_saved_bytes: self.vlog_writer.cdc_saved_bytes(),
+            vlog_delta_values: self.vlog_writer.delta_values(),
+            vlog_delta_saved_bytes: self.vlog_writer.delta_saved_bytes(),
             vlog_decompress_errors: self.vlog_reader.decompress_errors(),
             open_tables: self.tables.open_count(),
             block_cache: self.block_cache.stats(),
@@ -4688,12 +4720,12 @@ impl Core {
             let mut refs: Vec<(u64, u32, Vec<u8>, Vec<u32>)> = Vec::new();
             let mut malformed = false;
             {
-                use crate::types::vlog_entry::{VLOG_META_DEDUP_CHUNKS, VLOG_META_DEDUP_REF};
+                use crate::types::vlog_entry::VLOG_META_READER_MASK;
                 let scan = self.vlog_reader.scan_segment_raw(
                     src,
                     committed,
                     |off, _total, meta, key, zone| {
-                        if meta & (VLOG_META_DEDUP_REF | VLOG_META_DEDUP_CHUNKS) == 0 {
+                        if meta & VLOG_META_READER_MASK == 0 {
                             return Ok(());
                         }
                         let mut set = std::collections::BTreeSet::new();
@@ -4942,9 +4974,7 @@ impl Core {
             // 普通条目转走逻辑值路径，由 `append_cold` 决定是否压缩/切块；
             // 已压缩条目仍原样搬运（不重压，保持 P3 的零重写收益）。
             let cold_rewrite = {
-                use crate::types::vlog_entry::{
-                    VLOG_META_COMPRESSED, VLOG_META_DEDUP_MASK,
-                };
+                use crate::types::vlog_entry::{VLOG_META_COMPRESSED, VLOG_META_READER_MASK};
                 let meta = raw.get(4).copied().unwrap_or(0);
                 let vlen = if raw.len() >= 11 {
                     u32::from_le_bytes([raw[7], raw[8], raw[9], raw[10]]) as usize
@@ -4954,7 +4984,7 @@ impl Core {
                 let cold_cdc = self.opts.vlog_cdc != 0 && self.opts.vlog_cdc_cold_only != 0;
                 let cold_comp = self.opts.vlog_cold_compression != 0;
                 if (cold_cdc || cold_comp)
-                    && meta & (VLOG_META_COMPRESSED | VLOG_META_DEDUP_MASK) == 0
+                    && meta & (VLOG_META_COMPRESSED | VLOG_META_READER_MASK) == 0
                 {
                     let mut min_len = usize::MAX;
                     if cold_comp {

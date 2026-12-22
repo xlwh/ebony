@@ -8,6 +8,7 @@
 //!                        bit4 = 1 → value 区是**去重引用**（内容感知编码）
 //!                        bit5 = 1 → value 区是 **CDC 分块表**
 //!                        bit6 = 1 → 本条是 **CDC 去重块**（key 恒为空）
+//!                        bit7 = 1 → value 区是**前缀增量编码**（delta，指向同 key 的旧版本值）
 //! [5..7]   klen: u16
 //! [7..11]  vlen: u32     value 区的**物理**字节数（压缩时 = 4 + 载荷长度）
 //! [11..]   key bytes
@@ -19,6 +20,8 @@
 //!                  [8..12] target_off: u32（目标 entry 在段内的偏移）
 //!          分块：  [0..4] logical_len: u32、[4..6] count: u16、
 //!                  随后 count × [len: u32][seg_id: u32][off: u32]
+//!          增量：  [0..4] logical_len: u32、[4..8] base_seg: u32、
+//!                  [8..12] base_off: u32、[12..16] prefix_len: u32、[16..] suffix
 //! [..]     pad: 0x00，补齐到 4B 边界（长度不显式存储，由 klen/vlen 推出）
 //!
 //! body_len = 1 + 2 + 4 + klen + vlen + pad
@@ -78,11 +81,21 @@ pub const VLOG_META_DEDUP_CHUNKS: u8 = 0b0010_0000;
 /// 块不是用户值：它只被分块表按 `(seg_id, off)` 引用，读路径不能把它当值返回。
 pub const VLOG_META_DEDUP_BLOCK: u8 = 0b0100_0000;
 
+/// `meta` bit7：value 区是**前缀增量编码**（P2-②），指向同 key 的旧版本普通值。
+///
+/// 值区 = `[logical_len: u32][base_seg: u32][base_off: u32][prefix_len: u32][suffix...]`；
+/// 逻辑值 = 基值前 `prefix_len` 字节 + `suffix`。基值必须是未压缩、非引用/分块/增量的
+/// 普通条目（不允许链式）。与去重/压缩互斥（写入时不叠加）。
+pub const VLOG_META_DELTA: u8 = 0b1000_0000;
+
 /// 三个"需要 reader 解引用"的 meta 位掩码。
 ///
 /// GC 与单条解码器都用它判断"这条 entry 的字节不能原样搬、也不能直接当值"。
 pub const VLOG_META_DEDUP_MASK: u8 =
     VLOG_META_DEDUP_REF | VLOG_META_DEDUP_CHUNKS | VLOG_META_DEDUP_BLOCK;
+
+/// 所有"必须由 reader 解引用"的 meta 位掩码（去重家族 + delta）。
+pub const VLOG_META_READER_MASK: u8 = VLOG_META_DEDUP_MASK | VLOG_META_DELTA;
 
 /// 压缩值区里逻辑长度前缀的字节数。
 pub const VLOG_VALUE_LEN_PREFIX: usize = 4;
@@ -101,6 +114,9 @@ pub const VLOG_CHUNK_HDR_LEN: usize = 6;
 
 /// 分块表里每条块描述的字节数：`[len: u32][seg_id: u32][off: u32]`。
 pub const VLOG_CHUNK_DESC_LEN: usize = 12;
+
+/// delta 值区定长头：`[logical_len][base_seg][base_off][prefix_len]`。
+pub const VLOG_DELTA_HDR_LEN: usize = 16;
 
 /// 引用 / 块偏移的上界：段内偏移用 u32 表示（单段 ≤ 4GB，远大于默认 256MB）。
 pub const VLOG_REF_MAX_TARGET: u64 = u32::MAX as u64;
@@ -165,10 +181,46 @@ impl ParsedVlogEntry<'_> {
         self.meta & VLOG_META_DEDUP_BLOCK != 0
     }
 
+    /// 本条是否为 delta（前缀增量）编码。
+    #[inline]
+    pub fn is_delta(&self) -> bool {
+        self.meta & VLOG_META_DELTA != 0
+    }
+
     /// 本条必须由 reader 解引用/拼接才能得到用户值。
     #[inline]
     pub fn needs_reader(&self) -> bool {
-        self.meta & VLOG_META_DEDUP_MASK != 0
+        self.meta & VLOG_META_READER_MASK != 0
+    }
+
+    /// delta 值区的 `(logical_len, base_seg, base_off, prefix_len, suffix)`；
+    /// 调用前须确认 [`Self::is_delta`]。
+    ///
+    /// 头部不足 16 字节或 `logical_len != prefix_len + suffix.len()` ⇒ 数据损坏。
+    pub fn delta_ref(&self) -> Result<(u64, u32, u32, usize, &[u8]), DecodeError> {
+        let v = self.value;
+        if v.len() < VLOG_DELTA_HDR_LEN {
+            return Err(DecodeError::LengthMismatch {
+                declared: VLOG_DELTA_HDR_LEN as u64,
+                actual: v.len() as u64,
+            });
+        }
+        let get = |o: usize| -> u32 {
+            u32::from_le_bytes([v[o], v[o + 1], v[o + 2], v[o + 3]])
+        };
+        let logical_len = get(0) as u64;
+        let base_seg = get(4);
+        let base_off = get(8);
+        let prefix_len = get(12) as usize;
+        let suffix = &v[VLOG_DELTA_HDR_LEN..];
+        let actual = prefix_len as u64 + suffix.len() as u64;
+        if actual != logical_len {
+            return Err(DecodeError::LengthMismatch {
+                declared: logical_len,
+                actual,
+            });
+        }
+        Ok((logical_len, base_seg, base_off, prefix_len, suffix))
     }
 
     /// 引用条目的 `(logical_len, seg_id, target_off)`；调用前须确认 [`Self::is_dedup_ref`]。
@@ -243,13 +295,13 @@ pub struct ChunkDesc {
     pub off: u32,
 }
 
-/// 从一条 entry 的**原始字节**判断它是不是引用 / 分块 / 块条目。
+/// 从一条 entry 的**原始字节**判断它是不是引用 / 分块 / 块 / delta 条目。
 ///
-/// GC 用：这三类条目都不能按字节原样搬到新段（引用与分块表里的段号/偏移会指错，
-/// 块条目只能被 pinned 段整体保留或整体丢弃）。
+/// GC 用：这几类条目都不能按字节原样搬到新段（引用、分块表与 delta 里的段号/偏移
+/// 会指错，块条目只能被 pinned 段整体保留或整体丢弃）。
 #[inline]
 pub fn is_dedup_ref_raw(raw: &[u8]) -> bool {
-    raw.len() > 4 && raw[4] & VLOG_META_DEDUP_MASK != 0
+    raw.len() > 4 && raw[4] & VLOG_META_READER_MASK != 0
 }
 
 /// 把 entry 的 value 区解出**逻辑值**并追加进 `out`；未压缩时直接追加。
@@ -264,7 +316,7 @@ pub fn decode_value_into(
     // 绝不能把引用字节当成值交给调用方（否则是静默错误数据）。
     // 块条目（BLOCK）允许解压：块压缩（P1-②）时 value 区同样是 `[logical_len][zstd]`，
     // 由 reader 的 `read_block` 解出块字节。
-    if parsed.meta & (VLOG_META_DEDUP_REF | VLOG_META_DEDUP_CHUNKS) != 0 {
+    if parsed.meta & (VLOG_META_DEDUP_REF | VLOG_META_DEDUP_CHUNKS | VLOG_META_DELTA) != 0 {
         return Err(DecodeError::RefNeedsReader);
     }
     if !parsed.is_compressed() {
