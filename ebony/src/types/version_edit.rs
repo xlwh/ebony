@@ -236,6 +236,19 @@ impl FileMeta {
 pub const VLOG_FORMAT_RAW: u8 = 0;
 /// 段内含逐条 zstd 压缩的 entry（见 `types::vlog_entry` 的值区格式）。
 pub const VLOG_FORMAT_ENTRY_ZSTD: u8 = 1;
+/// 段内含**段内引用** entry（内容感知编码 / 去重）。
+///
+/// 引用条目的值区只有 8 字节，指向同段的另一条 entry；读路径必须跟随引用。
+/// 老版本的 decode 只接受 `0/1`，因此含引用的段会让老版本显式报错，
+/// 而不是把 8 字节引用当成值返回。
+pub const VLOG_FORMAT_ENTRY_DEDUP: u8 = 2;
+/// 同时含压缩 entry 与引用 entry（位掩码取或的结果）。
+pub const VLOG_FORMAT_ENTRY_ZSTD_DEDUP: u8 = VLOG_FORMAT_ENTRY_ZSTD | VLOG_FORMAT_ENTRY_DEDUP;
+/// 当前二进制认识的格式上限（含）。
+pub const VLOG_FORMAT_MAX_KNOWN: u8 = VLOG_FORMAT_ENTRY_ZSTD_DEDUP;
+
+/// 段内 entry 的存储格式（[`VLOG_FORMAT_RAW`] / [`VLOG_FORMAT_ENTRY_ZSTD`] /
+/// [`VLOG_FORMAT_ENTRY_DEDUP`] / [`VLOG_FORMAT_ENTRY_ZSTD_DEDUP`]）。
 
 /// 一个 vLog 段的元数据。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -246,7 +259,7 @@ pub struct SegmentMeta {
     pub discardable_bytes: u64,
     pub live_bytes: u64,
     pub state: SegmentState,
-    /// 段内 entry 的存储格式（[`VLOG_FORMAT_RAW`] / [`VLOG_FORMAT_ENTRY_ZSTD`]）。
+    /// 段内 entry 的存储格式（bit0 = 含压缩 entry，bit1 = 含引用 entry，见 [`VLOG_FORMAT_RAW`]）。
     pub vlog_format: u8,
 }
 
@@ -281,7 +294,7 @@ impl SegmentMeta {
         cur += 1;
         let reserved = take(buf, cur, 7)?;
         let vlog_format = reserved[0];
-        if vlog_format > VLOG_FORMAT_ENTRY_ZSTD {
+        if vlog_format > VLOG_FORMAT_MAX_KNOWN {
             return Err(DecodeError::BadPadding { byte: vlog_format });
         }
         if reserved[1..].iter().any(|&x| x != 0) {
@@ -683,6 +696,34 @@ mod tests {
                 "翻转 offset {idx} 应报错"
             );
         }
+    }
+
+    /// 段内去重（内容感知编码）的格式位：新版本必须认识 2/3，且**不认识 4**。
+    ///
+    /// 老版本的判定是 `vlog_format > 1` 即报错，所以 2/3 天然会被老版本拒绝；
+    /// 这里守住另一半：越界值不能被当成合法格式静默接受。
+    #[test]
+    fn vlog_format_dedup_bits_roundtrip_and_reject_unknown() {
+        for f in [
+            VLOG_FORMAT_RAW,
+            VLOG_FORMAT_ENTRY_ZSTD,
+            VLOG_FORMAT_ENTRY_DEDUP,
+            VLOG_FORMAT_ENTRY_ZSTD_DEDUP,
+        ] {
+            let mut m = segment_meta(5);
+            m.vlog_format = f;
+            let rec = VersionEdit::AddSegment(m).encode_record();
+            let (got, _) = VersionEdit::decode_record(&rec, 0).unwrap();
+            assert_eq!(got, VersionEdit::AddSegment(m), "vlog_format={f}");
+        }
+
+        let mut m = segment_meta(5);
+        m.vlog_format = VLOG_FORMAT_MAX_KNOWN + 1;
+        let rec = VersionEdit::AddSegment(m).encode_record();
+        assert!(
+            VersionEdit::decode_record(&rec, 0).is_err(),
+            "未知 vlog_format 必须显式报错"
+        );
     }
 
     #[test]

@@ -23,6 +23,7 @@
 //! | 9 | `io_rate_limit_bytes_per_sec` 为 0 或 `>= 8MB/s` | 限速过严导致后台完全饿死 |
 //! | 10 | `vlog_gc_threshold ∈ (0, 1)` | 阈值非法导致 GC 永不触发或过于激进 |
 //! | 15 | `vlog_compression ∈ {0,1}`、`level ∈ [-7,19]`、`min_len ≤ 64KB` | 非法档位/阈值静默失效 |
+//! | 16 | `vlog_dedup ∈ {0,1}`、`dedup_min_len ∈ [64B, 64KB]` | 引用本身 8B，阈值过小纯放大 |
 
 use crate::db::Options;
 use std::fmt;
@@ -294,6 +295,23 @@ pub fn validate(o: &Options) -> Result<(), OptionsError> {
                 .to_string(),
         });
     }
+    // 16（内容感知编码）：vLog 段内去重
+    if o.vlog_dedup > 1 {
+        return Err(OptionsError::Invalid {
+            field: "vlog_dedup",
+            reason: format!("只支持 0（关）/ 1（开），当前 {}", o.vlog_dedup),
+        });
+    }
+    // 引用条目自身要 8 字节，阈值再小就是纯放大；上限与压缩阈值同级（64KB）。
+    if o.vlog_dedup_min_len < 64 || o.vlog_dedup_min_len as u64 > 64 * 1024 {
+        return Err(OptionsError::Invalid {
+            field: "vlog_dedup_min_len",
+            reason: format!(
+                "必须在 [64, 65536]（引用本身 8 字节，太小不划算），当前 {}",
+                o.vlog_dedup_min_len
+            ),
+        });
+    }
     Ok(())
 }
 
@@ -390,6 +408,18 @@ impl OptionsBuilder {
     /// 小于该长度的值不压缩（默认 1KB）。
     pub fn vlog_compression_min_len(mut self, v: u32) -> Self {
         self.opts.vlog_compression_min_len = v;
+        self
+    }
+
+    /// vLog 段内去重（内容感知编码）：0 = 关（默认），1 = 开。
+    pub fn vlog_dedup(mut self, v: u8) -> Self {
+        self.opts.vlog_dedup = v;
+        self
+    }
+
+    /// 小于该长度的值不参与去重（默认 1KB，范围 [64, 64KB]）。
+    pub fn vlog_dedup_min_len(mut self, v: u32) -> Self {
+        self.opts.vlog_dedup_min_len = v;
         self
     }
 

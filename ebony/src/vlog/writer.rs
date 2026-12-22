@@ -23,15 +23,17 @@
 use crate::io::{IoBackend, OpenOpts, SyncKind, UnifiedFile};
 use crate::types::value_ref::ValueRef;
 use crate::types::version_edit::{
-    SegmentMeta, SegmentState, VLOG_FORMAT_ENTRY_ZSTD, VLOG_FORMAT_RAW,
+    SegmentMeta, SegmentState, VLOG_FORMAT_ENTRY_DEDUP, VLOG_FORMAT_ENTRY_ZSTD, VLOG_FORMAT_RAW,
 };
 use crate::types::vlog_entry::{
-    append_entry, encoded_len, VLOG_HEADER_SIZE, VLOG_META_COMPRESSED, VLOG_VALUE_LEN_PREFIX,
+    append_entry, encoded_len, VLOG_HEADER_SIZE, VLOG_META_COMPRESSED, VLOG_META_DEDUP_REF,
+    VLOG_REF_ZONE_LEN, VLOG_VALUE_LEN_PREFIX,
 };
 #[cfg(feature = "zstd")]
 use crate::types::vlog_entry::{VLOG_CODEC_ZSTD, VLOG_META_CODEC_SHIFT};
 use crate::vlog::segment::segment_file_name;
 use crate::vlog::VlogError;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -58,6 +60,12 @@ struct Active {
     buf_base: u64,
     /// 本段是否出现过压缩条目（决定 `SegmentMeta.vlog_format`）。
     has_compressed: bool,
+    /// 本段是否出现过引用条目（决定 `SegmentMeta.vlog_format`）。
+    has_dedup: bool,
+    /// 段内去重表：值指纹 → 该值首次落盘 entry 的**段内偏移**。
+    ///
+    /// 随段滚动重建：引用只能指向同段（换段后旧偏移就失效了）。
+    dedup: HashMap<u128, u32>,
 }
 
 /// vLog 逐条压缩参数（方案 §2.6）。
@@ -84,6 +92,69 @@ impl Default for VlogCompression {
     }
 }
 
+/// vLog **段内去重**参数（内容感知编码）。
+///
+/// 语义：同一个段里，值完全相同（128 位指纹相同）的 entry 从第二次起只写
+/// 8 字节引用，指向首次落盘的那条。对"同构 JSON / 版本化文档 / 重复模板"这类
+/// 值之间存在冗余的数据，收益 = `1 / (1 - 重复率)`，远高于通用压缩的上限。
+///
+/// 三条边界：
+/// - **只在段内**生效：引用是段内 u32 偏移，跨段无效；GC 搬运时同段顺序重建，
+///   落在新段的相邻 entry 上仍然生效（不同段则退化为整值）。
+/// - **只对 ≥ `min_len` 的值生效**：小值时 8 字节引用 + 头开销不划算。
+/// - 去重表的条目数上限 `seg_size / min_len`，段滚动即清空。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VlogDedup {
+    /// `false` = 不去重（默认）。
+    pub enabled: bool,
+    /// 小于该长度的值不参与去重（引用本身要 8 字节）。
+    pub min_len: usize,
+}
+
+impl Default for VlogDedup {
+    fn default() -> Self {
+        VlogDedup {
+            enabled: false,
+            min_len: 64,
+        }
+    }
+}
+
+/// 段内去重表的条目上限：挡住 `min_len` 开得过小导致的内存膨胀。
+const DEDUP_MAX_ENTRIES: usize = 1 << 21;
+
+/// 值的 128 位指纹（64 位混合 + 32 位 CRC32C，凑出 ~96~128 位抗碰撞）。
+///
+/// 用 CRC32C 做第二分量是因为它有硬件加速、几乎免费；单靠 64 位混合在
+/// 百万级 entry 的生日碰撞概率虽仍极低，但去重命中会**静默返回别的值**，
+/// 值得多花这一份成本。
+fn fingerprint(v: &[u8]) -> u128 {
+    let crc = crate::types::coding::crc32c(v) as u128;
+    ((hash64(v) as u128) << 32) | crc
+}
+
+fn hash64(v: &[u8]) -> u64 {
+    const K: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut h = K ^ (v.len() as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    let mut chunks = v.chunks_exact(8);
+    for c in &mut chunks {
+        let x = u64::from_le_bytes(c.try_into().expect("8 字节"));
+        h = (h ^ x).wrapping_mul(K).rotate_left(31);
+    }
+    let mut tail = 0u64;
+    for (i, b) in chunks.remainder().iter().enumerate() {
+        tail |= (*b as u64) << (8 * i);
+    }
+    h ^= tail;
+    // murmur3 finalizer：保证尾部/长度差异被彻底打散
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+    h ^= h >> 33;
+    h
+}
+
 /// vLog 写入器。
 pub struct VlogWriter {
     io: Arc<dyn IoBackend>,
@@ -97,6 +168,8 @@ pub struct VlogWriter {
     sealed: Vec<SegmentMeta>,
     /// 逐条压缩参数。
     compression: VlogCompression,
+    /// 段内去重参数。
+    dedup: VlogDedup,
     /// 累计追加次数与字节数（指标用）。
     appends: u64,
     bytes_written: u64,
@@ -104,6 +177,10 @@ pub struct VlogWriter {
     compressed_bytes: u64,
     /// 压缩条目的**逻辑**值字节数（指标用，压缩比 = 本项 / `compressed_bytes`）。
     uncompressed_bytes: u64,
+    /// 写成引用的条目数。
+    dedup_refs: u64,
+    /// 引用省下的字节数（`logical_len - 引用值区`，累加）。
+    dedup_saved_bytes: u64,
 }
 
 impl std::fmt::Debug for VlogWriter {
@@ -117,16 +194,19 @@ impl std::fmt::Debug for VlogWriter {
     }
 }
 
-/// 段的落盘格式：只要出现过压缩条目就标 `ENTRY_ZSTD`。
+/// 段的落盘格式：压缩条目 → bit0，引用条目 → bit1（可以同时置位）。
 ///
 /// 老版本打开时 `SegmentMeta` 的 reserved 非零会**显式报错**，而不是把压缩
-/// 载荷当成原值静默返回（方案 §2.6 的降级安全）。
+/// 载荷 / 引用当成原值静默返回（方案 §2.6 的降级安全）。
 fn seg_format(a: &Active) -> u8 {
+    let mut f = VLOG_FORMAT_RAW;
     if a.has_compressed {
-        VLOG_FORMAT_ENTRY_ZSTD
-    } else {
-        VLOG_FORMAT_RAW
+        f |= VLOG_FORMAT_ENTRY_ZSTD;
     }
+    if a.has_dedup {
+        f |= VLOG_FORMAT_ENTRY_DEDUP;
+    }
+    f
 }
 
 impl VlogWriter {
@@ -149,16 +229,34 @@ impl VlogWriter {
             free_ids: Vec::new(),
             sealed: Vec::new(),
             compression: VlogCompression::default(),
+            dedup: VlogDedup::default(),
             appends: 0,
             bytes_written: 0,
             compressed_bytes: 0,
             uncompressed_bytes: 0,
+            dedup_refs: 0,
+            dedup_saved_bytes: 0,
         }
     }
 
     /// 设置逐条压缩参数（必须在第一次 `append` 之前调用）。
     pub fn set_compression(&mut self, cfg: VlogCompression) {
         self.compression = cfg;
+    }
+
+    /// 设置段内去重参数（必须在第一次 `append` 之前调用）。
+    pub fn set_dedup(&mut self, cfg: VlogDedup) {
+        self.dedup = cfg;
+    }
+
+    /// 写成引用的条目数。
+    pub fn dedup_refs(&self) -> u64 {
+        self.dedup_refs
+    }
+
+    /// 引用相对整值省下的字节数。
+    pub fn dedup_saved_bytes(&self) -> u64 {
+        self.dedup_saved_bytes
     }
 
     /// 压缩条目的物理值字节数。
@@ -215,6 +313,61 @@ impl VlogWriter {
     /// `buf`，由调用方在批次末尾 `flush()` 一次 pwrite 落盘；否则 4KB 值就是
     /// 每条一次 syscall，写吞吐被 pwrite 卡在 ~80K ops/s。
     pub fn append(&mut self, key: &[u8], value: &[u8]) -> Result<ValueRef, VlogError> {
+        let dedup = self.dedup.enabled && value.len() >= self.dedup.min_len;
+        let fp = if dedup { fingerprint(value) } else { 0 };
+        if dedup {
+            if let Some(r) = self.try_append_ref(fp, key, value)? {
+                return Ok(r);
+            }
+        }
+        let r = self.append_plain(key, value)?;
+        if dedup {
+            self.remember_value(fp, &r);
+        }
+        Ok(r)
+    }
+
+    /// 去重命中时写一条 8 字节引用；未命中/放不下返回 `None`（调用方走整值）。
+    fn try_append_ref(
+        &mut self,
+        fp: u128,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<Option<ValueRef>, VlogError> {
+        let need = encoded_len(key.len(), VLOG_REF_ZONE_LEN) as u64;
+        let target_off = match self.active.as_ref() {
+            // 引用只能指向**当前**段；且引用本身要能塞进当前段（否则整值路径会滚动换段，
+            // 换了段旧偏移就失效了）。
+            Some(a) => match a.dedup.get(&fp) {
+                Some(off) if a.reserved + need <= self.seg_size => *off,
+                _ => return Ok(None),
+            },
+            None => return Ok(None),
+        };
+        let mut zone = [0u8; VLOG_REF_ZONE_LEN];
+        zone[..4].copy_from_slice(&(value.len() as u32).to_le_bytes());
+        zone[4..].copy_from_slice(&target_off.to_le_bytes());
+        let r = self.append_zone(key, &zone, VLOG_META_DEDUP_REF, value.len())?;
+        self.dedup_refs += 1;
+        self.dedup_saved_bytes += (value.len() - VLOG_REF_ZONE_LEN) as u64;
+        Ok(Some(r))
+    }
+
+    /// 把刚落盘的整值登记进本段去重表（只登记"值本身"的条目，引用条目不登记）。
+    fn remember_value(&mut self, fp: u128, r: &ValueRef) {
+        if r.offset() > u32::MAX as u64 {
+            // 单段 > 4GB 时偏移装不进引用（默认段长 256MB，这里只是防御）。
+            return;
+        }
+        if let Some(a) = self.active.as_mut() {
+            if a.seg_id == r.seg_id() && a.dedup.len() < DEDUP_MAX_ENTRIES {
+                a.dedup.entry(fp).or_insert(r.offset() as u32);
+            }
+        }
+    }
+
+    /// 常规路径：按配置先试 zstd，压不动就存原文。
+    fn append_plain(&mut self, key: &[u8], value: &[u8]) -> Result<ValueRef, VlogError> {
         let cfg = self.compression;
         if cfg.enabled && value.len() >= cfg.min_len {
             // 没有 zstd 特性时 `Options::validate` 已经拒绝开启压缩，这里直接走原文。
@@ -263,6 +416,12 @@ impl VlogWriter {
             )));
         }
         let meta = entry[4];
+        if meta & VLOG_META_DEDUP_REF != 0 {
+            // 引用是段内偏移：原样搬到新段后目标就指错了段，必须先解引用再重写。
+            return Err(VlogError::Corrupt(
+                "引用条目不能用 append_raw 搬运，须先解引用".to_string(),
+            ));
+        }
         let klen = u16::from_le_bytes([entry[5], entry[6]]) as usize;
         let vlen = u32::from_le_bytes([entry[7], entry[8], entry[9], entry[10]]) as usize;
         let need = encoded_len(klen, vlen) as u64;
@@ -325,6 +484,9 @@ impl VlogWriter {
             a.reserved += need;
             if meta & VLOG_META_COMPRESSED != 0 {
                 a.has_compressed = true;
+            }
+            if meta & VLOG_META_DEDUP_REF != 0 {
+                a.has_dedup = true;
             }
             (a.seg_id, offset)
         };
@@ -459,6 +621,8 @@ impl VlogWriter {
             buf: Vec::new(),
             buf_base: 0,
             has_compressed: false,
+            has_dedup: false,
+            dedup: HashMap::new(),
         });
         Ok(())
     }
@@ -870,3 +1034,4 @@ fn with_compressed_zone<R>(value: &[u8], level: i32, f: impl FnOnce(&[u8]) -> R)
         Some(f(&zone[..]))
     })
 }
+

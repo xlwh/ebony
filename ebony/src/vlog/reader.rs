@@ -173,15 +173,104 @@ impl VlogReader {
         }
         self.reads.fetch_add(1, Ordering::Relaxed);
         self.read_bytes.fetch_add(total as u64, Ordering::Relaxed);
-        // 压缩条目在这里解压回逻辑值（未压缩时只是 memcpy）。
-        if let Err(e) = decode_value_into(&parsed, out) {
-            self.note_decode_err(&e);
-            return Err(e.into());
-        }
+        // 压缩条目在这里解压回逻辑值；引用条目在这里跟随段内引用（DD-101）。
+        self.materialize_into(None, seg_id, offset, &parsed, out)?;
         if !already {
             self.verified.insert(seg_id, offset);
         }
         Ok(())
+    }
+
+    /// 解出一条 entry 的**逻辑值**：普通条目直接解码，引用条目先跟随段内引用。
+    ///
+    /// 引用条目（内容感知编码）的值区只有 8 字节 `[logical_len][target_off]`，
+    /// 不是值本身；这里把它换成目标条目的真实值。三条防线：
+    /// - 目标必须在本条**前方**（`target_off < offset`）⇒ 天然排除自指与环链；
+    /// - 目标自身不能是引用 ⇒ 不支持引用链，避免任意深度跳转；
+    /// - 目标解出的长度必须等于引用声明的 `logical_len` ⇒ 偏移错位立刻报错。
+    fn materialize_into(
+        &self,
+        map: Option<&Arc<dyn MappedBytes>>,
+        seg_id: u32,
+        offset: u64,
+        parsed: &ParsedVlogEntry<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), VlogError> {
+        if !parsed.is_dedup_ref() {
+            if let Err(e) = decode_value_into(parsed, out) {
+                self.note_decode_err(&e);
+                return Err(e.into());
+            }
+            return Ok(());
+        }
+        let (logical_len, target_off) = parsed.dedup_ref()?;
+        if target_off as u64 >= offset {
+            return Err(VlogError::Corrupt(format!(
+                "seg {seg_id} off {offset}: 引用目标 {target_off} 不在前方"
+            )));
+        }
+        let entry = self.read_entry_at(map, seg_id, target_off as u64)?;
+        let target = parse_entry(&entry, 0)?;
+        if target.is_dedup_ref() {
+            return Err(VlogError::Corrupt(format!(
+                "seg {seg_id} off {offset}: 引用目标 {target_off} 自身也是引用（不支持引用链）"
+            )));
+        }
+        let start = out.len();
+        if let Err(e) = decode_value_into(&target, out) {
+            out.truncate(start);
+            self.note_decode_err(&e);
+            return Err(e.into());
+        }
+        let got = (out.len() - start) as u64;
+        if got != logical_len {
+            out.truncate(start);
+            return Err(VlogError::Corrupt(format!(
+                "seg {seg_id} off {offset}: 引用声明 {logical_len} 字节，目标解出 {got} 字节"
+            )));
+        }
+        Ok(())
+    }
+
+    /// 读**同段**任意偏移处的一条完整 entry（跟随引用时用）。
+    ///
+    /// 有映射就从映射拷（引用通常落在同一段的热区，省一次 syscall）；
+    /// 否则先读 11 字节头拿 `klen`，再读整条。
+    fn read_entry_at(
+        &self,
+        map: Option<&Arc<dyn MappedBytes>>,
+        seg_id: u32,
+        off: u64,
+    ) -> Result<Vec<u8>, VlogError> {
+        let from_map = map.and_then(|m| {
+            let o = usize::try_from(off).ok()?;
+            let hdr = m.slice(o, VLOG_HEADER_SIZE)?;
+            let klen = u16::from_le_bytes([hdr[5], hdr[6]]) as usize;
+            let vlen = u32::from_le_bytes([hdr[7], hdr[8], hdr[9], hdr[10]]) as usize;
+            let total = VLOG_HEADER_SIZE + klen + vlen + padding_for(klen, vlen);
+            m.slice(o, total).map(|s| s.to_vec())
+        });
+        if let Some(buf) = from_map {
+            return Ok(buf);
+        }
+        let file = self.open_segment(seg_id)?;
+        let header = file.pread(off, VLOG_HEADER_SIZE)?;
+        if header.len() < VLOG_HEADER_SIZE {
+            return Err(VlogError::Corrupt(format!(
+                "seg {seg_id} off {off}: 引用目标头不足"
+            )));
+        }
+        let klen = u16::from_le_bytes([header[5], header[6]]) as usize;
+        let vlen = u32::from_le_bytes([header[7], header[8], header[9], header[10]]) as usize;
+        let total = VLOG_HEADER_SIZE + klen + vlen + padding_for(klen, vlen);
+        let buf = file.pread_all(off, total)?;
+        if buf.len() != total {
+            return Err(VlogError::Corrupt(format!(
+                "seg {seg_id} off {off}: 引用目标只有 {} 字节，期望 {total}",
+                buf.len()
+            )));
+        }
+        Ok(buf)
     }
 
     /// 解析 entry：值够大且**已经校验过**就跳过 CRC。
@@ -267,10 +356,7 @@ impl VlogReader {
         let (parsed, already) = self.parse_entry_cached(entry, seg_id, offset, len)?;
         self.reads.fetch_add(1, Ordering::Relaxed);
         self.read_bytes.fetch_add(total as u64, Ordering::Relaxed);
-        if let Err(e) = decode_value_into(&parsed, out) {
-            self.note_decode_err(&e);
-            return Err(e.into());
-        }
+        self.materialize_into(Some(map), seg_id, offset, &parsed, out)?;
         if !already {
             self.verified.insert(seg_id, offset);
         }
@@ -292,7 +378,7 @@ impl VlogReader {
         let buf = file.pread_all(offset, total)?;
         let parsed = parse_entry(&buf, 0)?;
         let mut value = Vec::new();
-        decode_value_into(&parsed, &mut value)?;
+        self.materialize_into(None, seg_id, offset, &parsed, &mut value)?;
         Ok((parsed.key.to_vec(), value))
     }
 
@@ -326,9 +412,11 @@ impl VlogReader {
             match parse_entry(&buf, 0) {
                 Ok(e) => {
                     let mut value = Vec::new();
-                    if let Err(err) = decode_value_into(&e, &mut value) {
-                        self.note_decode_err(&err);
-                        break; // 解压失败：与 CRC 错同样处理，后续不可信
+                    if self
+                        .materialize_into(None, seg_id, off, &e, &mut value)
+                        .is_err()
+                    {
+                        break; // 解压/引用失败：与 CRC 错同样处理，后续不可信
                     }
                     out.push(RawEntry {
                         offset: off,
@@ -389,9 +477,11 @@ impl VlogReader {
             match parse_entry(&buf, 0) {
                 Ok(e) => {
                     value.clear();
-                    if let Err(err) = decode_value_into(&e, &mut value) {
-                        self.note_decode_err(&err);
-                        break; // 解压失败：与 CRC 错同样处理，后续不可信
+                    if self
+                        .materialize_into(None, seg_id, off, &e, &mut value)
+                        .is_err()
+                    {
+                        break; // 解压/引用失败：与 CRC 错同样处理，后续不可信
                     }
                     f(off, e.total_len, e.value.len() as u32, e.key, &value)?;
                     count += 1;
@@ -423,7 +513,7 @@ impl VlogReader {
         }
         let e = parse_entry(&buf, 0)?;
         let mut value = Vec::new();
-        decode_value_into(&e, &mut value)?;
+        self.materialize_into(None, seg_id, off, &e, &mut value)?;
         Ok((e.key.to_vec(), value))
     }
 

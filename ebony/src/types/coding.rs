@@ -37,6 +37,10 @@ pub enum DecodeError {
     /// 与 `DecompressFailed` 分开：这不是数据损坏，是构建裁剪导致的"不认识"，
     /// 换一个带解码器的二进制就能读。
     CompressionUnavailable { compression: u8 },
+    /// 值区是段内引用（内容感知编码），单条 entry 的解码器无法独立解出值。
+    ///
+    /// 必须由 `VlogReader` 先跟随引用再解码；出现在这里说明调用方跳过了读路径。
+    RefNeedsReader,
 }
 
 impl fmt::Display for DecodeError {
@@ -65,6 +69,9 @@ impl fmt::Display for DecodeError {
                     f,
                     "压缩方式 {compression} 未编入本二进制（未启用 `zstd` 特性）"
                 )
+            }
+            DecodeError::RefNeedsReader => {
+                write!(f, "值区是段内引用，必须由 VlogReader 解引用后再解码")
             }
         }
     }

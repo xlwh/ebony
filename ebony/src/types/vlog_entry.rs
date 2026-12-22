@@ -5,12 +5,15 @@
 //! [4..5]   meta: u8      bit0 = "GC 拷贝产物"（仅诊断用，读路径忽略）
 //!                        bit1 = 1 → value 区是压缩载荷
 //!                        bit2..3 = codec（0 = zstd，其余保留）
+//!                        bit4 = 1 → value 区是**段内引用**（内容感知编码）
 //! [5..7]   klen: u16
 //! [7..11]  vlen: u32     value 区的**物理**字节数（压缩时 = 4 + 载荷长度）
 //! [11..]   key bytes
 //! [..]     value bytes
 //!          未压缩：原样值，长度 = vlen
 //!          压缩：  [0..4] logical_len: u32（解压后长度）、[4..] zstd frame
+//!          引用：  [0..4] logical_len: u32（目标值的逻辑长度）、
+//!                  [4..8] target_off: u32（**同段内**目标 entry 的偏移）
 //! [..]     pad: 0x00，补齐到 4B 边界（长度不显式存储，由 klen/vlen 推出）
 //!
 //! body_len = 1 + 2 + 4 + klen + vlen + pad
@@ -53,8 +56,23 @@ pub const VLOG_META_CODEC_MASK: u8 = 0b0000_1100;
 /// codec：zstd。
 pub const VLOG_CODEC_ZSTD: u8 = 0;
 
+/// `meta` bit4：value 区是**段内引用**（内容感知编码 / 段内去重）。
+///
+/// 引用条目的值区只有 8 字节，指向**同一个段**里先前落盘的那条值；读路径必须
+/// 跟随引用（见 `VlogReader::get_into`），否则会把 8 字节的引用当成值返回。
+pub const VLOG_META_DEDUP_REF: u8 = 0b0001_0000;
+
 /// 压缩值区里逻辑长度前缀的字节数。
 pub const VLOG_VALUE_LEN_PREFIX: usize = 4;
+
+/// 引用值区的字节数：`[logical_len: u32][target_off: u32]`。
+pub const VLOG_REF_ZONE_LEN: usize = 8;
+
+/// 引用值区里目标偏移的起始位置。
+pub const VLOG_REF_TARGET_OFF: usize = 4;
+
+/// 引用值区里目标偏移的上界：段内偏移用 u32 表示（单段 ≤ 4GB，远大于默认 256MB）。
+pub const VLOG_REF_MAX_TARGET: u64 = u32::MAX as u64;
 
 /// 计算 `(klen, vlen)` 对应的 padding 字节数（补齐到 4B）。
 #[inline]
@@ -97,6 +115,45 @@ impl ParsedVlogEntry<'_> {
     pub fn codec(&self) -> u8 {
         (self.meta & VLOG_META_CODEC_MASK) >> VLOG_META_CODEC_SHIFT
     }
+
+    /// value 区是否为段内引用。
+    #[inline]
+    pub fn is_dedup_ref(&self) -> bool {
+        self.meta & VLOG_META_DEDUP_REF != 0
+    }
+
+    /// 引用条目的 `(logical_len, target_off)`；调用前须确认 [`Self::is_dedup_ref`]。
+    ///
+    /// 值区长度不是恰好 8 字节 ⇒ 数据损坏（不猜、不裁剪）。
+    pub fn dedup_ref(&self) -> Result<(u64, u32), DecodeError> {
+        if self.value.len() != VLOG_REF_ZONE_LEN {
+            return Err(DecodeError::LengthMismatch {
+                declared: VLOG_REF_ZONE_LEN as u64,
+                actual: self.value.len() as u64,
+            });
+        }
+        let logical_len = u32::from_le_bytes([
+            self.value[0],
+            self.value[1],
+            self.value[2],
+            self.value[3],
+        ]) as u64;
+        let target_off = u32::from_le_bytes([
+            self.value[VLOG_REF_TARGET_OFF],
+            self.value[VLOG_REF_TARGET_OFF + 1],
+            self.value[VLOG_REF_TARGET_OFF + 2],
+            self.value[VLOG_REF_TARGET_OFF + 3],
+        ]);
+        Ok((logical_len, target_off))
+    }
+}
+
+/// 从一条 entry 的**原始字节**判断它是不是段内引用。
+///
+/// GC 用：引用条目不能按字节原样搬到新段（目标偏移指向前一个段），必须先解引用。
+#[inline]
+pub fn is_dedup_ref_raw(raw: &[u8]) -> bool {
+    raw.len() > 4 && raw[4] & VLOG_META_DEDUP_REF != 0
 }
 
 /// 把 entry 的 value 区解出**逻辑值**并追加进 `out`；未压缩时直接追加。
@@ -107,6 +164,11 @@ pub fn decode_value_into(
     parsed: &ParsedVlogEntry<'_>,
     out: &mut Vec<u8>,
 ) -> Result<(), DecodeError> {
+    // 引用条目没有独立的值：必须由 `VlogReader` 先跟随引用。这里显式报错，
+    // 绝不能把 8 字节的引用当成值交给调用方（否则是静默错误数据）。
+    if parsed.is_dedup_ref() {
+        return Err(DecodeError::RefNeedsReader);
+    }
     if !parsed.is_compressed() {
         out.extend_from_slice(parsed.value);
         return Ok(());
@@ -285,6 +347,39 @@ mod tests {
         let mut out = Vec::new();
         decode_value_into(&e, &mut out).unwrap();
         assert_eq!(out, value);
+    }
+
+    /// 引用值区：编码/解析对称，且单条解码器**必须**拒绝它。
+    #[test]
+    fn dedup_ref_zone_roundtrip_and_decode_rejected() {
+        let mut zone = Vec::new();
+        zone.extend_from_slice(&4096u32.to_le_bytes());
+        zone.extend_from_slice(&128u32.to_le_bytes());
+        let mut buf = Vec::new();
+        append_entry(&mut buf, b"k1", &zone, VLOG_META_DEDUP_REF);
+        let e = parse_entry(&buf, 0).unwrap();
+        assert!(e.is_dedup_ref());
+        assert!(is_dedup_ref_raw(&buf));
+        assert_eq!(e.dedup_ref().unwrap(), (4096, 128));
+        // 不能把 8 字节引用当成值交出去
+        let mut out = Vec::new();
+        assert_eq!(
+            decode_value_into(&e, &mut out),
+            Err(DecodeError::RefNeedsReader)
+        );
+        assert!(out.is_empty());
+    }
+
+    /// 引用值区长度不是 8 ⇒ 损坏，不能猜。
+    #[test]
+    fn dedup_ref_zone_bad_len_rejected() {
+        let mut buf = Vec::new();
+        append_entry(&mut buf, b"k", &[0u8; 7], VLOG_META_DEDUP_REF);
+        let e = parse_entry(&buf, 0).unwrap();
+        assert!(matches!(
+            e.dedup_ref(),
+            Err(DecodeError::LengthMismatch { .. })
+        ));
     }
 
     #[test]

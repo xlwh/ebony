@@ -210,7 +210,9 @@ enum {
     EBONY_OPT_IN_MEMORY = 30,                   /* 0/1，默认 0；纯内存，不落盘、不抢 LOCK */
     EBONY_OPT_VLOG_COMPRESSION = 31,            /* 0 = 不压（默认），1 = zstd 逐条压缩 */
     EBONY_OPT_VLOG_COMPRESSION_LEVEL = 32,      /* zstd 级别 -7~19，默认 1；负数走 fast 档 */
-    EBONY_OPT_VLOG_COMPRESSION_MIN_LEN = 33     /* 小于该字节数的值不压，默认 1024；上限 64KB */
+    EBONY_OPT_VLOG_COMPRESSION_MIN_LEN = 33,    /* 小于该字节数的值不压，默认 1024；上限 64KB */
+    EBONY_OPT_VLOG_DEDUP = 34,                  /* 0 = 不去重（默认），1 = 段内去重（内容感知编码） */
+    EBONY_OPT_VLOG_DEDUP_MIN_LEN = 35           /* 小于该字节数的值不参与去重，默认 1024；范围 [64, 64KB] */
 };
 
 /* 浮点字段（只接受 set_f64）。 */

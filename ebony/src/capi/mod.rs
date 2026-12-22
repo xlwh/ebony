@@ -1715,6 +1715,10 @@ pub const EBONY_OPT_VLOG_COMPRESSION: i32 = 31;
 pub const EBONY_OPT_VLOG_COMPRESSION_LEVEL: i32 = 32;
 /// 小于该长度的值不压缩（字节）。
 pub const EBONY_OPT_VLOG_COMPRESSION_MIN_LEN: i32 = 33;
+/// vLog 段内去重（内容感知编码）：0 = 关，1 = 开。
+pub const EBONY_OPT_VLOG_DEDUP: i32 = 34;
+/// 小于该长度的值不参与去重（字节，[64, 65536]）。
+pub const EBONY_OPT_VLOG_DEDUP_MIN_LEN: i32 = 35;
 /// 只有 `ebony_options_set_f64` 接受它（`vlog_gc_threshold` 是 `(0,1)` 的浮点）。
 pub const EBONY_OPT_VLOG_GC_THRESHOLD: i32 = 100;
 
@@ -1803,6 +1807,10 @@ fn set_u64_field(o: &mut Options, field: i32, v: u64) -> Result<(), Error> {
         EBONY_OPT_VLOG_COMPRESSION => o.vlog_compression = as_u8("vlog_compression", v)?,
         EBONY_OPT_VLOG_COMPRESSION_MIN_LEN => {
             o.vlog_compression_min_len = as_u32("vlog_compression_min_len", v)?
+        }
+        EBONY_OPT_VLOG_DEDUP => o.vlog_dedup = as_u8("vlog_dedup", v)?,
+        EBONY_OPT_VLOG_DEDUP_MIN_LEN => {
+            o.vlog_dedup_min_len = as_u32("vlog_dedup_min_len", v)?
         }
         EBONY_OPT_VLOG_GC_THRESHOLD => {
             return Err(Error::InvalidOptions(
