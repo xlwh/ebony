@@ -36,6 +36,8 @@ enum ValuePattern {
     Z,
     Random,
     Mixed,
+    /// CDC 口径：每条值 = 各不相同的随机开头 + 固定主体（局部相同）。
+    Shared,
 }
 
 impl ValuePattern {
@@ -44,6 +46,7 @@ impl ValuePattern {
             "z" => Some(Self::Z),
             "random" => Some(Self::Random),
             "mixed" => Some(Self::Mixed),
+            "shared" => Some(Self::Shared),
             _ => None,
         }
     }
@@ -52,6 +55,7 @@ impl ValuePattern {
             Self::Z => "z",
             Self::Random => "random",
             Self::Mixed => "mixed",
+            Self::Shared => "shared",
         }
     }
 }
@@ -81,10 +85,16 @@ struct Args {
     vlog_compression_level: i32,
     /// 小于该长度的值不压缩。
     vlog_compression_min_len: u32,
-    /// vLog 段内去重（内容感知编码）：0 = 关，1 = 开。与压缩互不影响。
+    /// vLog 整值去重（内容感知编码，可跨段）：0 = 关，1 = 开。与压缩互不影响。
     vlog_dedup: u8,
     /// 小于该长度的值不参与去重。
     vlog_dedup_min_len: u32,
+    /// vLog CDC 分块去重：0 = 关，1 = 开。
+    vlog_cdc: u8,
+    /// 小于该长度的值不做 CDC 切块。
+    vlog_cdc_min_len: u32,
+    /// CDC 目标平均块长。
+    vlog_cdc_chunk: u32,
     sync: bool,
     /// `Options::flush_sync`：flush 是否同步落盘（默认 1，与历史行为一致）。
     flush_sync: bool,
@@ -137,6 +147,9 @@ impl Default for Args {
             vlog_compression_min_len: 1024,
             vlog_dedup: 0,
             vlog_dedup_min_len: 1024,
+            vlog_cdc: 0,
+            vlog_cdc_min_len: 1024,
+            vlog_cdc_chunk: 2048,
             vlog_verify: 0,
             mmap_advice: ebony::options::MapAdvice::WillNeed,
             group_commit: true,
@@ -195,6 +208,11 @@ fn parse_args() -> Args {
             "--vlog_dedup_min_len" => {
                 a.vlog_dedup_min_len = v().parse().unwrap_or(a.vlog_dedup_min_len)
             }
+            "--vlog_cdc" => a.vlog_cdc = v().parse().unwrap_or(a.vlog_cdc),
+            "--vlog_cdc_min_len" => {
+                a.vlog_cdc_min_len = v().parse().unwrap_or(a.vlog_cdc_min_len)
+            }
+            "--vlog_cdc_chunk" => a.vlog_cdc_chunk = v().parse().unwrap_or(a.vlog_cdc_chunk),
             "--sync" => a.sync = v().parse::<u8>().unwrap_or(1) != 0,
             "--flush_sync" => a.flush_sync = v().parse::<u8>().unwrap_or(1) != 0,
             "--compaction_sync" => a.compaction_sync = v().parse::<u8>().unwrap_or(1) != 0,
@@ -260,11 +278,15 @@ struct ValueGen {
     buf: Vec<u8>,
     vsize: usize,
     pos: usize,
+    /// `shared` 口径：每调用一次把前 8 字节改写成自增序号，保证每条值互不相同。
+    shared: bool,
+    seq: u64,
 }
 
 impl ValueGen {
     fn new(pattern: ValuePattern, vsize: usize) -> Self {
         let vsize = vsize.max(1);
+        let mut shared = false;
         let buf = match pattern {
             ValuePattern::Z => vec![0x5Au8; vsize],
             // 64 块轮转：单条完全随机（压缩比 = 1.0）；跨条重复只为省内存，
@@ -280,6 +302,18 @@ impl ValueGen {
             // 逐字节复刻 db_bench：`Random rnd(301)`，每段 100 B =
             // `CompressibleString(rnd, 0.5, 100)` = 50 B 随机重复两遍；
             // 池子按 db_bench 的 `max(1048576, value_size)` 补齐。
+            // CDC 口径：每条值 = 64B 互不相同的随机前缀 + 固定主体，模拟
+            // "文档只改开头一小段"的局部重复负载；整值指纹全都不同。
+            ValuePattern::Shared => {
+                shared = true;
+                let mut r = RocksRandom::new(0x2468_ACE0);
+                let mut b = vec![0u8; vsize];
+                for x in b.iter_mut() {
+                    *x = r.uniform(256) as u8;
+                }
+                // 前 8 字节在 `next_value` 里改写成自增序号，其余字节跨值固定。
+                b
+            }
             ValuePattern::Mixed => {
                 let mut r = RocksRandom::new(301);
                 let mut buf = Vec::with_capacity(1_048_576 + 100);
@@ -294,10 +328,17 @@ impl ValueGen {
                 buf
             }
         };
-        Self { buf, vsize, pos: 0 }
+        Self { buf, vsize, pos: 0, shared, seq: 0 }
     }
 
     fn next_value(&mut self) -> &[u8] {
+        if self.shared {
+            let bytes = self.seq.to_le_bytes();
+            let n = self.buf.len().min(8);
+            self.buf[..n].copy_from_slice(&bytes[..n]);
+            self.seq = self.seq.wrapping_add(1);
+            return &self.buf[..self.vsize];
+        }
         if self.pos + self.vsize > self.buf.len() {
             self.pos = 0;
         }
@@ -374,6 +415,15 @@ fn report_vlog_stats(db: &DB) {
             st.vlog_dedup_refs, st.vlog_dedup_saved_bytes
         );
     }
+    if st.vlog_cdc_values > 0 {
+        eprintln!(
+            "# vlog_cdc values {} chunks {} chunk_refs {} saved_bytes {}",
+            st.vlog_cdc_values,
+            st.vlog_cdc_chunks,
+            st.vlog_cdc_chunk_refs,
+            st.vlog_cdc_saved_bytes
+        );
+    }
     if st.vlog_compressed_bytes == 0 {
         return;
     }
@@ -408,9 +458,13 @@ fn opts(a: &Args) -> Options {
     o.vlog_compression = a.vlog_compression;
     o.vlog_compression_level = a.vlog_compression_level;
     o.vlog_compression_min_len = a.vlog_compression_min_len;
-    // vLog 段内去重（内容感知编码）：独立开关，可与压缩叠加。
+    // vLog 整值去重（内容感知编码，可跨段）：独立开关，可与压缩叠加。
     o.vlog_dedup = a.vlog_dedup;
     o.vlog_dedup_min_len = a.vlog_dedup_min_len;
+    // vLog CDC 分块去重：独立开关，可与整值去重/压缩叠加。
+    o.vlog_cdc = a.vlog_cdc;
+    o.vlog_cdc_min_len = a.vlog_cdc_min_len;
+    o.vlog_cdc_chunk = a.vlog_cdc_chunk;
     o.vlog_verify_entries = a.vlog_verify;
     o.mmap_advice = a.mmap_advice;
     o.background_compaction = a.bg_compaction;

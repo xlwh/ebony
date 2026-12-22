@@ -23,7 +23,8 @@
 //! | 9 | `io_rate_limit_bytes_per_sec` 为 0 或 `>= 8MB/s` | 限速过严导致后台完全饿死 |
 //! | 10 | `vlog_gc_threshold ∈ (0, 1)` | 阈值非法导致 GC 永不触发或过于激进 |
 //! | 15 | `vlog_compression ∈ {0,1}`、`level ∈ [-7,19]`、`min_len ≤ 64KB` | 非法档位/阈值静默失效 |
-//! | 16 | `vlog_dedup ∈ {0,1}`、`dedup_min_len ∈ [64B, 64KB]` | 引用本身 8B，阈值过小纯放大 |
+//! | 16 | `vlog_dedup ∈ {0,1}`、`dedup_min_len ∈ [64B, 64KB]` | 引用本身 12B，阈值过小纯放大 |
+//! | 17 | `vlog_cdc ∈ {0,1}`、`cdc_min_len ∈ [64B, 1MB]`、`cdc_chunk ∈ [256B, 64KB]` | 块长越界导致命中率归零或表项过大 |
 
 use crate::db::Options;
 use std::fmt;
@@ -295,20 +296,45 @@ pub fn validate(o: &Options) -> Result<(), OptionsError> {
                 .to_string(),
         });
     }
-    // 16（内容感知编码）：vLog 段内去重
+    // 16（内容感知编码）：vLog 整值去重（可跨段）
     if o.vlog_dedup > 1 {
         return Err(OptionsError::Invalid {
             field: "vlog_dedup",
             reason: format!("只支持 0（关）/ 1（开），当前 {}", o.vlog_dedup),
         });
     }
-    // 引用条目自身要 8 字节，阈值再小就是纯放大；上限与压缩阈值同级（64KB）。
+    // 引用条目自身要 12 字节，阈值再小就是纯放大；上限与压缩阈值同级（64KB）。
     if o.vlog_dedup_min_len < 64 || o.vlog_dedup_min_len as u64 > 64 * 1024 {
         return Err(OptionsError::Invalid {
             field: "vlog_dedup_min_len",
             reason: format!(
-                "必须在 [64, 65536]（引用本身 8 字节，太小不划算），当前 {}",
+                "必须在 [64, 65536]（引用本身 12 字节，太小不划算），当前 {}",
                 o.vlog_dedup_min_len
+            ),
+        });
+    }
+    // 17：vLog CDC 分块去重
+    if o.vlog_cdc > 1 {
+        return Err(OptionsError::Invalid {
+            field: "vlog_cdc",
+            reason: format!("只支持 0（关）/ 1（开），当前 {}", o.vlog_cdc),
+        });
+    }
+    if o.vlog_cdc_min_len < 64 || o.vlog_cdc_min_len as u64 > 1024 * 1024 {
+        return Err(OptionsError::Invalid {
+            field: "vlog_cdc_min_len",
+            reason: format!(
+                "必须在 [64, 1048576]，当前 {}",
+                o.vlog_cdc_min_len
+            ),
+        });
+    }
+    if o.vlog_cdc_chunk < 256 || o.vlog_cdc_chunk > 64 * 1024 {
+        return Err(OptionsError::Invalid {
+            field: "vlog_cdc_chunk",
+            reason: format!(
+                "平均块长必须在 [256, 65536]，当前 {}",
+                o.vlog_cdc_chunk
             ),
         });
     }
@@ -420,6 +446,24 @@ impl OptionsBuilder {
     /// 小于该长度的值不参与去重（默认 1KB，范围 [64, 64KB]）。
     pub fn vlog_dedup_min_len(mut self, v: u32) -> Self {
         self.opts.vlog_dedup_min_len = v;
+        self
+    }
+
+    /// vLog CDC 分块去重（0 = 关，1 = 开）。
+    pub fn vlog_cdc(mut self, v: u8) -> Self {
+        self.opts.vlog_cdc = v;
+        self
+    }
+
+    /// 小于该长度的值不做 CDC 切块（默认 1KB）。
+    pub fn vlog_cdc_min_len(mut self, v: u32) -> Self {
+        self.opts.vlog_cdc_min_len = v;
+        self
+    }
+
+    /// CDC 目标平均块长（默认 2048，范围 [256, 64KB]）。
+    pub fn vlog_cdc_chunk(mut self, v: u32) -> Self {
+        self.opts.vlog_cdc_chunk = v;
         self
     }
 

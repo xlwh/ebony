@@ -20,6 +20,7 @@
 //! | 7 | `SetLogNumber` | `log_number u64` |
 //! | 8 | `CompactionProgress` | `level u8` + `start_key` + `end_key` + `done_bytes u64` |
 //! | 9 | `SnapshotMarker` | `1` 字节：0=begin 1=end（DD-027） |
+//! | 10 | `SegmentRefs` | `seg_id u32` + `count u32` + `ref u32 × count`（跨段去重的 pin 依据） |
 //!
 //! **DD-027**：01 篇 §7.1 的 type 9 只写"Snapshot 起止标记，见 7.2"，而 §7.2 描述的是
 //! snapshot **文件**，没有定义 edit 内的标记编码。落地为 1 字节 `0=begin / 1=end`：
@@ -75,6 +76,7 @@ pub mod edit_type {
     pub const SET_LOG_NUMBER: u8 = 7;
     pub const COMPACTION_PROGRESS: u8 = 8;
     pub const SNAPSHOT_MARKER: u8 = 9;
+    pub const SEGMENT_REFS: u8 = 10;
 }
 
 /// vLog 段状态（命名与 05 篇 §3 一致）。
@@ -236,20 +238,25 @@ impl FileMeta {
 pub const VLOG_FORMAT_RAW: u8 = 0;
 /// 段内含逐条 zstd 压缩的 entry（见 `types::vlog_entry` 的值区格式）。
 pub const VLOG_FORMAT_ENTRY_ZSTD: u8 = 1;
-/// 段内含**段内引用** entry（内容感知编码 / 去重）。
+/// 段内含**去重引用** entry（内容感知编码）。
 ///
-/// 引用条目的值区只有 8 字节，指向同段的另一条 entry；读路径必须跟随引用。
+/// 引用条目的值区只有 12 字节，指向（可能跨段的）另一条 entry；读路径必须跟随引用。
 /// 老版本的 decode 只接受 `0/1`，因此含引用的段会让老版本显式报错，
-/// 而不是把 8 字节引用当成值返回。
+/// 而不是把 12 字节引用当成值返回。
 pub const VLOG_FORMAT_ENTRY_DEDUP: u8 = 2;
+/// 段内含 **CDC 分块表** entry。
+pub const VLOG_FORMAT_ENTRY_CDC: u8 = 4;
+/// 段内含 **CDC 去重块** entry（key 恒为空）。
+pub const VLOG_FORMAT_ENTRY_BLOCK: u8 = 8;
 /// 同时含压缩 entry 与引用 entry（位掩码取或的结果）。
 pub const VLOG_FORMAT_ENTRY_ZSTD_DEDUP: u8 = VLOG_FORMAT_ENTRY_ZSTD | VLOG_FORMAT_ENTRY_DEDUP;
 /// 当前二进制认识的格式上限（含）。
-pub const VLOG_FORMAT_MAX_KNOWN: u8 = VLOG_FORMAT_ENTRY_ZSTD_DEDUP;
+pub const VLOG_FORMAT_MAX_KNOWN: u8 =
+    VLOG_FORMAT_ENTRY_ZSTD | VLOG_FORMAT_ENTRY_DEDUP | VLOG_FORMAT_ENTRY_CDC | VLOG_FORMAT_ENTRY_BLOCK;
 
 /// 段内 entry 的存储格式（[`VLOG_FORMAT_RAW`] / [`VLOG_FORMAT_ENTRY_ZSTD`] /
-/// [`VLOG_FORMAT_ENTRY_DEDUP`] / [`VLOG_FORMAT_ENTRY_ZSTD_DEDUP`]）。
-
+/// [`VLOG_FORMAT_ENTRY_DEDUP`] / [`VLOG_FORMAT_ENTRY_ZSTD_DEDUP`] /
+/// [`VLOG_FORMAT_ENTRY_CDC`] / [`VLOG_FORMAT_ENTRY_BLOCK`]）。
 /// 一个 vLog 段的元数据。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SegmentMeta {
@@ -342,6 +349,15 @@ pub enum VersionEdit {
         discardable_bytes: u64,
     },
     DropSegment(u32),
+    /// 段 `seg_id` 的 entry 引用到的**其它段号集合**（跨段去重 / CDC 的 pin 依据）。
+    ///
+    /// 语义是**覆盖**该段的 out-refs 列表（幂等）；写入时机与该段 `committed_len`
+    /// 的推进同一次 manifest commit，因此"段内已提交的引用"与"被 pin 的目标段"
+    /// 永远一起持久化。GC 选段时 in-degree > 0 的段不可回收（详见方案文档）。
+    SegmentRefs {
+        seg_id: u32,
+        refs: Vec<u32>,
+    },
     /// 此后 WAL 重放的起点。
     SetLogNumber(u64),
     CompactionProgress(CompactionProgress),
@@ -361,6 +377,7 @@ impl VersionEdit {
             VersionEdit::AddSegment(_) => edit_type::ADD_SEGMENT,
             VersionEdit::UpdateSegment { .. } => edit_type::UPDATE_SEGMENT,
             VersionEdit::DropSegment(_) => edit_type::DROP_SEGMENT,
+            VersionEdit::SegmentRefs { .. } => edit_type::SEGMENT_REFS,
             VersionEdit::SetLogNumber(_) => edit_type::SET_LOG_NUMBER,
             VersionEdit::CompactionProgress(_) => edit_type::COMPACTION_PROGRESS,
             VersionEdit::SnapshotMarker { .. } => edit_type::SNAPSHOT_MARKER,
@@ -391,6 +408,13 @@ impl VersionEdit {
                 out.extend_from_slice(&discardable_bytes.to_le_bytes());
             }
             VersionEdit::DropSegment(seg_id) => out.extend_from_slice(&seg_id.to_le_bytes()),
+            VersionEdit::SegmentRefs { seg_id, refs } => {
+                out.extend_from_slice(&seg_id.to_le_bytes());
+                out.extend_from_slice(&(refs.len() as u32).to_le_bytes());
+                for r in refs {
+                    out.extend_from_slice(&r.to_le_bytes());
+                }
+            }
             VersionEdit::SetLogNumber(n) => out.extend_from_slice(&n.to_le_bytes()),
             VersionEdit::CompactionProgress(p) => {
                 out.push(p.level);
@@ -475,6 +499,28 @@ impl VersionEdit {
             edit_type::DROP_SEGMENT => {
                 expect_len(p, 4)?;
                 Ok(VersionEdit::DropSegment(get_u32(p, 0)?))
+            }
+            edit_type::SEGMENT_REFS => {
+                if p.len() < 8 {
+                    return Err(DecodeError::LengthMismatch {
+                        declared: 8,
+                        actual: p.len() as u64,
+                    });
+                }
+                let seg_id = get_u32(p, 0)?;
+                let count = get_u32(p, 4)? as usize;
+                let want = 8 + count * 4;
+                if p.len() != want {
+                    return Err(DecodeError::LengthMismatch {
+                        declared: want as u64,
+                        actual: p.len() as u64,
+                    });
+                }
+                let mut refs = Vec::with_capacity(count);
+                for i in 0..count {
+                    refs.push(get_u32(p, 8 + i * 4)?);
+                }
+                Ok(VersionEdit::SegmentRefs { seg_id, refs })
             }
             edit_type::SET_LOG_NUMBER => {
                 expect_len(p, 8)?;
@@ -709,6 +755,9 @@ mod tests {
             VLOG_FORMAT_ENTRY_ZSTD,
             VLOG_FORMAT_ENTRY_DEDUP,
             VLOG_FORMAT_ENTRY_ZSTD_DEDUP,
+            VLOG_FORMAT_ENTRY_CDC,
+            VLOG_FORMAT_ENTRY_BLOCK,
+            VLOG_FORMAT_MAX_KNOWN,
         ] {
             let mut m = segment_meta(5);
             m.vlog_format = f;
@@ -724,6 +773,34 @@ mod tests {
             VersionEdit::decode_record(&rec, 0).is_err(),
             "未知 vlog_format 必须显式报错"
         );
+    }
+
+    #[test]
+    fn segment_refs_roundtrip_and_truncation_rejected() {
+        let edit = VersionEdit::SegmentRefs {
+            seg_id: 9,
+            refs: vec![2, 5, 7],
+        };
+        let rec = edit.encode_record();
+        let (got, used) = VersionEdit::decode_record(&rec, 0).unwrap();
+        assert_eq!(got, edit);
+        assert_eq!(used, rec.len());
+
+        // 空列表也合法（段里没有跨段引用）
+        let edit = VersionEdit::SegmentRefs {
+            seg_id: 3,
+            refs: vec![],
+        };
+        let rec = edit.encode_record();
+        assert_eq!(VersionEdit::decode_record(&rec, 0).unwrap().0, edit);
+
+        // 声明 3 个元素但只给了 2 个 ⇒ 显式报错
+        let mut bad = Vec::new();
+        bad.extend_from_slice(&3u32.to_le_bytes());
+        bad.extend_from_slice(&3u32.to_le_bytes());
+        bad.extend_from_slice(&1u32.to_le_bytes());
+        bad.extend_from_slice(&2u32.to_le_bytes());
+        assert!(VersionEdit::decode_payload(edit_type::SEGMENT_REFS, &bad).is_err());
     }
 
     #[test]
@@ -838,14 +915,15 @@ mod tests {
 
     #[test]
     fn segment_unknown_vlog_format_is_rejected() {
-        // 老版本靠这条拒绝"含压缩 entry 的新库"，避免把压缩字节当值读出来。
+        // 老版本靠这条拒绝"含新格式 entry 的库"，避免把未知字节当值读出来。
+        // 0x10 超出 `VLOG_FORMAT_MAX_KNOWN`（0x0F，压缩/去重/CDC/块四位掩码）。
         let mut buf = Vec::new();
         segment_meta(5).encode_into(&mut buf);
         let end = buf.len();
-        buf[end - 7] = 9;
+        buf[end - 7] = 16;
         assert!(matches!(
             SegmentMeta::decode_from(&buf, 0),
-            Err(DecodeError::BadPadding { byte: 9 })
+            Err(DecodeError::BadPadding { byte: 16 })
         ));
     }
 

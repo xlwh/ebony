@@ -193,10 +193,18 @@ pub struct DbStats {
     pub vlog_uncompressed_bytes: u64,
     /// 实测压缩比（逻辑 / 物理）；没有压缩条目时为 1.0。
     pub vlog_compression_ratio: f64,
-    /// 写成**引用**的条目数（内容感知编码 / 段内去重）。
+    /// 写成**引用**的条目数（内容感知编码 / 整值去重，可跨段）。
     pub vlog_dedup_refs: u64,
-    /// 引用相对整值省下的字节数（`logical_len - 8`，累加）。
+    /// 引用相对整值省下的字节数（`logical_len - 12`，累加）。
     pub vlog_dedup_saved_bytes: u64,
+    /// 写成 **CDC 分块表**的值数。
+    pub vlog_cdc_values: u64,
+    /// CDC 切出的块数（含命中复用与新建）。
+    pub vlog_cdc_chunks: u64,
+    /// CDC 块命中复用次数。
+    pub vlog_cdc_chunk_refs: u64,
+    /// CDC 省下的字节数（`值长 - 分块表值区`，累加）。
+    pub vlog_cdc_saved_bytes: u64,
     /// 解压失败次数（“能过 CRC 但解不开”）。
     pub vlog_decompress_errors: u64,
     pub open_tables: usize,
@@ -442,14 +450,25 @@ pub struct Options {
     pub vlog_compression_level: i32,
     /// 小于该长度的值不压缩（每帧 zstd 头 9~13B，小值越压越大）。
     pub vlog_compression_min_len: u32,
-    /// vLog **段内去重**（内容感知编码）：0 = 关（默认），1 = 开。
+    /// vLog **内容感知编码**（整值去重，**可跨段**）：0 = 关（默认），1 = 开。
     ///
-    /// 同一个段里值完全相同的条目，从第二次起只写 8 字节引用。对"同构 JSON /
+    /// 值完全相同的条目，从第二次起只写 12 字节引用（`[logical_len][seg_id][off]`），
+    /// 指向首次落盘的那条；目标段会被 pin 住（GC 不回收）。对"同构 JSON /
     /// 版本化文档 / 重复模板"这类值之间存在冗余的数据，收益远高于通用压缩；
     /// 对纯随机值零收益（指纹算完即弃），只多花一次哈希。
     pub vlog_dedup: u8,
-    /// 小于该长度的值不参与去重（引用本身要 8 字节）。
+    /// 小于该长度的值不参与去重（引用本身要 12 字节）。
     pub vlog_dedup_min_len: u32,
+    /// vLog **CDC 分块去重**：0 = 关（默认），1 = 开。
+    ///
+    /// 值 ≥ `vlog_cdc_min_len` 时按内容定义边界（gear hash）切块，块以独立条目
+    /// 落盘并按指纹复用；适用于"大值只有局部不同"（前缀时间戳、尾部追加、
+    /// 模板里嵌不同字段）。需要块所在的段被 pin 住，靠 `SegmentRefs` 持久化。
+    pub vlog_cdc: u8,
+    /// 小于该长度的值不做 CDC 切块。
+    pub vlog_cdc_min_len: u32,
+    /// CDC 目标平均块长（字节，默认 2048；实际块长落在 `[avg/4, avg*4]`）。
+    pub vlog_cdc_chunk: u32,
     /// 自动 vLog GC（S5）：后台 worker 在**空闲窗口**里自己跑一轮 GC。
     ///
     /// 触发条件：开关打开 + 只读库除外 + 距最近一次写入 ≥
@@ -631,6 +650,9 @@ impl Options {
             // 默认关：去重命中率完全取决于数据分布，样本外的库开它只是白花一次哈希。
             vlog_dedup: 0,
             vlog_dedup_min_len: 1024,
+            vlog_cdc: 0,
+            vlog_cdc_min_len: 1024,
+            vlog_cdc_chunk: 2048,
             // 默认关：自动回收会改变磁盘状态，先给开关做 A/B（S5）。
             vlog_gc_auto: false,
             vlog_gc_idle_ms: 3000,
@@ -1486,11 +1508,19 @@ impl Core {
                 min_len: opts.vlog_compression_min_len as usize,
             });
         }
-        // 段内去重（内容感知编码）：默认关；与压缩可叠加（先命中去重，再谈压缩）。
+        // 内容感知编码（整值去重，可跨段）：默认关；与压缩可叠加（先命中去重，再谈压缩）。
         if opts.vlog_dedup != 0 {
             vlog_writer.set_dedup(crate::vlog::VlogDedup {
                 enabled: true,
                 min_len: opts.vlog_dedup_min_len as usize,
+            });
+        }
+        // CDC 分块去重：默认关；块索引与整值去重共用（可同时开，也可只开 CDC）。
+        if opts.vlog_cdc != 0 {
+            vlog_writer.set_cdc(crate::vlog::VlogCdc {
+                enabled: true,
+                min_len: opts.vlog_cdc_min_len as usize,
+                avg_chunk: opts.vlog_cdc_chunk as usize,
             });
         }
         let mut vlog_reader = VlogReader::new(Arc::clone(&io), &opts.dir);
@@ -1705,11 +1735,49 @@ impl Core {
         let edit = VersionEdit::AddSegment(meta);
         self.manifest.append(&edit)?;
         Arc::make_mut(&mut self.version).apply(&edit);
+        // 新活跃段可能已经带着引用（本批写进去的）被登记 ⇒ 同批补一条
+        // `SegmentRefs`，否则"已提交的引用"没有对应的 pin，GC 会删掉目标段。
+        self.persist_dirty_seg_refs()?;
         // 统计分母用**已写入长度**（见 `refresh_vlog_stats` 的说明，DD-074）。
         // 注意 manifest 里的 `AddSegment` 仍然携带 `committed_len`（已落盘长度）——
         // 那是恢复时唯一可信的量，两者用途不同，不能混。
         self.vlog_stats.set_total(meta.seg_id, meta.total_bytes);
         self.last_vlog_seg = Some(meta.seg_id);
+        Ok(())
+    }
+
+    /// 把 writer 里尚未落盘的段级 out-refs 写成 `SegmentRefs`（一次 manifest 提交）。
+    ///
+    /// 只写"版本里已经认识的段"以及指向已知段的边，避免留下悬空引用。
+    fn persist_dirty_seg_refs(&mut self) -> Result<(), Error> {
+        let dirty = self.vlog_writer.take_dirty_refs();
+        if dirty.is_empty() {
+            return Ok(());
+        }
+        let mut edits = Vec::new();
+        for (seg_id, refs) in dirty {
+            let seg_known = self.version.segments.iter().any(|s| s.seg_id == seg_id);
+            if !seg_known {
+                continue;
+            }
+            let refs: Vec<u32> = refs
+                .into_iter()
+                .filter(|r| {
+                    *r != seg_id && self.version.segments.iter().any(|s| s.seg_id == *r)
+                })
+                .collect();
+            if !refs.is_empty() {
+                edits.push(VersionEdit::SegmentRefs { seg_id, refs });
+            }
+        }
+        if edits.is_empty() {
+            return Ok(());
+        }
+        self.manifest.append_many(&edits)?;
+        let v = Arc::make_mut(&mut self.version);
+        for e in &edits {
+            v.apply(e);
+        }
         Ok(())
     }
 
@@ -2468,6 +2536,10 @@ impl Core {
             vlog_compression_ratio: self.vlog_writer.compression_ratio(),
             vlog_dedup_refs: self.vlog_writer.dedup_refs(),
             vlog_dedup_saved_bytes: self.vlog_writer.dedup_saved_bytes(),
+            vlog_cdc_values: self.vlog_writer.cdc_values(),
+            vlog_cdc_chunks: self.vlog_writer.cdc_chunks(),
+            vlog_cdc_chunk_refs: self.vlog_writer.cdc_chunk_refs(),
+            vlog_cdc_saved_bytes: self.vlog_writer.cdc_saved_bytes(),
             vlog_decompress_errors: self.vlog_reader.decompress_errors(),
             open_tables: self.tables.open_count(),
             block_cache: self.block_cache.stats(),
@@ -3759,6 +3831,28 @@ impl Core {
             });
         }
 
+        // vLog 段级 pin：把本批写出来的 out-refs 并进同一组 edit（和 AddSegment 一起
+        // 提交），保证"已提交的跨段引用"一定有对应的 pin 落盘。只保留指向已知段的边。
+        let dirty_refs = self.vlog_writer.take_dirty_refs();
+        for (seg_id, refs) in dirty_refs {
+            let seg_known = self.version.segments.iter().any(|s| s.seg_id == seg_id)
+                || task.segments.iter().any(|s| s.seg_id == seg_id);
+            if !seg_known {
+                continue;
+            }
+            let refs: Vec<u32> = refs
+                .into_iter()
+                .filter(|r| {
+                    *r != seg_id
+                        && (self.version.segments.iter().any(|s| s.seg_id == *r)
+                            || task.segments.iter().any(|s| s.seg_id == *r))
+                })
+                .collect();
+            if !refs.is_empty() {
+                edits.push(VersionEdit::SegmentRefs { seg_id, refs });
+            }
+        }
+
         // 判据是"除本次要落盘的这块之外没有别的 memtable"（`imm` 的摘除在
         // manifest 提交之后，所以这里按身份排除它）。
         let rotate = !self.opts.in_memory
@@ -3923,6 +4017,10 @@ impl Core {
                 self.version.segments.iter().any(|s| s.seg_id == m.seg_id)
             }
             VersionEdit::UpdateSegment { seg_id, .. } => {
+                self.version.segments.iter().any(|s| s.seg_id == *seg_id)
+            }
+            // 源段已不在版本里（被 GC/丢弃）：这条 pin 已无意义，留下会指向空段。
+            VersionEdit::SegmentRefs { seg_id, .. } => {
                 self.version.segments.iter().any(|s| s.seg_id == *seg_id)
             }
             _ => true,
@@ -4458,7 +4556,18 @@ impl Core {
             min_garbage_bytes: self.opts.vlog_gc_min_bytes,
             probe_when_stale: true,
         };
-        let exclude: Vec<u32> = self.vlog_writer.active_seg_id().into_iter().collect();
+        // 活跃段 + 所有被引用的段（版本里的 pin ∪ 内存里尚未落盘的 out-refs）都不能回收：
+        // 被引用段的字节还活着，删了等于把别处的值一起删掉。
+        let mut exclude: Vec<u32> = self.vlog_writer.active_seg_id().into_iter().collect();
+        let mut pinned: std::collections::BTreeSet<u32> = self.version.pinned_segments();
+        for (_src, refs) in self.vlog_writer.all_out_refs() {
+            pinned.extend(refs);
+        }
+        for id in pinned {
+            if !exclude.contains(&id) {
+                exclude.push(id);
+            }
+        }
 
         // ① 选段
         //
@@ -4554,6 +4663,10 @@ impl Core {
 
         // ③ 第二遍：分批把存活条目搬到活跃段（每批 ≤ GC_COPY_BATCH，峰值内存有界）。
         // 存活判定直接用 ② 的位图，不再重探（S5）。
+        //
+        // 搬运前先让 writer 忘掉本段：否则搬过去的整值/块可能又命中本段里的旧索引
+        // 写回指向本段的引用，结果本段被自己 pin 住、永远回收不掉。
+        self.vlog_writer.forget_segment(seg_id);
         let mut moved_bytes = 0u64;
         let mut new_refs: GcNewRefs = Vec::new();
         let mut batch: Vec<(Vec<u8>, GcPayload)> = Vec::new();
@@ -4600,6 +4713,10 @@ impl Core {
         if !new_refs.is_empty() {
             self.write_refs_direct(&new_refs)?;
         }
+        // 搬运可能滚出新段、也可能产生新的跨段引用：登记活跃段并把 pin 落盘，
+        // 否则下一轮 GC 会把刚被引用的段当垃圾收掉。
+        self.record_active_segment()?;
+        self.persist_dirty_seg_refs()?;
 
         // C10：ref 已回写、`DropSegment` 未提交 —— 崩溃后原段仍是 GcSource，GC 重做。
         self.io.crash_point(CrashPoint::AfterGcRefRewrite)?;

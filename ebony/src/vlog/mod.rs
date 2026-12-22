@@ -24,7 +24,7 @@ pub use self::gc::{gc_once, GcOptions, GcOutcome, RefSink};
 pub use self::reader::VlogReader;
 pub use self::segment::{segment_file_name, SegmentPolicy, SegmentSummary};
 pub use self::stats::VlogStats;
-pub use self::writer::{VlogCompression, VlogDedup, VlogWriter};
+pub use self::writer::{VlogCdc, VlogCompression, VlogDedup, VlogWriter};
 
 use crate::io::IoError;
 use crate::types::DecodeError;

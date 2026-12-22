@@ -5,7 +5,9 @@
 //! [4..5]   meta: u8      bit0 = "GC 拷贝产物"（仅诊断用，读路径忽略）
 //!                        bit1 = 1 → value 区是压缩载荷
 //!                        bit2..3 = codec（0 = zstd，其余保留）
-//!                        bit4 = 1 → value 区是**段内引用**（内容感知编码）
+//!                        bit4 = 1 → value 区是**去重引用**（内容感知编码）
+//!                        bit5 = 1 → value 区是 **CDC 分块表**
+//!                        bit6 = 1 → 本条是 **CDC 去重块**（key 恒为空）
 //! [5..7]   klen: u16
 //! [7..11]  vlen: u32     value 区的**物理**字节数（压缩时 = 4 + 载荷长度）
 //! [11..]   key bytes
@@ -13,7 +15,10 @@
 //!          未压缩：原样值，长度 = vlen
 //!          压缩：  [0..4] logical_len: u32（解压后长度）、[4..] zstd frame
 //!          引用：  [0..4] logical_len: u32（目标值的逻辑长度）、
-//!                  [4..8] target_off: u32（**同段内**目标 entry 的偏移）
+//!                  [4..8] seg_id: u32（目标所在段）、
+//!                  [8..12] target_off: u32（目标 entry 在段内的偏移）
+//!          分块：  [0..4] logical_len: u32、[4..6] count: u16、
+//!                  随后 count × [len: u32][seg_id: u32][off: u32]
 //! [..]     pad: 0x00，补齐到 4B 边界（长度不显式存储，由 klen/vlen 推出）
 //!
 //! body_len = 1 + 2 + 4 + klen + vlen + pad
@@ -56,22 +61,48 @@ pub const VLOG_META_CODEC_MASK: u8 = 0b0000_1100;
 /// codec：zstd。
 pub const VLOG_CODEC_ZSTD: u8 = 0;
 
-/// `meta` bit4：value 区是**段内引用**（内容感知编码 / 段内去重）。
+/// `meta` bit4：value 区是**去重引用**（内容感知编码），指向某个段的一条整值。
 ///
-/// 引用条目的值区只有 8 字节，指向**同一个段**里先前落盘的那条值；读路径必须
-/// 跟随引用（见 `VlogReader::get_into`），否则会把 8 字节的引用当成值返回。
+/// 引用条目的值区只有 12 字节，指向别处先落盘的那条值；读路径必须跟随引用
+/// （见 `VlogReader::get_into`），否则会把 12 字节的引用当成值返回。
 pub const VLOG_META_DEDUP_REF: u8 = 0b0001_0000;
+
+/// `meta` bit5：value 区是**分块表**（CDC 内容定义切块）。
+///
+/// 值区 = `[logical_len: u32][count: u16]` + `count` × `[len: u32][seg_id: u32][off: u32]`。
+/// 每块本身是目标段里的一条 [`VLOG_META_DEDUP_BLOCK`] 条目。
+pub const VLOG_META_DEDUP_CHUNKS: u8 = 0b0010_0000;
+
+/// `meta` bit6：本条是**去重块**（CDC 切出来的一段原始字节，key 恒为空）。
+///
+/// 块不是用户值：它只被分块表按 `(seg_id, off)` 引用，读路径不能把它当值返回。
+pub const VLOG_META_DEDUP_BLOCK: u8 = 0b0100_0000;
+
+/// 三个"需要 reader 解引用"的 meta 位掩码。
+///
+/// GC 与单条解码器都用它判断"这条 entry 的字节不能原样搬、也不能直接当值"。
+pub const VLOG_META_DEDUP_MASK: u8 =
+    VLOG_META_DEDUP_REF | VLOG_META_DEDUP_CHUNKS | VLOG_META_DEDUP_BLOCK;
 
 /// 压缩值区里逻辑长度前缀的字节数。
 pub const VLOG_VALUE_LEN_PREFIX: usize = 4;
 
-/// 引用值区的字节数：`[logical_len: u32][target_off: u32]`。
-pub const VLOG_REF_ZONE_LEN: usize = 8;
+/// 引用值区的字节数：`[logical_len: u32][seg_id: u32][target_off: u32]`。
+pub const VLOG_REF_ZONE_LEN: usize = 12;
+
+/// 引用值区里目标段号的起始位置。
+pub const VLOG_REF_SEG_OFF: usize = 4;
 
 /// 引用值区里目标偏移的起始位置。
-pub const VLOG_REF_TARGET_OFF: usize = 4;
+pub const VLOG_REF_TARGET_OFF: usize = 8;
 
-/// 引用值区里目标偏移的上界：段内偏移用 u32 表示（单段 ≤ 4GB，远大于默认 256MB）。
+/// 分块表的定长头：`[logical_len: u32][count: u16]`。
+pub const VLOG_CHUNK_HDR_LEN: usize = 6;
+
+/// 分块表里每条块描述的字节数：`[len: u32][seg_id: u32][off: u32]`。
+pub const VLOG_CHUNK_DESC_LEN: usize = 12;
+
+/// 引用 / 块偏移的上界：段内偏移用 u32 表示（单段 ≤ 4GB，远大于默认 256MB）。
 pub const VLOG_REF_MAX_TARGET: u64 = u32::MAX as u64;
 
 /// 计算 `(klen, vlen)` 对应的 padding 字节数（补齐到 4B）。
@@ -116,44 +147,109 @@ impl ParsedVlogEntry<'_> {
         (self.meta & VLOG_META_CODEC_MASK) >> VLOG_META_CODEC_SHIFT
     }
 
-    /// value 区是否为段内引用。
+    /// value 区是否为去重引用（指向另一条整值）。
     #[inline]
     pub fn is_dedup_ref(&self) -> bool {
         self.meta & VLOG_META_DEDUP_REF != 0
     }
 
-    /// 引用条目的 `(logical_len, target_off)`；调用前须确认 [`Self::is_dedup_ref`]。
+    /// value 区是否为 CDC 分块表。
+    #[inline]
+    pub fn is_chunked(&self) -> bool {
+        self.meta & VLOG_META_DEDUP_CHUNKS != 0
+    }
+
+    /// 本条是否为去重块条目。
+    #[inline]
+    pub fn is_block(&self) -> bool {
+        self.meta & VLOG_META_DEDUP_BLOCK != 0
+    }
+
+    /// 本条必须由 reader 解引用/拼接才能得到用户值。
+    #[inline]
+    pub fn needs_reader(&self) -> bool {
+        self.meta & VLOG_META_DEDUP_MASK != 0
+    }
+
+    /// 引用条目的 `(logical_len, seg_id, target_off)`；调用前须确认 [`Self::is_dedup_ref`]。
     ///
-    /// 值区长度不是恰好 8 字节 ⇒ 数据损坏（不猜、不裁剪）。
-    pub fn dedup_ref(&self) -> Result<(u64, u32), DecodeError> {
+    /// 值区长度不是恰好 12 字节 ⇒ 数据损坏（不猜、不裁剪）。
+    pub fn dedup_ref(&self) -> Result<(u64, u32, u32), DecodeError> {
         if self.value.len() != VLOG_REF_ZONE_LEN {
             return Err(DecodeError::LengthMismatch {
                 declared: VLOG_REF_ZONE_LEN as u64,
                 actual: self.value.len() as u64,
             });
         }
-        let logical_len = u32::from_le_bytes([
-            self.value[0],
-            self.value[1],
-            self.value[2],
-            self.value[3],
-        ]) as u64;
-        let target_off = u32::from_le_bytes([
-            self.value[VLOG_REF_TARGET_OFF],
-            self.value[VLOG_REF_TARGET_OFF + 1],
-            self.value[VLOG_REF_TARGET_OFF + 2],
-            self.value[VLOG_REF_TARGET_OFF + 3],
-        ]);
-        Ok((logical_len, target_off))
+        let get = |o: usize| -> u32 {
+            u32::from_le_bytes([
+                self.value[o],
+                self.value[o + 1],
+                self.value[o + 2],
+                self.value[o + 3],
+            ])
+        };
+        Ok((
+            get(0) as u64,
+            get(VLOG_REF_SEG_OFF),
+            get(VLOG_REF_TARGET_OFF),
+        ))
+    }
+
+    /// 分块表的 `(logical_len, 块描述列表)`；调用前须确认 [`Self::is_chunked`]。
+    ///
+    /// 头部或尾部长度不符 ⇒ 数据损坏。
+    pub fn chunk_table(&self) -> Result<(u64, Vec<ChunkDesc>), DecodeError> {
+        let v = self.value;
+        if v.len() < VLOG_CHUNK_HDR_LEN {
+            return Err(DecodeError::LengthMismatch {
+                declared: VLOG_CHUNK_HDR_LEN as u64,
+                actual: v.len() as u64,
+            });
+        }
+        let logical_len =
+            u32::from_le_bytes([v[0], v[1], v[2], v[3]]) as u64;
+        let count = u16::from_le_bytes([v[4], v[5]]) as usize;
+        let want = VLOG_CHUNK_HDR_LEN + count * VLOG_CHUNK_DESC_LEN;
+        if v.len() != want {
+            return Err(DecodeError::LengthMismatch {
+                declared: want as u64,
+                actual: v.len() as u64,
+            });
+        }
+        let mut out = Vec::with_capacity(count);
+        let mut cur = VLOG_CHUNK_HDR_LEN;
+        for _ in 0..count {
+            let get = |o: usize| -> u32 {
+                u32::from_le_bytes([v[o], v[o + 1], v[o + 2], v[o + 3]])
+            };
+            out.push(ChunkDesc {
+                len: get(cur),
+                seg_id: get(cur + 4),
+                off: get(cur + 8),
+            });
+            cur += VLOG_CHUNK_DESC_LEN;
+        }
+        Ok((logical_len, out))
     }
 }
 
-/// 从一条 entry 的**原始字节**判断它是不是段内引用。
+/// 分块表里的一条块描述。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChunkDesc {
+    /// 块在目标段里的物理值区长度（= 块字节数）。
+    pub len: u32,
+    pub seg_id: u32,
+    pub off: u32,
+}
+
+/// 从一条 entry 的**原始字节**判断它是不是引用 / 分块 / 块条目。
 ///
-/// GC 用：引用条目不能按字节原样搬到新段（目标偏移指向前一个段），必须先解引用。
+/// GC 用：这三类条目都不能按字节原样搬到新段（引用与分块表里的段号/偏移会指错，
+/// 块条目只能被 pinned 段整体保留或整体丢弃）。
 #[inline]
 pub fn is_dedup_ref_raw(raw: &[u8]) -> bool {
-    raw.len() > 4 && raw[4] & VLOG_META_DEDUP_REF != 0
+    raw.len() > 4 && raw[4] & VLOG_META_DEDUP_MASK != 0
 }
 
 /// 把 entry 的 value 区解出**逻辑值**并追加进 `out`；未压缩时直接追加。
@@ -164,9 +260,9 @@ pub fn decode_value_into(
     parsed: &ParsedVlogEntry<'_>,
     out: &mut Vec<u8>,
 ) -> Result<(), DecodeError> {
-    // 引用条目没有独立的值：必须由 `VlogReader` 先跟随引用。这里显式报错，
-    // 绝不能把 8 字节的引用当成值交给调用方（否则是静默错误数据）。
-    if parsed.is_dedup_ref() {
+    // 引用 / 分块 / 块条目没有独立的逻辑值：必须由 `VlogReader` 解引用。这里显式报错，
+    // 绝不能把引用字节当成值交给调用方（否则是静默错误数据）。
+    if parsed.needs_reader() {
         return Err(DecodeError::RefNeedsReader);
     }
     if !parsed.is_compressed() {
@@ -354,14 +450,15 @@ mod tests {
     fn dedup_ref_zone_roundtrip_and_decode_rejected() {
         let mut zone = Vec::new();
         zone.extend_from_slice(&4096u32.to_le_bytes());
-        zone.extend_from_slice(&128u32.to_le_bytes());
+        zone.extend_from_slice(&7u32.to_le_bytes()); // seg_id
+        zone.extend_from_slice(&128u32.to_le_bytes()); // off
         let mut buf = Vec::new();
         append_entry(&mut buf, b"k1", &zone, VLOG_META_DEDUP_REF);
         let e = parse_entry(&buf, 0).unwrap();
         assert!(e.is_dedup_ref());
         assert!(is_dedup_ref_raw(&buf));
-        assert_eq!(e.dedup_ref().unwrap(), (4096, 128));
-        // 不能把 8 字节引用当成值交出去
+        assert_eq!(e.dedup_ref().unwrap(), (4096, 7, 128));
+        // 不能把 12 字节引用当成值交出去
         let mut out = Vec::new();
         assert_eq!(
             decode_value_into(&e, &mut out),
@@ -370,14 +467,65 @@ mod tests {
         assert!(out.is_empty());
     }
 
-    /// 引用值区长度不是 8 ⇒ 损坏，不能猜。
+    /// 引用值区长度不是 12 ⇒ 损坏，不能猜。
     #[test]
     fn dedup_ref_zone_bad_len_rejected() {
         let mut buf = Vec::new();
-        append_entry(&mut buf, b"k", &[0u8; 7], VLOG_META_DEDUP_REF);
+        append_entry(&mut buf, b"k", &[0u8; 11], VLOG_META_DEDUP_REF);
         let e = parse_entry(&buf, 0).unwrap();
         assert!(matches!(
             e.dedup_ref(),
+            Err(DecodeError::LengthMismatch { .. })
+        ));
+    }
+
+    /// 分块表：编码/解析对称；长度不符报错；解码器拒绝。
+    #[test]
+    fn chunk_table_roundtrip_and_bad_len_rejected() {
+        let mut zone = Vec::new();
+        zone.extend_from_slice(&8000u32.to_le_bytes());
+        zone.extend_from_slice(&2u16.to_le_bytes());
+        for (len, seg, off) in [(3000u32, 1u32, 64u32), (5000, 1, 4096)] {
+            zone.extend_from_slice(&len.to_le_bytes());
+            zone.extend_from_slice(&seg.to_le_bytes());
+            zone.extend_from_slice(&off.to_le_bytes());
+        }
+        let mut buf = Vec::new();
+        append_entry(&mut buf, b"k", &zone, VLOG_META_DEDUP_CHUNKS);
+        let e = parse_entry(&buf, 0).unwrap();
+        assert!(e.is_chunked());
+        assert!(!e.is_dedup_ref());
+        assert!(is_dedup_ref_raw(&buf));
+        let (logical, chunks) = e.chunk_table().unwrap();
+        assert_eq!(logical, 8000);
+        assert_eq!(
+            chunks,
+            vec![
+                ChunkDesc {
+                    len: 3000,
+                    seg_id: 1,
+                    off: 64
+                },
+                ChunkDesc {
+                    len: 5000,
+                    seg_id: 1,
+                    off: 4096
+                }
+            ]
+        );
+        let mut out = Vec::new();
+        assert_eq!(
+            decode_value_into(&e, &mut out),
+            Err(DecodeError::RefNeedsReader)
+        );
+        // 尾部多 1 字节 ⇒ 长度不符
+        let mut bad = zone.clone();
+        bad.push(0);
+        let mut buf2 = Vec::new();
+        append_entry(&mut buf2, b"k", &bad, VLOG_META_DEDUP_CHUNKS);
+        let e2 = parse_entry(&buf2, 0).unwrap();
+        assert!(matches!(
+            e2.chunk_table(),
             Err(DecodeError::LengthMismatch { .. })
         ));
     }

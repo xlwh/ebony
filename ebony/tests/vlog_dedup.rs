@@ -1,13 +1,15 @@
-//! 内容感知编码（vLog 段内去重）端到端。
+//! 内容感知编码（vLog 去重）端到端。
 //!
-//! 覆盖的是"引用条目"这条新格式路径的全部风险点：
+//! 覆盖的是"引用条目 / 分块表 / 块条目"这条新格式路径的全部风险点：
 //!
-//! - 重复值只写一次整值 + N 条 8 字节引用，读路径必须跟随引用还原；
+//! - 重复值只写一次整值 + N 条 12 字节引用，读路径必须跟随引用还原；
 //! - 不重复的值零引用（不能把指纹命中的运气当收益）；
 //! - 小于 `vlog_dedup_min_len` 的值不参与；
-//! - 段滚动后引用不跨段（换了段旧偏移就失效）；
-//! - GC 不能把引用按字节搬到新段（目标偏移指旧段），必须解引用后重写；
-//! - 重开后 `SegmentMeta.vlog_format` 的 dedup 位要让读路径继续跟随引用。
+//! - 引用可跨段：段滚动后旧值仍能命中引用，读路径按目标段号取数据；
+//! - 被引用的段由段级 pin 保护，GC 不能回收；in-degree 归零后才可回收；
+//! - pin 随 manifest 持久化，重开后仍然生效；
+//! - GC 不能把引用/分块表按字节搬到新段（目标是相对布局的），必须解引用重写；
+//! - CDC 分块去重：局部相同的值按块复用，读路径按块表拼接，GC/重开后仍正确。
 
 use ebony::{Options, DB};
 use std::path::Path;
@@ -15,7 +17,7 @@ use std::path::Path;
 mod common;
 use common::TempDir;
 
-/// 开 KV 分离 + 段内去重的小参数配置。
+/// 开 KV 分离 + 整值去重的小参数配置。
 fn dedup_opts(dir: &Path) -> Options {
     let mut o = Options::new(dir);
     o.vlog_enabled = true;
@@ -31,6 +33,17 @@ fn dedup_opts(dir: &Path) -> Options {
     o.levels.l0_soft_files = 2;
     o.vlog_dedup = 1;
     o.vlog_dedup_min_len = 256;
+    o
+}
+
+/// 开 CDC 分块去重的小参数配置（默认不带整值去重，单独验证分块路径）。
+fn cdc_opts(dir: &Path) -> Options {
+    let mut o = dedup_opts(dir);
+    o.vlog_dedup = 0;
+    o.vlog_cdc = 1;
+    o.vlog_cdc_min_len = 512;
+    o.vlog_cdc_chunk = 1024;
+    o.vlog_segment_bytes = 128 * 1024;
     o
 }
 
@@ -55,6 +68,14 @@ fn random_value(seed: u64, len: usize) -> Vec<u8> {
             (s >> 24) as u8
         })
         .collect()
+}
+
+/// "不同前缀 + 相同主体"的值：整值指纹各不相同，但主体里的块大量相同。
+fn prefixed_value(prefix: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(prefix.len() + body.len());
+    v.extend_from_slice(prefix);
+    v.extend_from_slice(body);
+    v
 }
 
 #[test]
@@ -155,8 +176,9 @@ fn values_below_min_len_are_not_deduped() {
     }
 }
 
+/// 段滚动后，新段里写旧值必须仍能命中引用（跨段引用），读路径按目标段取数。
 #[test]
-fn refs_do_not_cross_segments_after_rotation() {
+fn refs_cross_segments_after_rotation() {
     let d = TempDir::new("dedup_rotate");
     let db = DB::open(dedup_opts(d.path())).unwrap();
 
@@ -201,51 +223,256 @@ fn refs_do_not_cross_segments_after_rotation() {
     }
 }
 
-/// GC 必须"解引用再重写"：原样搬运会让引用指向旧段。
+/// 被跨段引用的段有 pin，GC 不能回收；重开后 pin 仍然生效。
 #[test]
-fn refs_survive_gc() {
-    let d = TempDir::new("dedup_gc");
+fn cross_segment_pin_protects_target_from_gc_across_reopen() {
+    let d = TempDir::new("dedup_pin_gc");
     let o = dedup_opts(d.path());
     let db = DB::open(o.clone()).unwrap();
 
-    // 同一批 key 反复覆盖：8 轮 × 40 个不同值 ⇒ 数据量足以滚段，同时每轮的值
-    // 与上一轮完全相同（前一轮全变垃圾），去重与 GC 同时被压到。
-    let rounds = 8u64;
-    for round in 0..rounds {
-        for i in 0..40u64 {
-            db.put(format!("k{i:04}").as_bytes(), &value_of(i, 4096))
-                .unwrap();
-        }
-        let _ = round;
+    // ① 早段写入 30 个不同的 4KB 基准值（几乎填满段 1）。
+    let base = 30u64;
+    for i in 0..base {
+        db.put(format!("a{i:04}").as_bytes(), &value_of(i, 4096))
+            .unwrap();
     }
-    let expect: Vec<(String, Vec<u8>)> = (0..40u64)
-        .map(|i| (format!("k{i:04}"), value_of(i, 4096)))
-        .collect();
+    db.flush().unwrap();
+    let early_segs: Vec<u32> = db.vlog_stats().segment_ids();
+    assert!(!early_segs.is_empty(), "应有已登记的段");
+    let target_seg = *early_segs.iter().min().expect("至少一个段");
+
+    // ② 用另一批 key 引用这些基准值：段 1 只剩几 KB，引用会溢到段 2，
+    //    形成"段 2 → 段 1"的跨段 pin。
+    for i in 0..400u64 {
+        db.put(format!("b{i:04}").as_bytes(), &value_of(i % base, 4096))
+            .unwrap();
+    }
+    assert!(db.stats().vlog_dedup_refs > 0, "应产生引用");
+    db.flush().unwrap();
+
+    // ③ 制造垃圾：另起一批 key 写随机值再覆盖，让后续段变成垃圾段。
+    for i in 0..80u64 {
+        db.put(format!("c{i:04}").as_bytes(), &random_value(10_000 + i, 8192))
+            .unwrap();
+    }
+    db.flush().unwrap();
+    for i in 0..80u64 {
+        db.put(format!("c{i:04}").as_bytes(), &random_value(20_000 + i, 8192))
+            .unwrap();
+    }
+    db.flush().unwrap();
+
+    // 重开：pin 必须从 manifest 的 SegmentRefs 恢复。
+    drop(db);
+    let db = DB::open(o.clone()).unwrap();
+    assert!(
+        db.stats().vlog_segments > 2,
+        "应有多段：{}",
+        db.stats().vlog_segments
+    );
 
     let mut ran = 0;
     while let Some(_out) = db.gc_once().unwrap() {
         ran += 1;
-        if ran > 20 {
+        if ran > 50 {
             break;
         }
     }
-    assert!(ran > 0, "应能选到垃圾段");
+    assert!(ran > 0, "垃圾段应被回收（pin 只保护被引用的段）");
+    assert!(
+        db.vlog_stats().segment_ids().contains(&target_seg),
+        "被引用的段 {target_seg} 不能被 GC 回收，当前段 {:?}",
+        db.vlog_stats().segment_ids()
+    );
 
-    for (k, v) in &expect {
+    // 数据必须仍然读得对（跨段引用还在）。
+    for i in 0..base {
         assert_eq!(
-            db.get(k.as_bytes()).unwrap().as_deref(),
-            Some(v.as_slice()),
-            "GC 后 {k} 读错"
+            db.get(format!("a{i:04}").as_bytes()).unwrap().as_deref(),
+            Some(value_of(i, 4096).as_slice()),
+            "GC 后 a{i:04} 读错"
+        );
+    }
+    for i in 0..400u64 {
+        assert_eq!(
+            db.get(format!("b{i:04}").as_bytes()).unwrap().as_deref(),
+            Some(value_of(i % base, 4096).as_slice()),
+            "GC 后 b{i:04} 读错"
+        );
+    }
+    for i in 0..80u64 {
+        assert_eq!(
+            db.get(format!("c{i:04}").as_bytes()).unwrap().as_deref(),
+            Some(random_value(20_000 + i, 8192).as_slice()),
+            "GC 后 c{i:04} 读错"
+        );
+    }
+}
+
+/// 引用全消失后，原本被 pin 的段 in-degree 归零，应该可以被 GC 回收。
+#[test]
+fn pinned_segment_becomes_collectable_after_refs_die() {
+    let d = TempDir::new("dedup_unpin");
+    let mut o = dedup_opts(d.path());
+    o.vlog_segment_bytes = 64 * 1024;
+    o.target_file_bytes = 4 * 1024;
+    let db = DB::open(o.clone()).unwrap();
+
+    // ① 基准值落在段 1。
+    let base = 10u64;
+    for i in 0..base {
+        db.put(format!("a{i:04}").as_bytes(), &value_of(i, 4096))
+            .unwrap();
+    }
+    // ② 填几个不同的 8KB 值把段 1 顶满，逼"只含引用"的段单独落到段 2。
+    for i in 0..5u64 {
+        db.put(format!("f{i:04}").as_bytes(), &random_value(70_000 + i, 8192))
+            .unwrap();
+    }
+    db.flush().unwrap();
+    let target_seg = *db
+        .vlog_stats()
+        .segment_ids()
+        .iter()
+        .min()
+        .expect("至少一个段");
+
+    // ③ 用大量引用 key 把后面段填成"只有引用"的段（每条引用 ~28B）。
+    for i in 0..1000u64 {
+        db.put(format!("b{i:04}").as_bytes(), &value_of(i % base, 4096))
+            .unwrap();
+    }
+    assert!(db.stats().vlog_dedup_refs >= 900, "引用数偏少");
+    db.flush().unwrap();
+
+    // ④ 换一批新随机值覆盖掉全部 key：老值/老引用全成垃圾。
+    for i in 0..base {
+        db.put(format!("a{i:04}").as_bytes(), &random_value(30_000 + i, 512))
+            .unwrap();
+    }
+    for i in 0..5u64 {
+        db.put(format!("f{i:04}").as_bytes(), &random_value(35_000 + i, 512))
+            .unwrap();
+    }
+    for i in 0..1000u64 {
+        db.put(format!("b{i:04}").as_bytes(), &random_value(40_000 + i, 512))
+            .unwrap();
+    }
+    db.flush().unwrap();
+
+    let mut ran = 0;
+    while let Some(_out) = db.gc_once().unwrap() {
+        ran += 1;
+        if ran > 100 {
+            break;
+        }
+    }
+    assert!(ran > 0, "应有段被回收");
+    assert!(
+        !db.vlog_stats().segment_ids().contains(&target_seg),
+        "引用都死掉后段 {target_seg} 应可回收，当前 {:?}",
+        db.vlog_stats().segment_ids()
+    );
+
+    for i in 0..base {
+        assert_eq!(
+            db.get(format!("a{i:04}").as_bytes()).unwrap().as_deref(),
+            Some(random_value(30_000 + i, 512).as_slice()),
+            "a{i:04} 读错"
+        );
+    }
+    for i in 0..1000u64 {
+        assert_eq!(
+            db.get(format!("b{i:04}").as_bytes()).unwrap().as_deref(),
+            Some(random_value(40_000 + i, 512).as_slice()),
+            "b{i:04} 读错"
         );
     }
 
     drop(db);
     let db = DB::open(o).unwrap();
-    for (k, v) in &expect {
+    for i in 0..1000u64 {
         assert_eq!(
-            db.get(k.as_bytes()).unwrap().as_deref(),
-            Some(v.as_slice()),
-            "GC + 重开后 {k} 读错"
+            db.get(format!("b{i:04}").as_bytes()).unwrap().as_deref(),
+            Some(random_value(40_000 + i, 512).as_slice()),
+            "重开后 b{i:04} 读错"
+        );
+    }
+}
+
+/// GC 必须"解引用再重写"：含引用条目的段被回收后数据仍可读。
+#[test]
+fn refs_survive_gc() {
+    let d = TempDir::new("dedup_gc");
+    let mut o = dedup_opts(d.path());
+    o.vlog_segment_bytes = 64 * 1024;
+    o.target_file_bytes = 4 * 1024;
+    let db = DB::open(o.clone()).unwrap();
+
+    // 先写一批基准值，再用引用 key 把它们复用起来，最后覆盖出垃圾段。
+    let base = 16u64;
+    for i in 0..base {
+        db.put(format!("a{i:04}").as_bytes(), &value_of(i, 4096))
+            .unwrap();
+    }
+    db.flush().unwrap();
+    for i in 0..200u64 {
+        db.put(format!("b{i:04}").as_bytes(), &value_of(i % base, 4096))
+            .unwrap();
+    }
+    assert!(db.stats().vlog_dedup_refs > 0, "应产生引用");
+    db.flush().unwrap();
+
+    // 覆盖出一批全垃圾的段（含引用条目的段也会进候选）。
+    for i in 0..60u64 {
+        db.put(format!("c{i:04}").as_bytes(), &random_value(50_000 + i, 8192))
+            .unwrap();
+    }
+    db.flush().unwrap();
+    for i in 0..60u64 {
+        db.put(format!("c{i:04}").as_bytes(), &random_value(60_000 + i, 8192))
+            .unwrap();
+    }
+    db.flush().unwrap();
+
+    let mut ran = 0;
+    while let Some(_out) = db.gc_once().unwrap() {
+        ran += 1;
+        if ran > 50 {
+            break;
+        }
+    }
+    assert!(ran > 0, "应能选到垃圾段");
+
+    for i in 0..base {
+        assert_eq!(
+            db.get(format!("a{i:04}").as_bytes()).unwrap().as_deref(),
+            Some(value_of(i, 4096).as_slice()),
+            "GC 后 a{i:04} 读错"
+        );
+    }
+    for i in 0..200u64 {
+        assert_eq!(
+            db.get(format!("b{i:04}").as_bytes()).unwrap().as_deref(),
+            Some(value_of(i % base, 4096).as_slice()),
+            "GC 后 b{i:04} 读错"
+        );
+    }
+    for i in 0..60u64 {
+        assert_eq!(
+            db.get(format!("c{i:04}").as_bytes()).unwrap().as_deref(),
+            Some(random_value(60_000 + i, 8192).as_slice()),
+            "GC 后 c{i:04} 读错"
+        );
+    }
+
+    drop(db);
+    let db = DB::open(o).unwrap();
+    for i in 0..200u64 {
+        assert_eq!(
+            db.get(format!("b{i:04}").as_bytes()).unwrap().as_deref(),
+            Some(value_of(i % base, 4096).as_slice()),
+            "GC + 重开后 b{i:04} 读错"
         );
     }
 }
@@ -261,4 +488,168 @@ fn dedup_option_is_validated() {
     let mut o = dedup_opts(d.path());
     o.vlog_dedup_min_len = 63;
     assert!(DB::open(o).is_err(), "vlog_dedup_min_len 下限 64");
+}
+
+/// CDC：前缀不同、主体相同的值靠块复用压低体积，读路径按块表拼接。
+#[test]
+fn cdc_partial_values_dedup_by_chunks_and_read_back() {
+    let d = TempDir::new("cdc_basic");
+    let db = DB::open(cdc_opts(d.path())).unwrap();
+
+    let body = random_value(999, 8192);
+    let mut expect: Vec<(String, Vec<u8>)> = Vec::new();
+    for i in 0..20u64 {
+        let prefix = random_value(70_000 + i, 200);
+        let val = prefixed_value(&prefix, &body);
+        let key = format!("k{i:04}");
+        db.put(key.as_bytes(), &val).unwrap();
+        expect.push((key, val));
+    }
+
+    let st = db.stats();
+    assert!(st.vlog_cdc_values > 0, "应走分块表路径：{}", st.vlog_cdc_values);
+    assert!(
+        st.vlog_cdc_chunk_refs > 0,
+        "主体相同的块应命中复用：{}",
+        st.vlog_cdc_chunk_refs
+    );
+    assert!(
+        st.vlog_cdc_saved_bytes > 0,
+        "应省下字节：{}",
+        st.vlog_cdc_saved_bytes
+    );
+    assert_eq!(st.vlog_dedup_refs, 0, "未开整值去重，不应有整值引用");
+
+    for (k, v) in &expect {
+        assert_eq!(
+            db.get(k.as_bytes()).unwrap().as_deref(),
+            Some(v.as_slice()),
+            "{k} 读错"
+        );
+    }
+    // 重算/重开都必须能拼回原值。
+    let _ = db.recount_vlog().unwrap();
+    drop(db);
+
+    let db = DB::open(cdc_opts(d.path())).unwrap();
+    for (k, v) in &expect {
+        assert_eq!(
+            db.get(k.as_bytes()).unwrap().as_deref(),
+            Some(v.as_slice()),
+            "重开后 {k} 读错"
+        );
+    }
+}
+
+/// CDC + 垃圾回收 + 重开：块条目和分块表都不能被 GC 当用户条目搬到新段。
+#[test]
+fn cdc_survives_gc_and_reopen() {
+    let d = TempDir::new("cdc_gc");
+    let mut o = cdc_opts(d.path());
+    o.vlog_segment_bytes = 64 * 1024;
+    o.target_file_bytes = 4 * 1024;
+    let db = DB::open(o.clone()).unwrap();
+
+    let body = random_value(1234, 8192);
+    // 同一批 key 多轮覆盖：每轮前缀不同（整条值不同，但主体块共享）。每轮新增
+    // 的"前缀块 + 分块表"约 100KB，会把 64KB 的段填满并封段，旧段随后全成垃圾；
+    // 主体块只在第一轮写一次，后续轮次靠跨段块引用复用。
+    for round in 0..4u64 {
+        for i in 0..100u64 {
+            let prefix = random_value(80_000 + round * 100 + i, 200);
+            let val = prefixed_value(&prefix, &body);
+            db.put(format!("k{i:04}").as_bytes(), &val)
+                .unwrap();
+        }
+        db.flush().unwrap();
+    }
+    let expect: Vec<(String, Vec<u8>)> = (0..100u64)
+        .map(|i| {
+            let prefix = random_value(80_000 + 3 * 100 + i, 200);
+            (format!("k{i:04}"), prefixed_value(&prefix, &body))
+        })
+        .collect();
+    assert!(db.stats().vlog_cdc_values > 0, "应走分块路径");
+    assert!(db.stats().vlog_cdc_chunk_refs > 0, "块应被复用");
+
+    let mut ran = 0;
+    while let Some(_out) = db.gc_once().unwrap() {
+        ran += 1;
+        if ran > 100 {
+            break;
+        }
+    }
+    assert!(ran > 0, "应能选到垃圾段");
+
+    for (k, v) in &expect {
+        assert_eq!(
+            db.get(k.as_bytes()).unwrap().as_deref(),
+            Some(v.as_slice()),
+            "GC 后 {k} 读错"
+        );
+    }
+    drop(db);
+    let db = DB::open(o).unwrap();
+    for (k, v) in &expect {
+        assert_eq!(
+            db.get(k.as_bytes()).unwrap().as_deref(),
+            Some(v.as_slice()),
+            "GC + 重开后 {k} 读错"
+        );
+    }
+}
+
+/// 整值去重与 CDC 同开：完全相同的值走整值引用，局部相同的值走分块。
+#[test]
+fn dedup_and_cdc_can_coexist() {
+    let d = TempDir::new("dedup_cdc");
+    let mut o = cdc_opts(d.path());
+    o.vlog_dedup = 1;
+    o.vlog_dedup_min_len = 256;
+    let db = DB::open(o).unwrap();
+
+    let whole = random_value(4242, 8192);
+    let body = random_value(5555, 8192);
+    for i in 0..10u64 {
+        // 完全相同 ⇒ 整值引用。
+        db.put(format!("w{i:04}").as_bytes(), &whole).unwrap();
+        // 前缀不同、主体相同 ⇒ 分块表。
+        let val = prefixed_value(&random_value(90_000 + i, 200), &body);
+        db.put(format!("p{i:04}").as_bytes(), &val).unwrap();
+    }
+
+    let st = db.stats();
+    assert!(st.vlog_dedup_refs >= 8, "整值应走引用：{}", st.vlog_dedup_refs);
+    assert!(st.vlog_cdc_values >= 10, "局部相同应走分块：{}", st.vlog_cdc_values);
+    assert!(st.vlog_cdc_chunk_refs > 0, "块应复用：{}", st.vlog_cdc_chunk_refs);
+
+    for i in 0..10u64 {
+        assert_eq!(
+            db.get(format!("w{i:04}").as_bytes()).unwrap().as_deref(),
+            Some(whole.as_slice())
+        );
+        let val = prefixed_value(&random_value(90_000 + i, 200), &body);
+        assert_eq!(
+            db.get(format!("p{i:04}").as_bytes()).unwrap().as_deref(),
+            Some(val.as_slice())
+        );
+    }
+}
+
+#[test]
+fn cdc_option_is_validated() {
+    let d = TempDir::new("cdc_validate");
+    let mut o = cdc_opts(d.path());
+    o.vlog_cdc = 2;
+    assert!(DB::open(o).is_err(), "vlog_cdc 只接受 0/1");
+
+    let d = TempDir::new("cdc_validate2");
+    let mut o = cdc_opts(d.path());
+    o.vlog_cdc_chunk = 128;
+    assert!(DB::open(o).is_err(), "平均块长下限 256");
+
+    let d = TempDir::new("cdc_validate3");
+    let mut o = cdc_opts(d.path());
+    o.vlog_cdc_min_len = 32;
+    assert!(DB::open(o).is_err(), "vlog_cdc_min_len 下限 64");
 }

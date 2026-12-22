@@ -211,8 +211,11 @@ enum {
     EBONY_OPT_VLOG_COMPRESSION = 31,            /* 0 = 不压（默认），1 = zstd 逐条压缩 */
     EBONY_OPT_VLOG_COMPRESSION_LEVEL = 32,      /* zstd 级别 -7~19，默认 1；负数走 fast 档 */
     EBONY_OPT_VLOG_COMPRESSION_MIN_LEN = 33,    /* 小于该字节数的值不压，默认 1024；上限 64KB */
-    EBONY_OPT_VLOG_DEDUP = 34,                  /* 0 = 不去重（默认），1 = 段内去重（内容感知编码） */
-    EBONY_OPT_VLOG_DEDUP_MIN_LEN = 35           /* 小于该字节数的值不参与去重，默认 1024；范围 [64, 64KB] */
+    EBONY_OPT_VLOG_DEDUP = 34,                  /* 0 = 不去重（默认），1 = 整值去重（内容感知编码，可跨段） */
+    EBONY_OPT_VLOG_DEDUP_MIN_LEN = 35,          /* 小于该字节数的值不参与去重，默认 1024；范围 [64, 64KB] */
+    EBONY_OPT_VLOG_CDC = 36,                    /* 0 = 不切块（默认），1 = CDC 分块去重 */
+    EBONY_OPT_VLOG_CDC_MIN_LEN = 37,            /* 小于该字节数的值不做 CDC 切块，默认 1024；范围 [64, 1MB] */
+    EBONY_OPT_VLOG_CDC_CHUNK = 38               /* CDC 目标平均块长，默认 2048；范围 [256, 64KB] */
 };
 
 /* 浮点字段（只接受 set_f64）。 */

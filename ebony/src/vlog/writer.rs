@@ -23,17 +23,19 @@
 use crate::io::{IoBackend, OpenOpts, SyncKind, UnifiedFile};
 use crate::types::value_ref::ValueRef;
 use crate::types::version_edit::{
-    SegmentMeta, SegmentState, VLOG_FORMAT_ENTRY_DEDUP, VLOG_FORMAT_ENTRY_ZSTD, VLOG_FORMAT_RAW,
+    SegmentMeta, SegmentState, VLOG_FORMAT_ENTRY_BLOCK, VLOG_FORMAT_ENTRY_CDC,
+    VLOG_FORMAT_ENTRY_DEDUP, VLOG_FORMAT_ENTRY_ZSTD, VLOG_FORMAT_RAW,
 };
 use crate::types::vlog_entry::{
-    append_entry, encoded_len, VLOG_HEADER_SIZE, VLOG_META_COMPRESSED, VLOG_META_DEDUP_REF,
-    VLOG_REF_ZONE_LEN, VLOG_VALUE_LEN_PREFIX,
+    append_entry, encoded_len, VLOG_CHUNK_DESC_LEN, VLOG_CHUNK_HDR_LEN, VLOG_HEADER_SIZE,
+    VLOG_META_COMPRESSED, VLOG_META_DEDUP_BLOCK, VLOG_META_DEDUP_CHUNKS, VLOG_META_DEDUP_MASK,
+    VLOG_META_DEDUP_REF, VLOG_REF_ZONE_LEN, VLOG_VALUE_LEN_PREFIX,
 };
 #[cfg(feature = "zstd")]
 use crate::types::vlog_entry::{VLOG_CODEC_ZSTD, VLOG_META_CODEC_SHIFT};
 use crate::vlog::segment::segment_file_name;
 use crate::vlog::VlogError;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -62,10 +64,10 @@ struct Active {
     has_compressed: bool,
     /// 本段是否出现过引用条目（决定 `SegmentMeta.vlog_format`）。
     has_dedup: bool,
-    /// 段内去重表：值指纹 → 该值首次落盘 entry 的**段内偏移**。
-    ///
-    /// 随段滚动重建：引用只能指向同段（换段后旧偏移就失效了）。
-    dedup: HashMap<u128, u32>,
+    /// 本段是否出现过 CDC 分块表条目。
+    has_cdc: bool,
+    /// 本段是否出现过 CDC 去重块条目。
+    has_block: bool,
 }
 
 /// vLog 逐条压缩参数（方案 §2.6）。
@@ -92,22 +94,22 @@ impl Default for VlogCompression {
     }
 }
 
-/// vLog **段内去重**参数（内容感知编码）。
+/// vLog **内容感知编码**参数（整值去重）。
 ///
-/// 语义：同一个段里，值完全相同（128 位指纹相同）的 entry 从第二次起只写
-/// 8 字节引用，指向首次落盘的那条。对"同构 JSON / 版本化文档 / 重复模板"这类
-/// 值之间存在冗余的数据，收益 = `1 / (1 - 重复率)`，远高于通用压缩的上限。
+/// 语义：值完全相同（128 位指纹相同）的 entry 从第二次起只写 12 字节引用
+/// （`[logical_len][seg_id][off]`），指向首次落盘的那条。对"同构 JSON / 版本化
+/// 文档 / 重复模板"这类值之间存在冗余的数据，收益 = `1 / (1 - 重复率)`。
 ///
 /// 三条边界：
-/// - **只在段内**生效：引用是段内 u32 偏移，跨段无效；GC 搬运时同段顺序重建，
-///   落在新段的相邻 entry 上仍然生效（不同段则退化为整值）。
-/// - **只对 ≥ `min_len` 的值生效**：小值时 8 字节引用 + 头开销不划算。
-/// - 去重表的条目数上限 `seg_size / min_len`，段滚动即清空。
+/// - **可跨段**：引用带 `seg_id`，目标段被 `SegmentRefs` pin 住（GC 不回收），
+///   因此引用永不悬空；换段后旧值仍可命中。
+/// - **只对 ≥ `min_len` 的值生效**：小值时 12 字节引用 + 头开销不划算。
+/// - 去重表是 writer 级（跨段存活），条目上限 [`DEDUP_MAX_ENTRIES`]。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VlogDedup {
     /// `false` = 不去重（默认）。
     pub enabled: bool,
-    /// 小于该长度的值不参与去重（引用本身要 8 字节）。
+    /// 小于该长度的值不参与去重（引用本身要 12 字节）。
     pub min_len: usize,
 }
 
@@ -120,8 +122,84 @@ impl Default for VlogDedup {
     }
 }
 
-/// 段内去重表的条目上限：挡住 `min_len` 开得过小导致的内存膨胀。
+/// vLog **CDC 分块去重**参数（内容定义切块，content-defined chunking）。
+///
+/// 与整值去重互补：值只有部分相同（前缀时间戳不同、尾部追加、模板里嵌了不同
+/// 字段）时整值指纹一定不同，整值去重命中率为 0；CDC 按内容边界切块后，
+/// 未受编辑影响的块指纹不变，仍能命中已有块。
+///
+/// 块以独立 entry 落盘（key 为空、`VLOG_META_DEDUP_BLOCK`），所在段被
+/// 分块表引用而 pin 住；块本身不压缩、不再被移动（GC 只在 in-degree 归零时
+/// 整段丢弃）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VlogCdc {
+    /// `false` = 不做分块（默认）。
+    pub enabled: bool,
+    /// 小于该长度的值不切块（单块没有收益）。
+    pub min_len: usize,
+    /// 目标平均块长（字节）。实际边界由内容决定，块长落在 `[avg/4, avg*4]`。
+    pub avg_chunk: usize,
+}
+
+impl Default for VlogCdc {
+    fn default() -> Self {
+        VlogCdc {
+            enabled: false,
+            min_len: 1024,
+            avg_chunk: 2048,
+        }
+    }
+}
+
+/// 去重表的条目上限：挡住 `min_len` 开得过小导致的内存膨胀。
 const DEDUP_MAX_ENTRIES: usize = 1 << 21;
+
+/// gear 哈希表（const 生成，保证跨进程/跨版本确定性）。
+const GEAR_TABLE: [u64; 256] = gen_gear_table();
+
+const fn gen_gear_table() -> [u64; 256] {
+    let mut t = [0u64; 256];
+    let mut x = 0x2545_F491_4F6C_DD1Du64;
+    let mut i = 0;
+    while i < 256 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        t[i] = x.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        i += 1;
+    }
+    t
+}
+
+/// CDC 切块：返回各块的 `[start, end)` 区间。
+///
+/// 用 gear hash 滚动 `h = (h << 1) + GEAR[byte]`，`h & mask == 0` 处切分；
+/// 强制的上下界保证块长落在 `[avg/4, avg*4]`（至少 64B 起、最大 64KB 封顶）。
+fn cdc_bounds(v: &[u8], avg: usize) -> Vec<(usize, usize)> {
+    let avg = avg.max(256);
+    let bits = (usize::BITS - 1 - avg.leading_zeros()).clamp(8, 16);
+    let mask = (1u64 << bits) - 1;
+    let min = (avg / 4).max(64);
+    let max = (avg.saturating_mul(4)).max(min * 2);
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut h = 0u64;
+    while i < v.len() {
+        h = (h << 1).wrapping_add(GEAR_TABLE[v[i] as usize]);
+        i += 1;
+        let len = i - start;
+        if (len >= min && (h & mask) == 0) || len >= max {
+            out.push((start, i));
+            start = i;
+            h = 0;
+        }
+    }
+    if start < v.len() {
+        out.push((start, v.len()));
+    }
+    out
+}
 
 /// 值的 128 位指纹（64 位混合 + 32 位 CRC32C，凑出 ~96~128 位抗碰撞）。
 ///
@@ -168,8 +246,20 @@ pub struct VlogWriter {
     sealed: Vec<SegmentMeta>,
     /// 逐条压缩参数。
     compression: VlogCompression,
-    /// 段内去重参数。
+    /// 整值去重参数。
     dedup: VlogDedup,
+    /// CDC 分块参数。
+    cdc: VlogCdc,
+    /// 去重索引：值/块指纹 → `(seg_id, off)`，**跨段存活**。
+    ///
+    /// 指向的段被 GC 释放时由 [`Self::release_seg_id`] 摘除。
+    dedup_index: HashMap<u128, (u32, u32)>,
+    /// 仍然存活的段号（活跃 + 已封）；用于校验索引目标有效。
+    live_segs: HashSet<u32>,
+    /// 段级 out-refs：`seg_id -> 本段引用到的其它段号`（活跃段也在内，随写随记）。
+    out_refs: BTreeMap<u32, BTreeSet<u32>>,
+    /// 自上次持久化以来 out-refs 有变化的段号。
+    dirty_refs: BTreeSet<u32>,
     /// 累计追加次数与字节数（指标用）。
     appends: u64,
     bytes_written: u64,
@@ -181,6 +271,11 @@ pub struct VlogWriter {
     dedup_refs: u64,
     /// 引用省下的字节数（`logical_len - 引用值区`，累加）。
     dedup_saved_bytes: u64,
+    /// 写成 CDC 分块表的值数 / 块数 / 块命中数 / 省下字节数。
+    cdc_values: u64,
+    cdc_chunks: u64,
+    cdc_chunk_refs: u64,
+    cdc_saved_bytes: u64,
 }
 
 impl std::fmt::Debug for VlogWriter {
@@ -206,6 +301,12 @@ fn seg_format(a: &Active) -> u8 {
     if a.has_dedup {
         f |= VLOG_FORMAT_ENTRY_DEDUP;
     }
+    if a.has_cdc {
+        f |= VLOG_FORMAT_ENTRY_CDC;
+    }
+    if a.has_block {
+        f |= VLOG_FORMAT_ENTRY_BLOCK;
+    }
     f
 }
 
@@ -230,12 +331,21 @@ impl VlogWriter {
             sealed: Vec::new(),
             compression: VlogCompression::default(),
             dedup: VlogDedup::default(),
+            cdc: VlogCdc::default(),
+            dedup_index: HashMap::new(),
+            live_segs: HashSet::new(),
+            out_refs: BTreeMap::new(),
+            dirty_refs: BTreeSet::new(),
             appends: 0,
             bytes_written: 0,
             compressed_bytes: 0,
             uncompressed_bytes: 0,
             dedup_refs: 0,
             dedup_saved_bytes: 0,
+            cdc_values: 0,
+            cdc_chunks: 0,
+            cdc_chunk_refs: 0,
+            cdc_saved_bytes: 0,
         }
     }
 
@@ -244,9 +354,14 @@ impl VlogWriter {
         self.compression = cfg;
     }
 
-    /// 设置段内去重参数（必须在第一次 `append` 之前调用）。
+    /// 设置整值去重参数（必须在第一次 `append` 之前调用）。
     pub fn set_dedup(&mut self, cfg: VlogDedup) {
         self.dedup = cfg;
+    }
+
+    /// 设置 CDC 分块参数（必须在第一次 `append` 之前调用）。
+    pub fn set_cdc(&mut self, cfg: VlogCdc) {
+        self.cdc = cfg;
     }
 
     /// 写成引用的条目数。
@@ -257,6 +372,26 @@ impl VlogWriter {
     /// 引用相对整值省下的字节数。
     pub fn dedup_saved_bytes(&self) -> u64 {
         self.dedup_saved_bytes
+    }
+
+    /// 写成 CDC 分块表的值数。
+    pub fn cdc_values(&self) -> u64 {
+        self.cdc_values
+    }
+
+    /// CDC 切出的块数（含命中复用与新建）。
+    pub fn cdc_chunks(&self) -> u64 {
+        self.cdc_chunks
+    }
+
+    /// CDC 块命中复用次数。
+    pub fn cdc_chunk_refs(&self) -> u64 {
+        self.cdc_chunk_refs
+    }
+
+    /// CDC 省下的字节数（`值长 - 分块表值区`，累加）。
+    pub fn cdc_saved_bytes(&self) -> u64 {
+        self.cdc_saved_bytes
     }
 
     /// 压缩条目的物理值字节数。
@@ -303,6 +438,75 @@ impl VlogWriter {
         if !self.free_ids.contains(&seg_id) {
             self.free_ids.push(seg_id);
         }
+        self.live_segs.remove(&seg_id);
+        self.out_refs.remove(&seg_id);
+        self.dirty_refs.remove(&seg_id);
+        self.forget_segment(seg_id);
+    }
+
+    /// 摘掉所有指向 `seg_id` 的去重索引条目。
+    ///
+    /// 两处调用：GC 释放段时（引用目标没了），以及 GC **开始**搬运某段前
+    /// （避免把搬过去的整值又引用回正在被回收的旧段，导致该段永远 pin 住）。
+    pub fn forget_segment(&mut self, seg_id: u32) {
+        self.dedup_index.retain(|_, (s, _)| *s != seg_id);
+    }
+
+    /// 全部段级 out-refs（含活跃段尚未持久化的部分）；GC 用它算 pin 集合。
+    pub fn all_out_refs(&self) -> Vec<(u32, Vec<u32>)> {
+        self.out_refs
+            .iter()
+            .filter_map(|(seg, set)| {
+                if set.is_empty() {
+                    None
+                } else {
+                    Some((*seg, set.iter().copied().collect()))
+                }
+            })
+            .collect()
+    }
+
+    /// 取走自上次持久化以来变化过的段 out-refs（`seg_id -> 升序目标段号`）。
+    ///
+    /// 上层在推进 `committed_len` 的同一次 manifest commit 里写成
+    /// `VersionEdit::SegmentRefs`，保证 pin 与数据一起落盘。
+    pub fn take_dirty_refs(&mut self) -> Vec<(u32, Vec<u32>)> {
+        if self.dirty_refs.is_empty() {
+            return Vec::new();
+        }
+        let ids: Vec<u32> = self.dirty_refs.iter().copied().collect();
+        self.dirty_refs.clear();
+        ids.into_iter()
+            .map(|id| {
+                let refs = self
+                    .out_refs
+                    .get(&id)
+                    .map(|s| s.iter().copied().collect())
+                    .unwrap_or_default();
+                (id, refs)
+            })
+            .collect()
+    }
+
+    /// 当前活跃段的 out-refs（供上层在 `AddSegment` 同批写 `SegmentRefs`）。
+    pub fn out_refs_of(&self, seg_id: u32) -> Vec<u32> {
+        self.out_refs
+            .get(&seg_id)
+            .map(|s| s.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// 记一次"`cur` 段引用到了 `target` 段"，并标脏待持久化。
+    ///
+    /// **自引用不入表**：本段内部引用自己（例如块与分块表同段）在段被回收时会
+    /// 一起消失，不需要 pin；若记进去会让该段永远 in-degree > 0，GC 永远选不中。
+    fn note_ref_from(&mut self, cur: u32, target: u32) {
+        if cur == target {
+            return;
+        }
+        if self.out_refs.entry(cur).or_default().insert(target) {
+            self.dirty_refs.insert(cur);
+        }
     }
 
     /// 追加一条 value，返回指向它的 `ValueRef`。
@@ -314,56 +518,156 @@ impl VlogWriter {
     /// 每条一次 syscall，写吞吐被 pwrite 卡在 ~80K ops/s。
     pub fn append(&mut self, key: &[u8], value: &[u8]) -> Result<ValueRef, VlogError> {
         let dedup = self.dedup.enabled && value.len() >= self.dedup.min_len;
-        let fp = if dedup { fingerprint(value) } else { 0 };
+        let cdc = self.cdc.enabled && value.len() >= self.cdc.min_len;
         if dedup {
+            let fp = fingerprint(value);
             if let Some(r) = self.try_append_ref(fp, key, value)? {
                 return Ok(r);
             }
-        }
-        let r = self.append_plain(key, value)?;
-        if dedup {
+            // 整值没命中：若开了 CDC，试分块路径（部分相同也能命中块）。
+            // 分块表写完后**登记整值指纹**：完全相同的值再来一次会命中整值引用
+            // 直接指向分块表（表不是引用，不存在引用链），比再写一张表更省。
+            if cdc {
+                if let Some(r) = self.try_append_chunked(key, value)? {
+                    self.remember_value(fp, &r);
+                    return Ok(r);
+                }
+            }
+            let r = self.append_plain(key, value)?;
             self.remember_value(fp, &r);
+            return Ok(r);
         }
-        Ok(r)
+        if cdc {
+            if let Some(r) = self.try_append_chunked(key, value)? {
+                return Ok(r);
+            }
+        }
+        self.append_plain(key, value)
     }
 
-    /// 去重命中时写一条 8 字节引用；未命中/放不下返回 `None`（调用方走整值）。
+    /// 整值去重命中时写一条 12 字节引用；未命中返回 `None`。
+    ///
+    /// 引用**可跨段**：目标是索引里记的 `(seg_id, off)`；若当前活跃段装不下本条
+    /// 引用，会先封段换段再写（目标在旧段，偏移不会变）。
     fn try_append_ref(
         &mut self,
         fp: u128,
         key: &[u8],
         value: &[u8],
     ) -> Result<Option<ValueRef>, VlogError> {
-        let need = encoded_len(key.len(), VLOG_REF_ZONE_LEN) as u64;
-        let target_off = match self.active.as_ref() {
-            // 引用只能指向**当前**段；且引用本身要能塞进当前段（否则整值路径会滚动换段，
-            // 换了段旧偏移就失效了）。
-            Some(a) => match a.dedup.get(&fp) {
-                Some(off) if a.reserved + need <= self.seg_size => *off,
-                _ => return Ok(None),
-            },
-            None => return Ok(None),
+        let Some((target_seg, target_off)) = self.lookup_alive(fp) else {
+            return Ok(None);
         };
+        let need = encoded_len(key.len(), VLOG_REF_ZONE_LEN) as u64;
+        let limit = self.seg_size - RESERVED_TAIL;
+        if need > limit {
+            return Ok(None);
+        }
+        // 必须能塞进某个活跃段（引用本身不拆 entry）；放不下就先封段滚新段。
+        if self.active.is_none() {
+            self.rotate()?;
+        }
+        let need_rotate = {
+            let a = self.active.as_ref().expect("刚 rotate 过");
+            a.reserved + need > self.seg_size
+        };
+        if need_rotate {
+            self.seal_active()?;
+            self.rotate()?;
+        }
         let mut zone = [0u8; VLOG_REF_ZONE_LEN];
         zone[..4].copy_from_slice(&(value.len() as u32).to_le_bytes());
-        zone[4..].copy_from_slice(&target_off.to_le_bytes());
+        zone[4..8].copy_from_slice(&target_seg.to_le_bytes());
+        zone[8..].copy_from_slice(&target_off.to_le_bytes());
         let r = self.append_zone(key, &zone, VLOG_META_DEDUP_REF, value.len())?;
+        self.note_ref_from(r.seg_id(), target_seg);
         self.dedup_refs += 1;
         self.dedup_saved_bytes += (value.len() - VLOG_REF_ZONE_LEN) as u64;
         Ok(Some(r))
     }
 
-    /// 把刚落盘的整值登记进本段去重表（只登记"值本身"的条目，引用条目不登记）。
+    /// 索引命中且目标段仍存活 ⇒ 返回 `(seg_id, off)`。
+    fn lookup_alive(&self, fp: u128) -> Option<(u32, u32)> {
+        let &(seg, off) = self.dedup_index.get(&fp)?;
+        if self.live_segs.contains(&seg) {
+            Some((seg, off))
+        } else {
+            None
+        }
+    }
+
+    /// CDC 分块路径：命中已有的块就复用，否则写一条 BLOCK 条目；最后写分块表。
+    ///
+    /// 返回 `None` 表示"走整值更划算"（切出来不足 2 块）。
+    fn try_append_chunked(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<Option<ValueRef>, VlogError> {
+        let bounds = cdc_bounds(value, self.cdc.avg_chunk);
+        if bounds.len() < 2 {
+            return Ok(None);
+        }
+        let zone_len = VLOG_CHUNK_HDR_LEN + bounds.len() * VLOG_CHUNK_DESC_LEN;
+        if encoded_len(key.len(), zone_len) as u64 > self.seg_size - RESERVED_TAIL {
+            return Ok(None);
+        }
+        let mut descs: Vec<(u32, u32, u32)> = Vec::with_capacity(bounds.len());
+        let mut hits = 0u64;
+        for &(s, e) in &bounds {
+            let chunk = &value[s..e];
+            let fp = fingerprint(chunk);
+            if let Some((seg, off)) = self.lookup_alive(fp) {
+                descs.push((chunk.len() as u32, seg, off));
+                hits += 1;
+                continue;
+            }
+            // 新块：key 为空、meta=BLOCK，原样存（不再压缩）。
+            let r = self.append_zone(&[], chunk, VLOG_META_DEDUP_BLOCK, chunk.len())?;
+            self.remember_block(fp, &r);
+            descs.push((chunk.len() as u32, r.seg_id(), r.offset() as u32));
+        }
+        let mut zone = Vec::with_capacity(zone_len);
+        zone.extend_from_slice(&(value.len() as u32).to_le_bytes());
+        zone.extend_from_slice(&(descs.len() as u16).to_le_bytes());
+        for (len, seg, off) in &descs {
+            zone.extend_from_slice(&len.to_le_bytes());
+            zone.extend_from_slice(&seg.to_le_bytes());
+            zone.extend_from_slice(&off.to_le_bytes());
+        }
+        let r = self.append_zone(key, &zone, VLOG_META_DEDUP_CHUNKS, value.len())?;
+        // 写块与写表之间可能封段轮转：引用边必须按**分块表实际所在段**登记，
+        // 否则 pin 记在错误的源段上（旧段多一条边、新段少一条边）。
+        let table_seg = r.seg_id();
+        for (_, seg, _) in &descs {
+            self.note_ref_from(table_seg, *seg);
+        }
+        self.cdc_values += 1;
+        self.cdc_chunks += descs.len() as u64;
+        self.cdc_chunk_refs += hits;
+        self.cdc_saved_bytes += (value.len() as u64).saturating_sub(zone_len as u64);
+        Ok(Some(r))
+    }
+
+    /// 把刚落盘的整值登记进去重索引（引用条目的目标不在这里登记）；
+    /// 分块表写完后也会登记一次整值指纹，指向分块表条目。
     fn remember_value(&mut self, fp: u128, r: &ValueRef) {
         if r.offset() > u32::MAX as u64 {
             // 单段 > 4GB 时偏移装不进引用（默认段长 256MB，这里只是防御）。
             return;
         }
-        if let Some(a) = self.active.as_mut() {
-            if a.seg_id == r.seg_id() && a.dedup.len() < DEDUP_MAX_ENTRIES {
-                a.dedup.entry(fp).or_insert(r.offset() as u32);
-            }
+        if self.dedup_index.len() >= DEDUP_MAX_ENTRIES && !self.dedup_index.contains_key(&fp) {
+            return;
         }
+        self.dedup_index
+            .entry(fp)
+            .or_insert((r.seg_id(), r.offset() as u32));
+    }
+
+    /// 登记一个 CDC 块。块与整值共用同一张索引（指纹空间不发生冲突：
+    /// 块是切片，整值是完整值，长度不同 ⇒ 指纹必然不同）。
+    fn remember_block(&mut self, fp: u128, r: &ValueRef) {
+        self.remember_value(fp, r);
     }
 
     /// 常规路径：按配置先试 zstd，压不动就存原文。
@@ -416,10 +720,11 @@ impl VlogWriter {
             )));
         }
         let meta = entry[4];
-        if meta & VLOG_META_DEDUP_REF != 0 {
-            // 引用是段内偏移：原样搬到新段后目标就指错了段，必须先解引用再重写。
+        if meta & VLOG_META_DEDUP_MASK != 0 {
+            // 引用/分块表的段号+偏移、块条目的位置都是"相对当前布局"的，原样搬家会
+            // 指错段或让引用方落到旧偏移；必须先解引用/拼接再重写。
             return Err(VlogError::Corrupt(
-                "引用条目不能用 append_raw 搬运，须先解引用".to_string(),
+                "引用/分块/块条目不能用 append_raw 搬运，须先解引用".to_string(),
             ));
         }
         let klen = u16::from_le_bytes([entry[5], entry[6]]) as usize;
@@ -487,6 +792,12 @@ impl VlogWriter {
             }
             if meta & VLOG_META_DEDUP_REF != 0 {
                 a.has_dedup = true;
+            }
+            if meta & VLOG_META_DEDUP_CHUNKS != 0 {
+                a.has_cdc = true;
+            }
+            if meta & VLOG_META_DEDUP_BLOCK != 0 {
+                a.has_block = true;
             }
             (a.seg_id, offset)
         };
@@ -613,6 +924,7 @@ impl VlogWriter {
         // - 不 fsync 目录 ⇒ 掉电后新段目录项可能不存在，manifest 里指向它的 ref 全部悬空。
         file.fsync(SyncKind::Full)?;
         self.io.fsync_dir(&self.dir)?;
+        self.live_segs.insert(seg_id);
         self.active = Some(Active {
             seg_id,
             file,
@@ -622,7 +934,8 @@ impl VlogWriter {
             buf_base: 0,
             has_compressed: false,
             has_dedup: false,
-            dedup: HashMap::new(),
+            has_cdc: false,
+            has_block: false,
         });
         Ok(())
     }
@@ -1033,5 +1346,69 @@ fn with_compressed_zone<R>(value: &[u8], level: i32, f: impl FnOnce(&[u8]) -> R)
         zone.extend_from_slice(&payload[..n]);
         Some(f(&zone[..]))
     })
+}
+
+#[cfg(test)]
+mod cdc_tests {
+    use super::cdc_bounds;
+
+    fn rand_bytes(seed: u64, len: usize) -> Vec<u8> {
+        let mut s = (seed as u32).wrapping_mul(2_654_435_761) | 1;
+        (0..len)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 17;
+                s ^= s << 5;
+                (s >> 24) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn bounds_cover_value_and_respect_limits() {
+        let avg = 1024usize;
+        let v = rand_bytes(7, 20_000);
+        let b = cdc_bounds(&v, avg);
+        assert!(b.len() >= 2, "长值必须被切成多块");
+        assert_eq!(b.first().unwrap().0, 0);
+        assert_eq!(b.last().unwrap().1, v.len());
+        for w in b.windows(2) {
+            assert_eq!(w[0].1, w[1].0, "块区间必须首尾相接");
+        }
+        for (s, e) in &b {
+            let len = e - s;
+            // 除最后一块（尾部余量必须收下）外，块长落在 [avg/4, avg*4]。
+            assert!(len <= avg * 4, "块过大：{len}");
+        }
+        // 确定性：同样输入两次切分完全一致。
+        assert_eq!(b, cdc_bounds(&v, avg));
+    }
+
+    #[test]
+    fn shared_body_aligns_despite_different_prefix() {
+        let avg = 1024usize;
+        let body = rand_bytes(99, 8192);
+        let mut v1 = rand_bytes(1, 200);
+        v1.extend_from_slice(&body);
+        let mut v2 = rand_bytes(2, 333);
+        v2.extend_from_slice(&body);
+
+        let shared = |v: &[u8], off: usize| -> Vec<Vec<u8>> {
+            cdc_bounds(v, avg)
+                .into_iter()
+                .filter(|(s, e)| *s >= off && *e <= v.len())
+                .map(|(s, e)| v[s..e].to_vec())
+                .collect()
+        };
+        let c1: std::collections::HashSet<Vec<u8>> = shared(&v1, 200).into_iter().collect();
+        let c2 = shared(&v2, 333);
+        let common: usize = c2.iter().filter(|c| c1.contains(*c)).count();
+        assert!(
+            common >= c2.len() / 2,
+            "不同前缀下主体块应对齐：{} / {}",
+            common,
+            c2.len()
+        );
+    }
 }
 

@@ -181,13 +181,19 @@ impl VlogReader {
         Ok(())
     }
 
-    /// 解出一条 entry 的**逻辑值**：普通条目直接解码，引用条目先跟随段内引用。
+    /// 解出一条 entry 的**逻辑值**：普通条目直接解码，引用/分块条目分别解析。
     ///
-    /// 引用条目（内容感知编码）的值区只有 8 字节 `[logical_len][target_off]`，
-    /// 不是值本身；这里把它换成目标条目的真实值。三条防线：
-    /// - 目标必须在本条**前方**（`target_off < offset`）⇒ 天然排除自指与环链；
+    /// 三种"需要 reader"的形态：
+    /// - **整值引用**（[`VLOG_META_DEDUP_REF`]）：值区 12 字节
+    ///   `[logical_len][seg_id][target_off]`，换成目标条目的真实值（可跨段）；
+    /// - **分块表**（[`VLOG_META_DEDUP_CHUNKS`]）：逐块取回再按序拼接；
+    /// - **块条目**（[`VLOG_META_DEDUP_BLOCK`]）：不是用户值，读到这里直接报错。
+    ///
+    /// 三条防线：
+    /// - 同段目标必须在本条**前方**（`target_off < offset`）⇒ 排除自指；
     /// - 目标自身不能是引用 ⇒ 不支持引用链，避免任意深度跳转；
-    /// - 目标解出的长度必须等于引用声明的 `logical_len` ⇒ 偏移错位立刻报错。
+    /// - 目标解出的长度必须等于声明的 `logical_len`（分块表还要求每块长度与
+    ///   描述一致）⇒ 偏移错位/段被误删立刻报错。
     fn materialize_into(
         &self,
         map: Option<&Arc<dyn MappedBytes>>,
@@ -196,31 +202,48 @@ impl VlogReader {
         parsed: &ParsedVlogEntry<'_>,
         out: &mut Vec<u8>,
     ) -> Result<(), VlogError> {
-        if !parsed.is_dedup_ref() {
-            if let Err(e) = decode_value_into(parsed, out) {
-                self.note_decode_err(&e);
-                return Err(e.into());
-            }
-            return Ok(());
+        if parsed.is_block() {
+            return Err(VlogError::Corrupt(format!(
+                "seg {seg_id} off {offset}: 块条目不是用户值"
+            )));
         }
-        let (logical_len, target_off) = parsed.dedup_ref()?;
-        if target_off as u64 >= offset {
+        if !parsed.is_dedup_ref() {
+            return self.materialize_value(seg_id, offset, parsed, out);
+        }
+        let (logical_len, target_seg, target_off) = parsed.dedup_ref()?;
+        if target_seg == seg_id && target_off as u64 >= offset {
             return Err(VlogError::Corrupt(format!(
                 "seg {seg_id} off {offset}: 引用目标 {target_off} 不在前方"
             )));
         }
-        let entry = self.read_entry_at(map, seg_id, target_off as u64)?;
+        let target_map = if target_seg == seg_id {
+            None
+        } else {
+            self.map_of(target_seg)
+        };
+        // 跨段时必须用**目标段**的映射；目标段没有映射就走 pread，
+        // 绝不能拿源段的映射去套目标偏移（会读到错位的字节）。
+        let read_map = if target_seg == seg_id {
+            map
+        } else {
+            target_map.as_ref()
+        };
+        let entry = self.read_entry_at(read_map, target_seg, target_off as u64)?;
         let target = parse_entry(&entry, 0)?;
         if target.is_dedup_ref() {
             return Err(VlogError::Corrupt(format!(
-                "seg {seg_id} off {offset}: 引用目标 {target_off} 自身也是引用（不支持引用链）"
+                "seg {seg_id} off {offset}: 引用目标 ({target_seg},{target_off}) 自身也是引用（不支持引用链）"
+            )));
+        }
+        if target.is_block() {
+            return Err(VlogError::Corrupt(format!(
+                "seg {seg_id} off {offset}: 引用目标 ({target_seg},{target_off}) 是块条目"
             )));
         }
         let start = out.len();
-        if let Err(e) = decode_value_into(&target, out) {
+        if let Err(e) = self.materialize_value(target_seg, target_off as u64, &target, out) {
             out.truncate(start);
-            self.note_decode_err(&e);
-            return Err(e.into());
+            return Err(e);
         }
         let got = (out.len() - start) as u64;
         if got != logical_len {
@@ -230,6 +253,68 @@ impl VlogReader {
             )));
         }
         Ok(())
+    }
+
+    /// 解码"值本体"（未压缩 / 压缩 / 分块表）；**不**处理整值引用。
+    fn materialize_value(
+        &self,
+        seg_id: u32,
+        offset: u64,
+        parsed: &ParsedVlogEntry<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), VlogError> {
+        if parsed.is_chunked() {
+            let (logical_len, chunks) = parsed.chunk_table()?;
+            let start = out.len();
+            for c in &chunks {
+                let block = self.read_block(c.seg_id, c.off as u64)?;
+                if block.len() != c.len as usize {
+                    out.truncate(start);
+                    return Err(VlogError::Corrupt(format!(
+                        "seg {seg_id} off {offset}: 块 ({},{}) 声明 {} 字节，实际 {} 字节",
+                        c.seg_id,
+                        c.off,
+                        c.len,
+                        block.len()
+                    )));
+                }
+                out.extend_from_slice(&block);
+            }
+            let got = (out.len() - start) as u64;
+            if got != logical_len {
+                out.truncate(start);
+                return Err(VlogError::Corrupt(format!(
+                    "seg {seg_id} off {offset}: 分块表声明 {logical_len} 字节，拼出 {got} 字节"
+                )));
+            }
+            return Ok(());
+        }
+        if let Err(e) = decode_value_into(parsed, out) {
+            self.note_decode_err(&e);
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    /// 读回一个 CDC 块条目的字节（块是原样存的；也接受与整值共享指纹时的普通条目）。
+    fn read_block(&self, seg_id: u32, off: u64) -> Result<Vec<u8>, VlogError> {
+        let map = self.map_of(seg_id);
+        let entry = self.read_entry_at(map.as_ref(), seg_id, off)?;
+        let p = parse_entry(&entry, 0)?;
+        if p.is_dedup_ref() || p.is_chunked() {
+            return Err(VlogError::Corrupt(format!(
+                "seg {seg_id} off {off}: 块条目不能是引用/分块表"
+            )));
+        }
+        if p.is_block() {
+            return Ok(p.value.to_vec());
+        }
+        let mut buf = Vec::new();
+        if let Err(e) = decode_value_into(&p, &mut buf) {
+            self.note_decode_err(&e);
+            return Err(e.into());
+        }
+        Ok(buf)
     }
 
     /// 读**同段**任意偏移处的一条完整 entry（跟随引用时用）。
@@ -411,6 +496,12 @@ impl VlogReader {
             };
             match parse_entry(&buf, 0) {
                 Ok(e) => {
+                    // 块条目（CDC 去重块）不是用户条目：跳过回调（GC 判活按 key 探测
+                    // 会把它当垃圾，整段回收由 in-degree=0 决定，见方案文档）。
+                    if e.is_block() {
+                        off += e.total_len as u64;
+                        continue;
+                    }
                     let mut value = Vec::new();
                     if self
                         .materialize_into(None, seg_id, off, &e, &mut value)
@@ -476,6 +567,11 @@ impl VlogReader {
             };
             match parse_entry(&buf, 0) {
                 Ok(e) => {
+                    // 块条目（CDC 去重块）：跳过回调，理由见 `scan_segment_streaming`。
+                    if e.is_block() {
+                        off += e.total_len as u64;
+                        continue;
+                    }
                     value.clear();
                     if self
                         .materialize_into(None, seg_id, off, &e, &mut value)

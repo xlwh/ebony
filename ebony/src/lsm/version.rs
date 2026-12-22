@@ -8,6 +8,8 @@
 //! [`Version::l0_sorted`] 必须返回 **按 `seqno_max` 降序**（新文件在前）的 L0 列表。
 //! 这是"SST 里没有 seqno、靠遍历顺序判定新鲜度"的前提（07 篇 R1/R2）。
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::types::version_edit::{FileMeta, SegmentMeta, VersionEdit};
 
 /// 一个不可变版本快照。
@@ -17,6 +19,11 @@ pub struct Version {
     pub files: Vec<FileMeta>,
     /// 全部 vLog 段（P3 使用；P1 为空）。
     pub segments: Vec<SegmentMeta>,
+    /// 段间引用表：`seg_id -> 本段 entry 引用到的其它段号`（升序去重）。
+    ///
+    /// GC 的 pin 依据：出现在任意值里的段**不可回收**。来自 `SegmentRefs` edit，
+    /// 与段的 `committed_len` 同一次 commit 落盘，因此崩溃恢复后 pin 不会丢。
+    pub seg_refs: BTreeMap<u32, Vec<u32>>,
     /// 已持久化的最大 seqno。
     pub seqno: u64,
     /// WAL 重放起点（该号及之后的 WAL 需要重放）。
@@ -38,6 +45,7 @@ impl Version {
         Version {
             files: Vec::new(),
             segments: Vec::new(),
+            seg_refs: BTreeMap::new(),
             seqno: 0,
             log_number: 0,
             next_sst_id: 1,
@@ -83,6 +91,23 @@ impl Version {
             }
             VersionEdit::DropSegment(seg_id) => {
                 self.segments.retain(|s| s.seg_id != *seg_id);
+                self.seg_refs.remove(seg_id);
+                // 被删段不该还被别人引用（GC 选段已排除 in-degree>0）；这里防御性清掉
+                // 指向它的边，避免恢复出"指向不存在段"的悬空 pin。
+                for v in self.seg_refs.values_mut() {
+                    v.retain(|t| t != seg_id);
+                }
+                self.seg_refs.retain(|_, v| !v.is_empty());
+            }
+            VersionEdit::SegmentRefs { seg_id, refs } => {
+                let mut norm = refs.clone();
+                norm.sort_unstable();
+                norm.dedup();
+                if norm.is_empty() {
+                    self.seg_refs.remove(seg_id);
+                } else {
+                    self.seg_refs.insert(*seg_id, norm);
+                }
             }
             VersionEdit::SetLogNumber(n) => {
                 self.log_number = self.log_number.max(*n);
@@ -202,6 +227,24 @@ impl Version {
         self.files.iter().find(|f| f.sst_id == sst_id)
     }
 
+    /// 被 pin 的段集合：in-degree > 0（至少被某个段的 entry 引用一次）。
+    ///
+    /// GC 选段必须排除这些段——删掉目标段会让引用方读到悬空偏移。
+    pub fn pinned_segments(&self) -> BTreeSet<u32> {
+        let mut set = BTreeSet::new();
+        for refs in self.seg_refs.values() {
+            for r in refs {
+                set.insert(*r);
+            }
+        }
+        set
+    }
+
+    /// 段 `seg_id` 的 out-refs（升序去重）；`None` 表示该段没有跨段引用。
+    pub fn segment_out_refs(&self, seg_id: u32) -> Option<&[u32]> {
+        self.seg_refs.get(&seg_id).map(|v| v.as_slice())
+    }
+
     /// 当前状态对应的"全量快照 edit 序列"（写 manifest 快照用）。
     pub fn snapshot_edits(&self) -> Vec<VersionEdit> {
         let mut out = Vec::with_capacity(self.files.len() + self.segments.len() + 2);
@@ -212,6 +255,14 @@ impl Version {
         }
         for s in &self.segments {
             out.push(VersionEdit::AddSegment(*s));
+        }
+        for (seg_id, refs) in &self.seg_refs {
+            if !refs.is_empty() {
+                out.push(VersionEdit::SegmentRefs {
+                    seg_id: *seg_id,
+                    refs: refs.clone(),
+                });
+            }
         }
         for (level, end_key) in self.compact_pointers.iter().enumerate() {
             if !end_key.is_empty() {
