@@ -50,13 +50,19 @@ RCOMP=${RCOMP:-none}
 VCOMP=${VCOMP:-$COMP}
 VCOMP_LEVEL=${VCOMP_LEVEL:-1}
 VCOMP_MIN_LEN=${VCOMP_MIN_LEN:-1024}
+# vLog 段内去重（内容感知编码，仅 ebony 侧有）：0 = 关，1 = 开。
+# rocksdb/BlobDB 无对应能力，所以开它时 SA（空间放大）与灌入吞吐都不再是"同能力对比"，
+# 必须在 env.txt 里留痕，报告里也要写成"ebony 独有优化"口径。
+VDEDUP=${VDEDUP:-0}
+VDEDUP_MIN_LEN=${VDEDUP_MIN_LEN:-1024}
 
 EBN_COMMON=(--num "$NUM" --value_size "$VSIZE" --inline_max "$MIN_BLOB"
   --block_size "$BLOCK" --target_file_size "$TARGET_FILE" --write_buffer "$WRITE_BUF"
   --bloom_bits "$BLOOM" --vlog_segment "$BLOB_FILE" --gc_threshold 0.2
   --compression "$COMP" --value_pattern "$VPAT"
   --vlog_compression "$VCOMP" --vlog_compression_level "$VCOMP_LEVEL"
-  --vlog_compression_min_len "$VCOMP_MIN_LEN")
+  --vlog_compression_min_len "$VCOMP_MIN_LEN"
+  --vlog_dedup "$VDEDUP" --vlog_dedup_min_len "$VDEDUP_MIN_LEN")
 DBB_COMMON=(--num="$NUM" --value_size="$VSIZE" --enable_blob_files=1
   --min_blob_size="$MIN_BLOB" --blob_file_size="$BLOB_FILE"
   --compression_type="$RCOMP" --blob_compression_type="$RCOMP"
@@ -91,6 +97,7 @@ fi
   echo "value_zstd_ratio=${vratio:-unknown}（dbcmp 侧实测，zstd -1）"
   echo "match: min_blob=$MIN_BLOB blob_file=$BLOB_FILE block=$BLOCK target=$TARGET_FILE wbuf=$WRITE_BUF bloom=$BLOOM compression=ebony:$COMP/rocks:$RCOMP sync=off"
   echo "vlog_compression=ebony:$VCOMP@L$VCOMP_LEVEL/min$VCOMP_MIN_LEN（rocksdb 侧由 blob_compression_type 覆盖）"
+  echo "vlog_dedup=ebony:$VDEDUP/min$VDEDUP_MIN_LEN（ebony 独有的段内去重，rocksdb 无对应能力）"
   echo "ebony=$(sha256sum "$EBN" 2>/dev/null | cut -d' ' -f1)"
   echo "rocksdb_db_bench=$(sha256sum "$DBB" 2>/dev/null | cut -d' ' -f1)"
 } > "$OUT/env.txt"
@@ -180,7 +187,7 @@ measure() {
   rm -f "$opsf" "$p50f" "$p99f" "$wf" "$dbf"
 }
 
-echo "=== 配置：num=$NUM value=$VSIZE reads=$READS seek=$SEEK seek_reads=$SEEK_READS threads=$THREADS repeat=$REPEAT taskset=${TASKSET_CPU:-none} drop_cache=${DROP_CACHE:-1} value_pattern=$VPAT comp=ebony:$COMP/rocks:$RCOMP vlog_comp=ebony:$VCOMP@L$VCOMP_LEVEL ==="
+echo "=== 配置：num=$NUM value=$VSIZE reads=$READS seek=$SEEK seek_reads=$SEEK_READS threads=$THREADS repeat=$REPEAT taskset=${TASKSET_CPU:-none} drop_cache=${DROP_CACHE:-1} value_pattern=$VPAT comp=ebony:$COMP/rocks:$RCOMP vlog_comp=ebony:$VCOMP@L$VCOMP_LEVEL vlog_dedup=$VDEDUP ==="
 echo "=== 配平：min_blob=$MIN_BLOB blob_file=$BLOB_FILE block=$BLOCK target=$TARGET_FILE wbuf=$WRITE_BUF bloom=$BLOOM 压缩=ebony:$COMP/rocks:$RCOMP sync=off vlog_comp=ebony:$VCOMP@L$VCOMP_LEVEL ==="
 echo "=== 环境：$(cat /proc/loadavg) ==="
 

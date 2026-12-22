@@ -81,6 +81,10 @@ struct Args {
     vlog_compression_level: i32,
     /// 小于该长度的值不压缩。
     vlog_compression_min_len: u32,
+    /// vLog 段内去重（内容感知编码）：0 = 关，1 = 开。与压缩互不影响。
+    vlog_dedup: u8,
+    /// 小于该长度的值不参与去重。
+    vlog_dedup_min_len: u32,
     sync: bool,
     /// `Options::flush_sync`：flush 是否同步落盘（默认 1，与历史行为一致）。
     flush_sync: bool,
@@ -131,6 +135,8 @@ impl Default for Args {
             vlog_compression: 0,
             vlog_compression_level: 1,
             vlog_compression_min_len: 1024,
+            vlog_dedup: 0,
+            vlog_dedup_min_len: 1024,
             vlog_verify: 0,
             mmap_advice: ebony::options::MapAdvice::WillNeed,
             group_commit: true,
@@ -184,6 +190,10 @@ fn parse_args() -> Args {
             }
             "--vlog_compression_min_len" => {
                 a.vlog_compression_min_len = v().parse().unwrap_or(a.vlog_compression_min_len)
+            }
+            "--vlog_dedup" => a.vlog_dedup = v().parse().unwrap_or(a.vlog_dedup),
+            "--vlog_dedup_min_len" => {
+                a.vlog_dedup_min_len = v().parse().unwrap_or(a.vlog_dedup_min_len)
             }
             "--sync" => a.sync = v().parse::<u8>().unwrap_or(1) != 0,
             "--flush_sync" => a.flush_sync = v().parse::<u8>().unwrap_or(1) != 0,
@@ -357,6 +367,13 @@ fn percentile(mut xs: Vec<u64>, p: f64) -> f64 {
 /// 只有在实测到压缩条目时才打，未开压缩的轮次输出与历史一致。
 fn report_vlog_stats(db: &DB) {
     let st = db.stats();
+    // 去重口径单独打：即使没开压缩、或压缩没命中，也要能看出引用落了多少。
+    if st.vlog_dedup_refs > 0 {
+        eprintln!(
+            "# vlog_dedup refs {} saved_bytes {}",
+            st.vlog_dedup_refs, st.vlog_dedup_saved_bytes
+        );
+    }
     if st.vlog_compressed_bytes == 0 {
         return;
     }
@@ -391,6 +408,9 @@ fn opts(a: &Args) -> Options {
     o.vlog_compression = a.vlog_compression;
     o.vlog_compression_level = a.vlog_compression_level;
     o.vlog_compression_min_len = a.vlog_compression_min_len;
+    // vLog 段内去重（内容感知编码）：独立开关，可与压缩叠加。
+    o.vlog_dedup = a.vlog_dedup;
+    o.vlog_dedup_min_len = a.vlog_dedup_min_len;
     o.vlog_verify_entries = a.vlog_verify;
     o.mmap_advice = a.mmap_advice;
     o.background_compaction = a.bg_compaction;
