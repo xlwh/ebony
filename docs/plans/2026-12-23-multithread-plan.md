@@ -1,6 +1,6 @@
 # Ebony 多线程 / 多核支持专项（立项方案）
 
-> 状态：P0 进行中（2026-12-23 立项）。目标：把 ebony 从"读可并发、写单写者、
+> 状态：P0 完成、P1-1 首轮完成（2026-12-23）。目标：把 ebony 从"读可并发、写单写者、
 > 后台单 worker"推进到"多写者可扩展、后台可并行、读扩展性可量化"，并与
 > RocksDB 在 `--threads=1/4/8/16` 同口径下对比。
 
@@ -138,7 +138,8 @@
 - [x] P0-1 `dbcmp --threads` 多线程基准确认（语义对齐 db_bench）
 - [x] P0-2 `run_compare.sh THREADS` 透传 + env 留痕
 - [x] P0-3 远端 `threads=1/4/8/16` 基线落档（`docs/bench/2026-12-23-multithread-baseline.md`）
-- [ ] P1-1 读热点排查与优化（TableCache / vLog reader）
+- [x] P1-1 读热点排查与优化（TableCache 分片实验无收益已回退；读热点计数器按线程分片落地，readmissing 8/16 线程 +24%/+17%，见基线文档 §5）
+- [ ] P1-1b `RwLock<Core>` 读锁争用专项（每 op 仅剩的共享原子）：设计评估 epoch 快照/无锁读版本句柄，消除读路径全局锁字 RMW；vLog reader fd 缓存锁复测
 - [ ] P1-2 `background_flush` 默认策略复评；压缩口径 `compaction_threads` 复测
 - [ ] P1-3 vLog fsync 外移 + 组提交扩展
 - [ ] P2-1 设计评审：多 active memtable + 分片写锁 + WAL 恢复细节

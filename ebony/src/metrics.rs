@@ -43,22 +43,106 @@
 //! `lock xadd`（约几纳秒），远低于加锁；且读侧 `snapshot()` 不加锁、不阻塞写。
 
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+/// 热点计数器按线程分片数：每个分片独占一条缓存行，避免多读线程反复争抢
+/// 同一条缓存行（多线程专项 P1 实测：`gets` 与点查层数直方图是每 op 必更的共享原子）。
+const SHARD_COUNT: usize = 64;
+
+static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn shard_slot() -> usize {
+    std::thread_local! {
+        static SLOT: usize = NEXT_SHARD.fetch_add(1, Ordering::Relaxed) % SHARD_COUNT;
+    }
+    SLOT.with(|s| *s)
+}
+
+#[repr(align(64))]
+#[derive(Debug)]
+struct PaddedAtomic(AtomicU64);
+
+/// 分片计数器：写只落到本线程槽位，读取汇总全部分片。
+#[derive(Debug)]
+pub struct ShardedCounter {
+    shards: [PaddedAtomic; SHARD_COUNT],
+}
+
+impl Default for ShardedCounter {
+    fn default() -> Self {
+        ShardedCounter {
+            shards: std::array::from_fn(|_| PaddedAtomic(AtomicU64::new(0))),
+        }
+    }
+}
+
+impl ShardedCounter {
+    #[inline]
+    fn add(&self, n: u64) {
+        self.shards[shard_slot()].0.fetch_add(n, Ordering::Relaxed);
+    }
+
+    fn load(&self) -> u64 {
+        self.shards
+            .iter()
+            .map(|s| s.0.load(Ordering::Relaxed))
+            .sum()
+    }
+}
+
+/// 计数器底层存储的统一写入/读取接口（普通单原子或分片计数器）。
+pub trait CounterCell {
+    fn bump(&self, n: u64);
+    fn value(&self) -> u64;
+}
+
+impl CounterCell for AtomicU64 {
+    #[inline]
+    fn bump(&self, n: u64) {
+        self.fetch_add(n, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn value(&self) -> u64 {
+        self.load(Ordering::Relaxed)
+    }
+}
+
+impl CounterCell for ShardedCounter {
+    #[inline]
+    fn bump(&self, n: u64) {
+        self.add(n);
+    }
+
+    #[inline]
+    fn value(&self) -> u64 {
+        self.load()
+    }
+}
 
 /// 点查探测层数的直方图（07 篇 §9 的 `ebony_get_levels_probed`）。
 ///
 /// 桶 0..6 表示"探测了 N 层"，桶 7 表示"≥7 层"。
 /// 07 篇 §11 的验收是**中位数 ≤ 2**（bloom 与层剪枝有效性的定量证据），
-/// 所以这里必须记分布而不是只记平均。
+/// 所以这里必须记分布而不是只记平均。按线程分片避免多读线程写同一条缓存行。
+#[repr(align(64))]
+#[derive(Debug)]
+struct HistShard {
+    buckets: [AtomicU64; 8],
+}
+
 #[derive(Debug)]
 pub struct LevelsProbedHist {
-    buckets: [AtomicU64; 8],
+    shards: [HistShard; SHARD_COUNT],
 }
 
 impl Default for LevelsProbedHist {
     fn default() -> Self {
         LevelsProbedHist {
-            buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            shards: std::array::from_fn(|_| HistShard {
+                buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            }),
         }
     }
 }
@@ -66,11 +150,15 @@ impl Default for LevelsProbedHist {
 impl LevelsProbedHist {
     pub fn record(&self, levels: u64) {
         let idx = (levels as usize).min(7);
-        self.buckets[idx].fetch_add(1, Ordering::Relaxed);
+        self.shards[shard_slot()].buckets[idx].fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn total(&self) -> u64 {
-        self.buckets.iter().map(|b| b.load(Ordering::Relaxed)).sum()
+        self.shards
+            .iter()
+            .flat_map(|s| s.buckets.iter())
+            .map(|b| b.load(Ordering::Relaxed))
+            .sum()
     }
 
     /// 中位数桶（没有样本时返回 0）。
@@ -81,8 +169,16 @@ impl LevelsProbedHist {
         }
         let half = total.div_ceil(2);
         let mut cum = 0u64;
-        for (i, b) in self.buckets.iter().enumerate() {
-            cum += b.load(Ordering::Relaxed);
+        for (i, b) in (0..8).map(|i| {
+            (
+                i,
+                self.shards
+                    .iter()
+                    .map(|s| s.buckets[i].load(Ordering::Relaxed))
+                    .sum::<u64>(),
+            )
+        }) {
+            cum += b;
             if cum >= half {
                 return i as u64;
             }
@@ -96,7 +192,8 @@ impl LevelsProbedHist {
 pub struct Counters {
     pub puts: AtomicU64,
     pub deletes: AtomicU64,
-    pub gets: AtomicU64,
+    /// 点查计数按线程分片（每 op 必更的热点）。
+    pub gets: ShardedCounter,
     pub scans: AtomicU64,
     pub flushes: AtomicU64,
     pub compactions: AtomicU64,
@@ -136,10 +233,10 @@ impl Counters {
     /// 连一次原子加都不做，编译器把整个调用消掉。默认开启（`default = ["zstd",
     /// "metrics"]`），需要极致性能时用 `--no-default-features` 构建。
     #[inline]
-    pub fn inc(c: &AtomicU64) {
+    pub fn inc(c: &impl CounterCell) {
         #[cfg(feature = "metrics")]
         {
-            c.fetch_add(1, Ordering::Relaxed);
+            c.bump(1);
         }
         #[cfg(not(feature = "metrics"))]
         {
@@ -148,10 +245,10 @@ impl Counters {
     }
 
     #[inline]
-    pub fn add(c: &AtomicU64, n: u64) {
+    pub fn add(c: &impl CounterCell, n: u64) {
         #[cfg(feature = "metrics")]
         {
-            c.fetch_add(n, Ordering::Relaxed);
+            c.bump(n);
         }
         #[cfg(not(feature = "metrics"))]
         {
@@ -161,10 +258,10 @@ impl Counters {
 
     /// 读计数。关闭 `metrics` 时恒为 0（没有采集就没有数据）。
     #[inline]
-    pub fn get(c: &AtomicU64) -> u64 {
+    pub fn get(c: &impl CounterCell) -> u64 {
         #[cfg(feature = "metrics")]
         {
-            c.load(Ordering::Relaxed)
+            c.value()
         }
         #[cfg(not(feature = "metrics"))]
         {
@@ -346,6 +443,25 @@ mod tests {
         };
         assert_eq!(snap.gets, 7);
         assert!((snap.compaction_write_amp() - 1.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn sharded_counter_and_histogram_sum_across_threads() {
+        let c = Counters::default();
+        std::thread::scope(|s| {
+            for t in 0..8u64 {
+                let c = &c;
+                s.spawn(move || {
+                    for i in 0..100u64 {
+                        Counters::inc(&c.gets);
+                        c.get_levels.record((t + i) % 8);
+                    }
+                });
+            }
+        });
+        assert_eq!(Counters::get(&c.gets), 800);
+        assert_eq!(c.get_levels.total(), 800);
+        assert_eq!(c.get_levels.median(), 3);
     }
 
     #[test]
