@@ -24,7 +24,25 @@ pub use self::gc::{gc_once, GcOptions, GcOutcome, RefSink};
 pub use self::reader::VlogReader;
 pub use self::segment::{segment_file_name, SegmentPolicy, SegmentSummary};
 pub use self::stats::VlogStats;
+pub(crate) use self::writer::PlainReservation;
 pub use self::writer::{VlogCdc, VlogCompression, VlogDedup, VlogDelta, VlogWriter};
+
+/// key → 分片下标（P2）：FNV-1a 64 后取模。
+///
+/// 多活跃 memtable 与多活跃 vLog 段共用同一映射，保证「同 key 顺序」与
+/// 「vLog 落段一致」；`n <= 1` 时退化为 0（单分片 / 单段）。
+#[inline]
+pub(crate) fn shard_of_key(key: &[u8], n: usize) -> usize {
+    if n <= 1 {
+        return 0;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in key {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    (h as usize) % n
+}
 
 use crate::io::IoError;
 use crate::types::DecodeError;

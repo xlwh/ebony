@@ -17,7 +17,7 @@
 //! 用例会抓到撕裂值。
 
 use ebony::io::{IoBackend, IoResult, OpenOpts, SyncIo, UnifiedFile};
-use ebony::{Options, DB};
+use ebony::{ChangeKind, Options, DB};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -481,5 +481,424 @@ fn long_scan_does_not_block_point_reads() {
         worst < limit,
         "点查被扫描阻塞：worst={worst:?}，扫描耗时={scan_cost:?}，阈值={limit:?}\
          （说明读路径没有并发，可能是 RwLock 退化成了 Mutex）"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// P2：多 active memtable + 分片写锁（`write_memtables > 1`）的回归
+// ---------------------------------------------------------------------------
+
+/// `write_memtables = 4/8`（分片快路径）下的并发正确性：
+/// 多写者混合 put / delete / put_with_ttl + 并发读者 + 并发 flush，
+/// 最终 `scan` 必须与模型完全一致；关闭重开后结果仍一致。
+#[test]
+fn multi_memtable_fast_path_matches_model() {
+    for threads in [4usize, 8] {
+        let tmp = TempDir::new(&format!("mt-model-{threads}"));
+        let mut o = opts(tmp.path());
+        o.write_memtables = threads;
+        o.write_buffer_bytes = 64 * 1024;
+        let db = Arc::new(DB::open(o.clone()).unwrap());
+
+        const WRITERS: u32 = 4;
+        const KEYS: u32 = 150;
+        const ROUNDS: u32 = 4;
+
+        let barrier = Arc::new(Barrier::new(WRITERS as usize + 2));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut handles = Vec::new();
+
+        for w in 0..WRITERS {
+            let db = Arc::clone(&db);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for round in 0..ROUNDS {
+                    for i in 0..KEYS {
+                        let key = format!("w{w}:{i}");
+                        match (i + round) % 5 {
+                            0 => db.delete(key.as_bytes()).unwrap(),
+                            1 => db
+                                .put_with_ttl(
+                                    key.as_bytes(),
+                                    &make_value(w, i, round),
+                                    Duration::from_secs(3600),
+                                )
+                                .unwrap(),
+                            _ => db
+                                .put(key.as_bytes(), &make_value(w, i, round))
+                                .unwrap(),
+                        }
+                    }
+                }
+            }));
+        }
+
+        // 并发读者：拿到的值必须与 key 自洽（不撕裂、不串写）。
+        {
+            let db = Arc::clone(&db);
+            let stop = Arc::clone(&stop);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let mut i = 0u32;
+                while !stop.load(Ordering::Relaxed) {
+                    let w = i % WRITERS;
+                    let k = i % KEYS;
+                    let key = format!("w{w}:{k}");
+                    if let Some(v) = db.get(key.as_bytes()).unwrap() {
+                        assert!(
+                            value_matches_key(key.as_bytes(), &v),
+                            "多分片快路径串写/撕裂读：key={key} value={:?}",
+                            String::from_utf8_lossy(&v)
+                        );
+                    }
+                    i = i.wrapping_add(1);
+                }
+            }));
+        }
+
+        // 并发 flush：与快路径通过 core 写/读锁互斥，验证分片冻结切换不丢写。
+        {
+            let db = Arc::clone(&db);
+            let stop = Arc::clone(&stop);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                while !stop.load(Ordering::Relaxed) {
+                    db.flush().unwrap();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }));
+        }
+
+        for h in handles.drain(..WRITERS as usize) {
+            h.join().unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        for h in handles {
+            h.join().unwrap();
+        }
+        db.flush().unwrap();
+
+        let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+        let last_round = ROUNDS - 1;
+        for w in 0..WRITERS {
+            for i in 0..KEYS {
+                if (i + last_round) % 5 == 0 {
+                    continue;
+                }
+                model.insert(
+                    format!("w{w}:{i}").into_bytes(),
+                    make_value(w, i, last_round),
+                );
+            }
+        }
+        let got: BTreeMap<Vec<u8>, Vec<u8>> = db.scan().unwrap().into_iter().collect();
+        assert_eq!(
+            got, model,
+            "write_memtables={threads} 最终状态与模型不一致（丢写/串写/删除丢失）"
+        );
+
+        let db = Arc::try_unwrap(db).unwrap_or_else(|_| panic!("读者与写者已退出"));
+        db.close().unwrap();
+        let db = DB::open(o).unwrap();
+        let got: BTreeMap<Vec<u8>, Vec<u8>> = db.scan().unwrap().into_iter().collect();
+        assert_eq!(
+            got, model,
+            "write_memtables={threads} 关闭重开后状态与模型不一致"
+        );
+    }
+}
+
+/// 多分片下的快照隔离：`snapshot_at` 之后的新写（走快路径）不得出现在旧快照里。
+#[test]
+fn multi_memtable_snapshot_isolation() {
+    let tmp = TempDir::new("mt-snap");
+    let mut o = opts(tmp.path());
+    o.write_memtables = 4;
+    let db = DB::open(o).unwrap();
+
+    for i in 0..100u32 {
+        db.put(format!("a{i:03}").as_bytes(), &[b'a'; 32]).unwrap();
+    }
+    let seq = db.snapshot_seqno();
+    let snap = db.snapshot_at(seq).unwrap();
+    for i in 0..100u32 {
+        db.put(format!("a{i:03}").as_bytes(), &[b'b'; 32]).unwrap();
+    }
+    for i in 0..100u32 {
+        let key = format!("a{i:03}");
+        assert_eq!(
+            db.get(key.as_bytes()).unwrap().unwrap(),
+            vec![b'b'; 32],
+            "最新读应看到新值"
+        );
+        assert_eq!(
+            db.get_at(&snap, key.as_bytes()).unwrap().unwrap(),
+            vec![b'a'; 32],
+            "旧快照看到了快路径的新写：key={key}"
+        );
+    }
+}
+
+/// 多分片 + 大值 vLog（`inline_max_bytes = 64`）：快路径原地追加 vLog 引用、
+/// 删除墓碑、关闭重开后读回一致。
+#[test]
+fn multi_memtable_vlog_large_values_and_reopen() {
+    let tmp = TempDir::new("mt-vlog");
+    let mut o = opts(tmp.path());
+    o.write_memtables = 8;
+    o.vlog_enabled = true;
+    o.inline_max_bytes = 64;
+    o.vlog_segment_bytes = 512 * 1024;
+    o.write_buffer_bytes = 64 * 1024;
+    let db = Arc::new(DB::open(o.clone()).unwrap());
+
+    const WRITERS: u32 = 4;
+    const KEYS: u32 = 30;
+    let barrier = Arc::new(Barrier::new(WRITERS as usize));
+    let mut handles = Vec::new();
+    for w in 0..WRITERS {
+        let db = Arc::clone(&db);
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            for i in 0..KEYS {
+                let key = format!("big{w}:{i}");
+                // 值长 512 > inline_max_bytes(64)：强制走 vLog 引用路径。
+                let v = vec![b'A' + w as u8; 512];
+                db.put(key.as_bytes(), &v).unwrap();
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    for w in 0..WRITERS {
+        db.delete(format!("big{w}:0").as_bytes()).unwrap();
+    }
+    assert!(
+        db.stats().vlog_live_bytes > 0,
+        "大值应真的写进了 vLog（否则用例没有覆盖 vLog 路径）"
+    );
+    db.flush().unwrap();
+    let db = Arc::try_unwrap(db).unwrap_or_else(|_| panic!("写者已退出"));
+    db.close().unwrap();
+
+    let db = DB::open(o).unwrap();
+    for w in 0..WRITERS {
+        assert_eq!(
+            db.get(format!("big{w}:0").as_bytes()).unwrap(),
+            None,
+            "删除的 key 重开后应不存在"
+        );
+        for i in 1..KEYS {
+            let key = format!("big{w}:{i}");
+            let got = db
+                .get(key.as_bytes())
+                .unwrap()
+                .unwrap_or_else(|| panic!("重开后 key 丢失：{key}"));
+            assert_eq!(got, vec![b'A' + w as u8; 512], "重开后 vLog 大值不一致：{key}");
+        }
+    }
+}
+
+/// 多分片 + 订阅：存在订阅者时写路径必须回退慢路径并按 seqno 有序投递；
+/// 每个写者的事件顺序必须与它的写入顺序一致，值也必须一致。
+#[test]
+fn multi_memtable_watcher_receives_ordered_events() {
+    let tmp = TempDir::new("mt-watch");
+    let mut o = opts(tmp.path());
+    o.write_memtables = 4;
+    let db = Arc::new(DB::open(o).unwrap());
+    let sub = db.subscribe(4096, true);
+
+    const WRITERS: u32 = 4;
+    const KEYS: u32 = 80;
+    let barrier = Arc::new(Barrier::new(WRITERS as usize));
+    let mut handles = Vec::new();
+    for w in 0..WRITERS {
+        let db = Arc::clone(&db);
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            for i in 0..KEYS {
+                let key = format!("w{w}:{i}");
+                if i % 7 == 6 {
+                    db.delete(key.as_bytes()).unwrap();
+                } else {
+                    db.put(key.as_bytes(), &make_value(w, i, 0)).unwrap();
+                }
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let mut seen = 0u32;
+    let mut last_seq = 0u64;
+    let mut per_writer: Vec<Vec<u32>> = vec![Vec::new(); WRITERS as usize];
+    while let Some(batch) = sub.try_recv() {
+        assert!(
+            batch.seqno > last_seq,
+            "批次顺序与 seqno 不一致：{} <= {}",
+            batch.seqno,
+            last_seq
+        );
+        last_seq = batch.seqno;
+        for c in &batch.changes {
+            let s = std::str::from_utf8(&c.key).unwrap();
+            let rest = s.strip_prefix('w').unwrap();
+            let (w, i) = rest.split_once(':').unwrap();
+            let w: usize = w.parse().unwrap();
+            let i: u32 = i.parse().unwrap();
+            if i % 7 == 6 {
+                assert_eq!(c.kind, ChangeKind::Delete, "删除事件类型错误：{s}");
+                assert!(c.value.is_none(), "删除事件不应带值：{s}");
+            } else {
+                assert_eq!(c.kind, ChangeKind::Put, "写入事件类型错误：{s}");
+                assert_eq!(
+                    c.value.as_deref(),
+                    Some(make_value(w as u32, i, 0).as_slice()),
+                    "事件值不一致：{s}"
+                );
+            }
+            per_writer[w].push(i);
+            seen += 1;
+        }
+    }
+    assert_eq!(seen, WRITERS * KEYS, "事件数应与写入数一致");
+    for (w, got) in per_writer.iter().enumerate() {
+        let expect: Vec<u32> = (0..KEYS).collect();
+        assert_eq!(got, &expect, "写者 {w} 的事件顺序与写入顺序不一致");
+    }
+}
+
+/// 多分片 + `sync_writes = true`（组提交）崩溃恢复：每条 acked 写（含内联与
+/// vLog 两种值）在模拟崩溃后重新打开必须值正确。
+#[test]
+fn multi_memtable_sync_writes_survive_crash() {
+    use ebony::io::{FaultConfig, FaultyFs};
+
+    let tmp = TempDir::new("mt-sync");
+    let mut o = opts(tmp.path());
+    o.write_memtables = 4;
+    o.sync_writes = true;
+    o.vlog_enabled = true;
+    o.inline_max_bytes = 64;
+    o.write_buffer_bytes = 256 * 1024;
+
+    let fs = Arc::new(FaultyFs::new(
+        Arc::new(SyncIo::new()),
+        FaultConfig::none(),
+    ));
+    const WRITERS: u32 = 4;
+    const KEYS: u32 = 20;
+    let mut acked: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    {
+        let db = Arc::new(
+            DB::open_with_io(
+                o.clone(),
+                Arc::clone(&fs) as Arc<dyn IoBackend>,
+            )
+            .unwrap(),
+        );
+        let barrier = Arc::new(Barrier::new(WRITERS as usize));
+        let mut handles = Vec::new();
+        for w in 0..WRITERS {
+            let db = Arc::clone(&db);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(
+                move || -> Vec<(Vec<u8>, Vec<u8>)> {
+                    barrier.wait();
+                    let mut local = Vec::new();
+                    for i in 0..KEYS {
+                        let key = format!("cw{w}:{i}").into_bytes();
+                        // 偶数内联、奇数走 vLog：两条组提交路径都覆盖。
+                        let value = if i % 2 == 0 {
+                            vec![b'a' + w as u8; 32]
+                        } else {
+                            vec![b'A' + w as u8; 512]
+                        };
+                        db.put(&key, &value).unwrap();
+                        local.push((key, value));
+                    }
+                    local
+                },
+            ));
+        }
+        for h in handles {
+            acked.extend(h.join().unwrap());
+        }
+    }
+    fs.simulate_crash().unwrap();
+
+    let clean = Arc::new(FaultyFs::new(
+        Arc::new(SyncIo::new()),
+        FaultConfig::none(),
+    ));
+    let db = DB::open_with_io(o, clean as Arc<dyn IoBackend>).unwrap();
+    assert_eq!(acked.len(), (WRITERS * KEYS) as usize);
+    for (k, v) in &acked {
+        let got = db
+            .get(k)
+            .unwrap()
+            .unwrap_or_else(|| panic!("已 ack 的 key 崩溃后丢失：{}", String::from_utf8_lossy(k)));
+        assert_eq!(
+            &got,
+            v,
+            "崩溃恢复后值不一致：{}",
+            String::from_utf8_lossy(k)
+        );
+    }
+}
+
+/// 同 key 并发写：分片锁保证同 key 串行；最终内存值必须是某个写者的最后一次
+/// 写入，且 flush + 关闭重开后读到的值必须与关闭前一致。
+#[test]
+fn multi_memtable_concurrent_same_key_reopen_consistent() {
+    let tmp = TempDir::new("mt-samekey");
+    let mut o = opts(tmp.path());
+    o.write_memtables = 4;
+    let db = Arc::new(DB::open(o.clone()).unwrap());
+
+    const THREADS: u32 = 4;
+    const ROUNDS: u32 = 200;
+    let barrier = Arc::new(Barrier::new(THREADS as usize));
+    let mut handles = Vec::new();
+    for t in 0..THREADS {
+        let db = Arc::clone(&db);
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            for i in 0..ROUNDS {
+                let v = format!("t{t}-{i}");
+                db.put(b"hot", v.as_bytes()).unwrap();
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let before = db.get(b"hot").unwrap().expect("hot 应存在");
+    let s = std::str::from_utf8(&before).unwrap();
+    let last_values: Vec<String> = (0..THREADS)
+        .map(|t| format!("t{t}-{}", ROUNDS - 1))
+        .collect();
+    assert!(
+        last_values.iter().any(|v| v == s),
+        "最终值 {s} 不是任何写者的最后一次写入（同 key 顺序被打乱）"
+    );
+
+    db.flush().unwrap();
+    let db = Arc::try_unwrap(db).unwrap_or_else(|_| panic!("写者已退出"));
+    db.close().unwrap();
+    let db = DB::open(o).unwrap();
+    assert_eq!(
+        db.get(b"hot").unwrap().as_deref(),
+        Some(before.as_slice()),
+        "重开后 hot 的值与关闭前不一致"
     );
 }

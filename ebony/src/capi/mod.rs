@@ -1735,6 +1735,8 @@ pub const EBONY_OPT_VLOG_CDC_COMPRESS: i32 = 41;
 pub const EBONY_OPT_VLOG_DELTA: i32 = 42;
 /// 小于该长度的值不做 delta 编码（字节，[64, 65536]）。
 pub const EBONY_OPT_VLOG_DELTA_MIN_LEN: i32 = 43;
+/// 并发写分片数（P2）：2 的幂且 ≤ 16，默认 1（关闭快路径）。
+pub const EBONY_OPT_WRITE_MEMTABLES: i32 = 44;
 /// 只有 `ebony_options_set_f64` 接受它（`vlog_gc_threshold` 是 `(0,1)` 的浮点）。
 pub const EBONY_OPT_VLOG_GC_THRESHOLD: i32 = 100;
 
@@ -1776,6 +1778,7 @@ fn set_u64_field(o: &mut Options, field: i32, v: u64) -> Result<(), Error> {
     match field {
         EBONY_OPT_SYNC_WRITES => o.sync_writes = v != 0,
         EBONY_OPT_WRITE_BUFFER_BYTES => o.write_buffer_bytes = as_usize("write_buffer_bytes", v)?,
+        EBONY_OPT_WRITE_MEMTABLES => o.write_memtables = as_usize("write_memtables", v)?,
         EBONY_OPT_BLOCK_BYTES => o.block_bytes = as_usize("block_bytes", v)?,
         EBONY_OPT_BLOOM_BITS_PER_KEY => o.bloom_bits_per_key = as_u8("bloom_bits_per_key", v)?,
         EBONY_OPT_INLINE_MAX_BYTES => o.inline_max_bytes = as_usize("inline_max_bytes", v)?,

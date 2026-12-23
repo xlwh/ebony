@@ -190,8 +190,10 @@ impl LevelsProbedHist {
 /// 计数器集合（只增）。
 #[derive(Debug, Default)]
 pub struct Counters {
-    pub puts: AtomicU64,
-    pub deletes: AtomicU64,
+    /// 成功写入的 key 数（按线程分片：多写线程不再争抢同一条缓存行）。
+    pub puts: ShardedCounter,
+    /// 删除数（按线程分片）。
+    pub deletes: ShardedCounter,
     /// 点查计数按线程分片（每 op 必更的热点）。
     pub gets: ShardedCounter,
     pub scans: AtomicU64,
@@ -207,13 +209,14 @@ pub struct Counters {
     pub gc_auto_runs: AtomicU64,
     /// 自动 GC 失败轮数（S5）：失败不报给写者，只在这里留痕。
     pub gc_auto_errors: AtomicU64,
-    pub bytes_written: AtomicU64,
+    /// 用户提交的逻辑字节数（按线程分片：每 op 必更的热点）。
+    pub bytes_written: ShardedCounter,
     pub compaction_input_bytes: AtomicU64,
     pub compaction_output_bytes: AtomicU64,
     /// flush 写出的 SST 字节（算端到端写放大必需，09 篇 §4.2）。
     pub flush_output_bytes: AtomicU64,
-    /// vLog 追加的条目字节（含 11B 头与 4B 对齐填充）。
-    pub vlog_write_bytes: AtomicU64,
+    /// vLog 追加的条目字节（含 11B 头与 4B 对齐填充；按线程分片）。
+    pub vlog_write_bytes: ShardedCounter,
     pub stall_slow: AtomicU64,
     pub stall_stop: AtomicU64,
     /// 点查探测层数直方图（07 篇 §9）。

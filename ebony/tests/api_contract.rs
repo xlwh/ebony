@@ -58,7 +58,8 @@ fn layer_rank(module: &str) -> Option<u8> {
         // 注：`tunables` 在 L1（见下），值是原子量，不依赖任何上层。
         // `io` 与 `tunables` 同为 L1：热调水位的容器只被 `io`/`lsm` 读，
         // 不含任何 `Options` 依赖 ⇒ 与 `io` 同层，`lsm`(L2) 可正向依赖。
-        "io" | "tunables" => 1,
+        // `core_lock` 是 P1-1b 的同步原语（大读者读写锁），只用 std，无上层依赖。
+        "io" | "tunables" | "core_lock" => 1,
         // `verify` 只读 manifest / SST / vLog，不碰编排层 ⇒ 与 lsm/vlog 同层。
         // `lock` 只依赖 `io`（`Error` 在 crate 根，不算模块）⇒ 也在此层。
         "lock" | "lsm" | "vlog" | "verify" => 2,

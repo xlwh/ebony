@@ -220,7 +220,8 @@ enum {
     EBONY_OPT_VLOG_CDC_COLD_ONLY = 40,          /* 0 = 关（默认），1 = 仅 GC 搬迁冷段做 CDC（热写不切块） */
     EBONY_OPT_VLOG_CDC_COMPRESS = 41,           /* 0 = 关（默认），1 = CDC 块同时 zstd 压缩 */
     EBONY_OPT_VLOG_DELTA = 42,                  /* 0 = 关（默认），1 = 同 key 前缀增量编码（delta） */
-    EBONY_OPT_VLOG_DELTA_MIN_LEN = 43           /* 小于该字节数的值不做 delta，默认 256；范围 [64, 64KB] */
+    EBONY_OPT_VLOG_DELTA_MIN_LEN = 43,          /* 小于该字节数的值不做 delta，默认 256；范围 [64, 64KB] */
+    EBONY_OPT_WRITE_MEMTABLES = 44              /* 并发写分片数（P2）：2 的幂且 ≤16，默认 1（关闭快路径） */
 };
 
 /* 浮点字段（只接受 set_f64）。 */

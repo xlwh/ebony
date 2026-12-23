@@ -11,8 +11,11 @@
 //! | M5 | 一个 memtable 只对应一个 `log_number`；flush 完成前其 WAL 不得删除 |
 //! | M6 | 内存一经分配即不归还（Arena 整体释放在 Drop 时） |
 //!
-//! 本类型**不做并发控制**：写入方由上层 `write_mutex` 串行化，读方可以并发
-//! （SkipList 的读路径是无锁的）。`switch` 与 immutable 队列由 P1 的写路径管理。
+//! 本类型**不做并发控制**：同一 memtable 的写入由上层锁串行化（慢路径 `write_mutex`、
+//! 快路径分片锁），读方可以并发（SkipList 的读路径是无锁的）。快路径的跳表检索
+//! 允许在分片锁外做只读遍历（`search_insert_pos`），锁内用 `insert_encoded_at` 校验后
+//! 挂链，校验失败再回退锁内完整搜索（`insert_encoded`）。`switch` 与 immutable 队列
+//! 由 P1 的写路径管理。
 
 pub mod arena;
 pub mod skiplist;
@@ -23,10 +26,15 @@ pub use skiplist::{
 };
 
 use crate::types::internal_key::{append_into, user_key_of, ValueKind};
-use std::sync::atomic::{AtomicU64, Ordering};
+use crate::types::value_ref::ValueRef;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// 单个 memtable。
+///
+/// `#[repr(align(64))]` + 末尾填充：让 `size_hint` 独占一条缓存行，写入方每 op
+/// 更新 `count` 时不会把其它线程水位判断要读的提示值一起失效。
+#[repr(align(64))]
 pub struct MemTable {
     /// 用 `Arc` 持有：`StreamIter` 的自有迭代器需要在不借用 `&MemTable` 的前提下
     /// 保证节点内存存活（`MemTable` 只增不删，写路径经 `insert(&self)` 走内部可变性）。
@@ -37,6 +45,12 @@ pub struct MemTable {
     max_seqno: AtomicU64,
     /// 条目数（原子：读侧统计用）。
     count: AtomicU64,
+    /// 占位到 64 字节边界，使 `size_hint` 落在下一条缓存行。
+    _pad: [u8; 32],
+    /// 容量粗提示（约 8KB 粒度，写方持分片锁刷新）：快路径水位判断只读它，
+    /// 避免逐 op 触摸 arena 里被其它线程频繁改写的字段。精确口径仍是
+    /// [`Self::approximate_size`]（统计 / 冻结判据用）。
+    size_hint: AtomicUsize,
 }
 
 impl std::fmt::Debug for MemTable {
@@ -62,6 +76,8 @@ impl MemTable {
             log_number,
             max_seqno: AtomicU64::new(0),
             count: AtomicU64::new(0),
+            _pad: [0u8; 32],
+            size_hint: AtomicUsize::new(0),
         }
     }
 
@@ -71,6 +87,8 @@ impl MemTable {
             log_number,
             max_seqno: AtomicU64::new(0),
             count: AtomicU64::new(0),
+            _pad: [0u8; 32],
+            size_hint: AtomicUsize::new(0),
         }
     }
 
@@ -109,6 +127,26 @@ impl MemTable {
         self.list.arena_used()
     }
 
+    /// 容量粗提示（约 8KB 粒度）：仅供写路径水位判断，精确统计请用
+    /// [`Self::approximate_size`]。
+    #[inline]
+    pub fn size_hint(&self) -> usize {
+        self.size_hint.load(Ordering::Relaxed)
+    }
+
+    /// 写入方在分片锁内按需刷新容量提示（约 8KB 粒度）。
+    ///
+    /// 分片被多线程共享时，每次刷新都会让其它线程读它的缓存行失效；粒度从
+    /// 2KB 放大到 8KB 把这种跨核校验次数降到 1/4，水位判断仍足够灵敏。
+    #[inline]
+    fn refresh_size_hint(&self) {
+        const STEP: usize = 8 * 1024;
+        let used = self.list.arena_allocated();
+        if used >= self.size_hint.load(Ordering::Relaxed) + STEP {
+            self.size_hint.store(used, Ordering::Relaxed);
+        }
+    }
+
     /// 写入一条 Put。
     ///
     /// # 前置条件
@@ -118,25 +156,48 @@ impl MemTable {
         seqno: u64,
         user_key: &[u8],
         payload: MemPayload<'_>,
-    ) -> Result<(), MemError> {
+    ) -> Result<Option<ValueRef>, MemError> {
         debug_assert!(payload != MemPayload::Tombstone, "put 不应写墓碑");
         self.insert(seqno, user_key, payload)
     }
 
-    /// 写入一条墓碑。
-    pub fn delete(&self, seqno: u64, user_key: &[u8]) -> Result<(), MemError> {
+    /// 写入一条墓碑（返回同 key 的最新旧版本 `ValueRef`，无则 `None`）。
+    pub fn delete(
+        &self,
+        seqno: u64,
+        user_key: &[u8],
+    ) -> Result<Option<ValueRef>, MemError> {
         self.insert(seqno, user_key, MemPayload::Tombstone)
     }
 
-    fn insert(&self, seqno: u64, user_key: &[u8], payload: MemPayload<'_>) -> Result<(), MemError> {
-        let mut ikey = Vec::with_capacity(user_key.len() + 9);
+    fn insert(
+        &self,
+        seqno: u64,
+        user_key: &[u8],
+        payload: MemPayload<'_>,
+    ) -> Result<Option<ValueRef>, MemError> {
         let kind = match payload {
             MemPayload::Tombstone => ValueKind::Deletion,
             _ => ValueKind::Value,
         };
-        append_into(&mut ikey, user_key, seqno, kind);
+        // 短 key（≤ 71 字节）用栈缓冲编码内部 key，避免每次写都在分片锁内
+        // 堆分配一次 `Vec`；长 key 才回退堆缓冲。
+        let mut stack = [0u8; 80];
+        let need = crate::types::internal_key::ikey_len(user_key.len());
+        let mut heap;
+        let ikey: &[u8] = if need <= stack.len() {
+            let n = crate::types::internal_key::encode_into_slice(
+                &mut stack, user_key, seqno, kind,
+            );
+            &stack[..n]
+        } else {
+            heap = Vec::with_capacity(need);
+            append_into(&mut heap, user_key, seqno, kind);
+            &heap
+        };
         // 分配失败：直接返回，**不更新 count/max_seqno**（否则统计与实际不一致）
-        self.list.insert(&ikey, payload)?;
+        let old_ref = self.list.insert(ikey, payload)?;
+        self.refresh_size_hint();
 
         self.count.fetch_add(1, Ordering::Relaxed);
         // max_seqno 用 fetch_max 语义（MSRV 1.75 无 fetch_max 时手写循环）。
@@ -145,14 +206,91 @@ impl MemTable {
             match self.max_seqno.compare_exchange_weak(
                 cur,
                 seqno,
-                Ordering::AcqRel,
+                // 纯统计字段（读侧宽松读），用 Relaxed 即可，省掉成功路径的屏障。
+                Ordering::Relaxed,
                 Ordering::Relaxed,
             ) {
                 Ok(_) => break,
                 Err(actual) => cur = actual,
             }
         }
-        Ok(())
+        Ok(old_ref)
+    }
+
+    /// 快路径：写入已编码好的内部 key（编码放在分片锁外，缩短临界区）。
+    ///
+    /// 调用方插入成功后须调用 [`Self::note_written`] 更新条目计数与最大 seqno；
+    /// 这两项是读侧近似统计，短暂滞后不影响正确性。
+    pub fn put_encoded(
+        &self,
+        internal_key: &[u8],
+        payload: MemPayload<'_>,
+    ) -> Result<Option<ValueRef>, MemError> {
+        debug_assert!(payload != MemPayload::Tombstone, "put 不应写墓碑");
+        let old = self.list.insert(internal_key, payload)?;
+        self.refresh_size_hint();
+        Ok(old)
+    }
+
+    /// 快路径：写入已编码好的墓碑内部 key。
+    pub fn delete_encoded(&self, internal_key: &[u8]) -> Result<Option<ValueRef>, MemError> {
+        let old = self.list.insert(internal_key, MemPayload::Tombstone)?;
+        self.refresh_size_hint();
+        Ok(old)
+    }
+
+    /// 快路径：**锁外**只读遍历定位插入点（不修改表，可并发调用）。
+    #[inline]
+    pub(crate) fn search_insert_pos(&self, internal_key: &[u8]) -> skiplist::InsertPos {
+        self.list.search_insert_pos(internal_key)
+    }
+
+    /// 快路径：按锁外定位到的位置做乐观插入（调用方持分片锁）。
+    ///
+    /// `Done` 时已完成插入并刷新容量提示；`Retry` 表示位置已失效（如高度变化或
+    /// 邻接关系被并发插入改动），调用方须在同一把锁内改用 [`Self::insert_encoded`]。
+    #[inline]
+    pub(crate) fn insert_encoded_at(
+        &self,
+        pos: &skiplist::InsertPos,
+        internal_key: &[u8],
+        payload: MemPayload<'_>,
+    ) -> Result<skiplist::InsertAtOutcome, MemError> {
+        let out = self.list.insert_at(pos, internal_key, payload)?;
+        if matches!(out, skiplist::InsertAtOutcome::Done(_)) {
+            self.refresh_size_hint();
+        }
+        Ok(out)
+    }
+
+    /// 通用插入：写入已编码好的内部 key（乐观插入校验失败时的锁内回退）。
+    pub(crate) fn insert_encoded(
+        &self,
+        internal_key: &[u8],
+        payload: MemPayload<'_>,
+    ) -> Result<Option<ValueRef>, MemError> {
+        let old = self.list.insert(internal_key, payload)?;
+        self.refresh_size_hint();
+        Ok(old)
+    }
+
+    /// 写入成功后更新条目计数与最大 seqno（快路径放在分片锁外做）。
+    pub fn note_written(&self, seqno: u64) {
+        self.count.fetch_add(1, Ordering::Relaxed);
+        // max_seqno 用 fetch_max 语义（MSRV 1.75 无 fetch_max 时手写循环）。
+        let mut cur = self.max_seqno.load(Ordering::Relaxed);
+        while seqno > cur {
+            match self.max_seqno.compare_exchange_weak(
+                cur,
+                seqno,
+                // 纯统计字段（读侧宽松读），用 Relaxed 即可，省掉成功路径的屏障。
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     /// 点查：返回该 user_key 的**最新**版本（可能墓碑）。

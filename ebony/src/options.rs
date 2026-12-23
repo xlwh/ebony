@@ -182,6 +182,16 @@ pub fn validate(o: &Options) -> Result<(), OptionsError> {
             reason: format!("<= 1000000（1s），当前 {}", o.slow_delay_us),
         });
     }
+    // 12b（新增，P2）：活跃 memtable 分片数必须是 1/2/4/8/16
+    if !o.write_memtables.is_power_of_two() || o.write_memtables > 16 {
+        return Err(OptionsError::Invalid {
+            field: "write_memtables",
+            reason: format!(
+                "必须是 2 的幂且 <= 16（1/2/4/8/16），当前 {}",
+                o.write_memtables
+            ),
+        });
+    }
     // 11（新增）：按层压缩级别的合法区间
     for (level, lvl) in o.level_compression.iter().enumerate() {
         if *lvl < 0 || *lvl > 22 {
@@ -565,6 +575,12 @@ impl OptionsBuilder {
     /// compaction 归并并行度（S5，默认 1 = 单线程）。
     pub fn compaction_threads(mut self, v: usize) -> Self {
         self.opts.compaction_threads = v;
+        self
+    }
+
+    /// 活跃 memtable 分片数（P2，默认 `1`）：见 [`crate::db::Options::write_memtables`]。
+    pub fn write_memtables(mut self, v: usize) -> Self {
+        self.opts.write_memtables = v;
         self
     }
 

@@ -79,6 +79,25 @@ pub fn append_into(out: &mut Vec<u8>, user_key: &[u8], seqno: u64, kind: ValueKi
     out.push(kind.as_u8());
 }
 
+/// 编码进调用方缓冲（不分配）：返回写入长度。
+///
+/// # Panics
+/// `out` 长度不足 `ikey_len(user_key.len())`。
+pub fn encode_into_slice(
+    out: &mut [u8],
+    user_key: &[u8],
+    seqno: u64,
+    kind: ValueKind,
+) -> usize {
+    let n = user_key.len();
+    let total = n + INTERNAL_TAG_SIZE;
+    assert!(out.len() >= total, "内部 key 缓冲不足: {} < {total}", out.len());
+    out[..n].copy_from_slice(user_key);
+    out[n..n + 8].copy_from_slice(&(!seqno).to_be_bytes());
+    out[n + 8] = kind.as_u8();
+    total
+}
+
 /// 编码为独立 `Vec`。
 pub fn encode(user_key: &[u8], seqno: u64, kind: ValueKind) -> Vec<u8> {
     let mut out = Vec::with_capacity(user_key.len() + INTERNAL_TAG_SIZE);

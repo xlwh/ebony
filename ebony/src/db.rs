@@ -36,7 +36,7 @@
 //!
 //! 读路径因此是 `mem → imm（新→旧）→ L0`。
 
-use crate::commit::{CommitHandle, CommitState, SyncTarget};
+use crate::commit::{CommitHandle, CommitState, SyncTarget, VlogSyncTarget};
 use crate::io::{
     CrashPoint, IoBackend, IoClass, IoError, IoErrorKind, IoRateLimiter, OpenOpts, RateLimitConfig,
     SyncIo, SyncKind,
@@ -46,12 +46,13 @@ use crate::lsm::compaction::{apply_outcome, run_compaction_parallel};
 use crate::lsm::flush::flush_memtable;
 use crate::lsm::iter::{MergingIter, MergingIterRev, Row, RowBuf};
 use crate::lsm::manifest::{self, Manifest, ManifestError};
+use crate::lsm::memtable::skiplist::InsertAtOutcome;
 use crate::lsm::memtable::{MemPayload, MemTable};
 use crate::lsm::picker::{pick, Compaction, LevelOptions, PickReason, StallLevel};
 use crate::lsm::sst::{SstError, SstInfo, SstReader, SstWriteOptions};
 use crate::lsm::stall::{StallController, StallEvent};
 use crate::lsm::version::Version;
-use crate::lsm::wal::{self, WalError, WalWriter};
+use crate::lsm::wal::{self, SingleOp, WalError, WalWriter};
 use crate::lsm::CompactionOutcome;
 use crate::metrics::{Counters, MetricsSnapshot};
 use crate::perf::{self, PerfCounters};
@@ -60,14 +61,75 @@ use crate::types::version_edit::{FileMeta, SegmentMeta, SegmentState, VersionEdi
 use crate::types::wal_record::{WalOp, WalValue, WriteBatch as WalBatch};
 use crate::vlog::gc::{GcOptions, GcOutcome};
 use crate::vlog::stats::VlogStats;
-use crate::vlog::{VlogError, VlogReader, VlogWriter};
+use crate::vlog::{
+    shard_of_key, PlainReservation, VlogError, VlogReader, VlogWriter,
+};
 use crate::watch::{Change, ChangeBatch, ChangeKind, Watcher};
 use crate::watermark::{WatermarkPin, WatermarkRegistry};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+use crate::core_lock::{CoreLock, SpinGuard, SpinMutex};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+thread_local! {
+    /// 快路径 vLog 编码缓冲（线程局部复用）：避免每 op 分配 4KB 级 `Vec`。
+    static VLOG_ENC_BUF: std::cell::RefCell<(Vec<u8>, Vec<u8>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    /// 快路径 vLog 分片游标：线程首个值由全局原子分配，各线程错开落盘文件。
+    static VLOG_SHARD_SEQ: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    /// 快路径每线程已上报过的 `last_write_ms`：毫秒未前进时不碰共享原子。
+    static FAST_LAST_WRITE_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// 快路径默认时钟的采样节流：`(调用计数, 最近一次采样值)`。
+    static FAST_NOW_CACHE: std::cell::Cell<(u32, u64)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
+/// 快路径毫秒采样：默认系统时钟每 16 次取一次，其余复用上次采样值。
+///
+/// `last_write_ms` 只用于自动 GC 的空闲窗口判据，毫秒级精度足够；逐 op 读时钟
+/// 在 8 线程下会放大成 vDSO / 时钟源的共享读开销。注入的假时钟（测试用）
+/// **不节流**，保持原有逐 op 语义。
+#[inline]
+fn fast_now_ms(opts: &Options) -> u64 {
+    if opts.clock.is_some() {
+        return opts.now_ms();
+    }
+    FAST_NOW_CACHE.with(|c| {
+        let (n, v) = c.get();
+        if n & 15 == 0 {
+            let now = now_unix_ms();
+            c.set((n.wrapping_add(1), now));
+            now
+        } else {
+            c.set((n.wrapping_add(1), v));
+            v
+        }
+    })
+}
+
+/// 快路径 vLog 分片选择：每个线程固定占一个分片（按线程创建顺序错开）。
+///
+/// vLog 条目只靠 `ValueRef` 的 `(seg_id, offset)` 定位，不要求同 key 落同段；
+/// 固定分配让并发线程各自写独立段文件、不再抢同一 inode 的写锁（tmpfs 同文件
+/// pwrite 串行），线程数不超过分片数时完全无冲突。
+fn thread_vlog_shard(n: usize) -> usize {
+    if n <= 1 {
+        return 0;
+    }
+    VLOG_SHARD_SEQ.with(|c| {
+        let v = c.get();
+        if v == usize::MAX {
+            static SEED: AtomicUsize = AtomicUsize::new(0);
+            let s = SEED.fetch_add(1, AtomicOrdering::Relaxed) % n;
+            c.set(s);
+            s
+        } else {
+            v
+        }
+    })
+}
 
 /// 扫描结果的一行：`(key, value)`。
 pub type KeyValue = (Vec<u8>, Vec<u8>);
@@ -523,6 +585,13 @@ pub struct Options {
     /// 实际可分片数退化。`drop_range` / TTL 这类带过滤钩子的 compaction 同样
     /// 支持（钩子要求 `Sync`）。
     pub compaction_threads: usize,
+    /// 活跃 memtable 分片数（P2，**默认 `1` = 历史单 memtable 行为**）。
+    ///
+    /// `N > 1` 时活跃 memtable 拆成 N 个按 key 哈希路由的分片，每个分片一把写锁：
+    /// 单 key 写入在分片锁内完成 seqno 分配 + vLog/WAL 追加 + memtable 插入，
+    /// 不同分片并行；batch / 维护操作仍走全局 `write_mu` 串行路径。必须是
+    /// 2 的幂且 ≤ 16。读路径对活跃分片按 key 路由、对 imm 全查。
+    pub write_memtables: usize,
     /// 后台 IO 带宽上限（字节/秒）；0 = 关闭限速（08 篇 §6）。
     pub io_rate_limit_bytes_per_sec: u64,
     /// Slow 水位下**每多 1 个 L0 文件**追加的写延迟（微秒），封顶 1ms。
@@ -690,6 +759,7 @@ impl Options {
             allow_v1_files_in_v2_dir: true,
             // 默认单线程归并：并行分片是显式开启的优化（S5）。
             compaction_threads: 1,
+            write_memtables: 1,
             io_rate_limit_bytes_per_sec: 256 * 1024 * 1024,
             // 每多 1 个 L0 文件加 50us，封顶 1ms（与 StallController 历史默认一致）。
             slow_delay_us: 50,
@@ -1144,14 +1214,21 @@ struct Core {
     /// 当前 memtable。用 `Arc` 持有以便**扫描快照**能保住旧 memtable 的身份：
     /// flush 会换成新的 `Arc`，而正在进行的游标仍持有旧的 —— 因此
     /// **flush 中途不会让已经写过的键从扫描结果里消失**（DD-083）。
-    mem: Arc<MemTable>,
+    /// 当前活跃 memtable 分片（P2）：`Options::write_memtables` 个，按 key 哈希路由。
+    mems: Vec<Arc<MemTable>>,
+    /// 每个活跃 memtable 分片的写锁（P2，L14）：同 key 写入串行、不同分片并行。
+    shard_locks: Vec<SpinMutex<()>>,
     /// 已冻结、尚未 flush 完的 memtable（**最新在前**，DD-125）。
     ///
     /// 为什么需要：flush 的 SST 落盘是写路径上最长的 IO（大批次可达数秒）。
     /// 只有把 memtable 先摘下、放进 `imm`，SST 写盘才能放到**写锁外**做，
     /// 期间读路径按 `mem → imm（新→旧）→ L0` 仍能找到冻结前的数据。
     imm: Vec<Arc<MemTable>>,
-    wal: WalWriter,
+    wal: SpinMutex<WalWriter>,
+    /// 快路径无锁判 WAL 是否逼近上限（已用 ≥ 90%）的镜像提示。
+    ///
+    /// 仅在持有 WAL 锁、偏移变化后刷新；快路径读到真值就回退慢路径泄压轮转。
+    wal_hot_hint: AtomicBool,
     tables: TableCache,
     /// 被 compaction 淘汰、但因扫描快照仍引用旧版本而**不能立即删除**的 SST。
     ///
@@ -1184,13 +1261,14 @@ struct Core {
     watcher_pins: Arc<AtomicUsize>,
     block_cache: Arc<BlockCache>,
     /// 已转只读（分配失败等不可恢复的写侧故障）。
-    read_only: bool,
-    /// vLog 写入器（大 value 分离存储，P3）。
+    read_only: AtomicBool,
+    /// vLog 写入器（大 value 分离存储，P3）；P2 起内部按分片自锁支持并行写，
+    /// 慢路径持 core 写守卫独占访问（`&mut`），快路径持 core 读守卫只用分片锁。
     vlog_writer: VlogWriter,
     /// vLog 读取器。用 `Arc` 持有：compaction 在**写锁外**跑的时候也要按
     /// `ValueRef` 判 TTL 是否过期（DD-125）。
     vlog_reader: Arc<VlogReader>,
-    vlog_stats: VlogStats,
+    vlog_stats: ShardedVlogStats,
     /// 上次自动 GC 时的 vLog 总量（S5）：自动触发看的是"自那以后又长了多少"。
     last_auto_gc_bytes: u64,
     /// 后台 IO 带宽闸门（前台豁免，GC 优先于 compaction）。
@@ -1201,25 +1279,25 @@ struct Core {
     counters: Counters,
     stall: StallController,
     last_stall: Option<StallEvent>,
-    seqno: u64,
+    seqno: AtomicU64,
     /// 崩溃恢复后 vLog 计量不可信，需要在首次重算时以精确值为准（05 篇 §6.2）。
     ///
     /// 为什么恢复后不可信：重放的批只带回新的 ref，**旧的 ref 早已随 flush 进了
     /// SST**，写路径看不见它，因此无法为旧段扣减 —— 增量计量会偏向"垃圾少算"。
     needs_recount: bool,
-    /// 最近一次**已写入 manifest** 的活跃段 id。
+    /// 最近一次**已写入 manifest** 的活跃段 id 集合（P2 多活跃段：每分片一段）。
     ///
     /// 为什么要在创建时就登记：段在首次 `flush` 之前不在 manifest 里，而它的
     /// 数据可能已经被 WAL 引用（并且已 ack）。若 `cleanup_dir` 按"不在 manifest
     /// 就是孤儿"来清理，就会**删掉活跃段 ⇒ 已 ack 数据丢失**（DD-069）。
-    last_vlog_seg: Option<u32>,
+    last_vlog_segs: Vec<u32>,
     /// 目录锁（DD-093）。**必须活到 `Core` 结束**：Drop 时 `flock` 自动释放。
     /// 用 `Option` 只是为了测试注入后端时能显式关闭锁。
     _lock: Option<crate::lock::DirLock>,
     /// 变更订阅者注册表（M5，DD-110）。写路径在**写锁内**非阻塞投递。
     watchers: crate::watch::Registry,
     /// 最近一次写入的时刻（unix 毫秒，S5）：自动 GC 的"空闲窗口"判据。
-    last_write_ms: u64,
+    last_write_ms: AtomicU64,
     /// 正在**锁外读 vLog** 的长 IO 数（flush/compaction，S5）。
     ///
     /// 自动 GC 会 unlink 段文件、把段 id 还给池子；段 id 复用后，仍在读旧 ref 的
@@ -1250,9 +1328,9 @@ impl std::fmt::Debug for Core {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DB")
             .field("dir", &self.opts.dir)
-            .field("seqno", &self.seqno)
+            .field("seqno", &self.seqno.load(AtomicOrdering::Acquire))
             .field("l0_files", &self.version.l0_count())
-            .field("memtable_bytes", &self.mem.approximate_size())
+            .field("memtable_bytes", &self.mem_bytes())
             .field("open_tables", &self.tables.open_count())
             .field("vlog_live_bytes", &self.vlog_stats.global_live())
             .finish()
@@ -1339,7 +1417,228 @@ enum RefRole {
     Pinned,
 }
 
+/// 单条写快路径的结果（P2）。
+enum FastOutcome {
+    /// 当前状态不适合快路径：调用方回退到 `DB::write_staged` 慢路径。
+    Fallback,
+    /// 已完成（WAL / memtable / 计数 / 订阅）：`sync` 是释放 `core` 读守卫后
+    /// 交给组提交的同步目标，`need_relieve` 表示写后需要做一次 staged 泄压。
+    Done {
+        sync: Option<SyncTarget>,
+        need_relieve: bool,
+    },
+}
+
+/// vLog 段级计量分片数（2 的幂）。
+///
+/// 活跃段数最多 `write_memtables`（≤16），16 分片下各活跃段通常各占一片。
+const VLOG_STATS_SHARDS: usize = 16;
+
+/// 分片版 vLog 段级计量（P2）：热路径按 `seg_id` 落分片锁，聚合查询跨分片求和。
+///
+/// 原先是全局 `SpinMutex<VlogStats>`（L16）：多写线程每次覆盖写都要拿这把锁
+/// 上报 total 与旧 ref 垃圾，8 线程下成为明显争用点。段 id 按 `seg_id % SHARDS`
+/// 固定映射到分片（同一段的成员始终在同一把锁里，不破坏段内不变量 I4），
+/// 不同活跃段则分散到不同锁上；聚合只在 GC/指标等低频路径发生。
+struct ShardedVlogStats {
+    shards: [SpinMutex<VlogStats>; VLOG_STATS_SHARDS],
+}
+
+impl ShardedVlogStats {
+    fn new() -> Self {
+        ShardedVlogStats {
+            shards: std::array::from_fn(|_| SpinMutex::new(VlogStats::new())),
+        }
+    }
+
+    /// 把恢复阶段构建的合并计量按 `seg_id` 拆进各分片。
+    fn from_merged(merged: VlogStats) -> Self {
+        let out = Self::new();
+        for seg_id in merged.segment_ids() {
+            out.set_total(seg_id, merged.total_bytes(seg_id));
+            out.set_discardable(seg_id, merged.discardable_bytes(seg_id));
+        }
+        out
+    }
+
+    #[inline]
+    fn shard_of(seg_id: u32) -> usize {
+        seg_id as usize % VLOG_STATS_SHARDS
+    }
+
+    fn with_seg<R>(&self, seg_id: u32, f: impl FnOnce(&mut VlogStats) -> R) -> R {
+        // LOCK-ORDER: L16 vlog-stats
+        let mut guard = self.shards[Self::shard_of(seg_id)].lock();
+        f(&mut guard)
+    }
+
+    #[inline]
+    fn grow_total(&self, seg_id: u32, total_bytes: u64) {
+        self.with_seg(seg_id, |s| s.grow_total(seg_id, total_bytes));
+    }
+
+    #[inline]
+    fn add_discardable(&self, seg_id: u32, bytes: u64) {
+        self.with_seg(seg_id, |s| s.add_discardable(seg_id, bytes));
+    }
+
+    fn set_total(&self, seg_id: u32, total: u64) {
+        self.with_seg(seg_id, |s| s.set_total(seg_id, total));
+    }
+
+    fn set_discardable(&self, seg_id: u32, bytes: u64) {
+        self.with_seg(seg_id, |s| s.set_discardable(seg_id, bytes));
+    }
+
+    fn forget(&self, seg_id: u32) {
+        self.with_seg(seg_id, |s| s.forget(seg_id));
+    }
+
+    fn total_bytes(&self, seg_id: u32) -> u64 {
+        // 分片锁内读取单段值（该段所有更新都在同一分片）。
+        self.with_seg(seg_id, |s| s.total_bytes(seg_id))
+    }
+
+    fn discardable_bytes(&self, seg_id: u32) -> u64 {
+        self.with_seg(seg_id, |s| s.discardable_bytes(seg_id))
+    }
+
+    fn live_bytes(&self, seg_id: u32) -> u64 {
+        self.with_seg(seg_id, |s| s.live_bytes(seg_id))
+    }
+
+    /// 逐分片加锁汇总（每次只持一把锁，避免多锁嵌套）。
+    fn sum_each<R>(&self, mut f: impl FnMut(&VlogStats) -> R, add: impl Fn(R, R) -> R, zero: R) -> R {
+        let mut acc = zero;
+        for shard in &self.shards {
+            // LOCK-ORDER: L16 vlog-stats
+            let guard = shard.lock();
+            acc = add(acc, f(&guard));
+        }
+        acc
+    }
+
+    fn global_total(&self) -> u64 {
+        self.sum_each(|s| s.global_total(), |a, b| a + b, 0)
+    }
+
+    fn global_live(&self) -> u64 {
+        self.sum_each(|s| s.global_live(), |a, b| a + b, 0)
+    }
+
+    /// 所有分片里有记录的段 id，升序合并。
+    fn segment_ids(&self) -> Vec<u32> {
+        let mut ids = self.sum_each(|s| s.segment_ids(), |mut a, b| {
+            a.extend(b);
+            a
+        }, Vec::new());
+        ids.sort_unstable();
+        ids
+    }
+
+    /// 合并成单个 `VlogStats` 快照（各分片的段 id 集合互不相交）。
+    fn snapshot(&self) -> VlogStats {
+        let mut merged = VlogStats::new();
+        for shard in &self.shards {
+            // LOCK-ORDER: L16 vlog-stats
+            let guard = shard.lock();
+            for seg_id in guard.segment_ids() {
+                merged.set_total(seg_id, guard.total_bytes(seg_id));
+                merged.set_discardable(seg_id, guard.discardable_bytes(seg_id));
+            }
+        }
+        merged
+    }
+}
+
 impl Core {
+    fn wal_lock(&self) -> SpinGuard<'_, WalWriter> {
+        // LOCK-ORDER: L17 wal-writer
+        self.wal.lock()
+    }
+
+    /// 快路径 vLog 写入（P2）：分片锁内唯一预留偏移，锁外直接 pwrite 本条编码字节。
+    ///
+    /// 为什么直写而不组写 leader：并发 pwrite 到**同一**段文件会在内核 inode 锁上
+    /// 串行化，所以按 key 分片条带化到多个活跃段文件（`write_memtables` 决定段数），
+    /// 各分片独立文件互不争 inode 锁；实测 leader 攒批几乎没省下 syscall（每 op 约
+    /// 1 次 pwrite），却引入等待者自旋与攒批缓冲的二次拷贝，直写更简单且无等待。
+    ///
+    /// 返回 `None` 表示应回退慢路径（配置不支持 / 无活跃段 / 本条会触发滚段）。
+    fn vlog_reserve_and_write(
+        &self,
+        shard: usize,
+        key_len: usize,
+        body_len: usize,
+        encoded: &[u8],
+    ) -> Result<Option<PlainReservation>, VlogError> {
+        let Some(res) = self
+            .vlog_writer
+            .queue_plain(shard, key_len, body_len)?
+        else {
+            return Ok(None);
+        };
+        debug_assert_eq!(res.len() as usize, encoded.len());
+        if let Err(e) = res.file().pwrite_all(res.offset(), encoded) {
+            let err = self
+                .vlog_writer
+                .note_write_failed(shard, res.seg_id(), VlogError::Io(e));
+            return Err(err);
+        }
+        Ok(Some(res))
+    }
+
+    fn shard_lock(&self, idx: usize) -> SpinGuard<'_, ()> {
+        // LOCK-ORDER: L14 mem-shard
+        self.shard_locks[idx].lock()
+    }
+
+    /// WAL 是否逼近上限（已用 ≥ 90%，需要冻结/轮转）。
+    ///
+    /// 注意：一次取守护卫再读两个字段，不能写成
+    /// `self.wal_lock().offset() ... self.wal_lock().limit()` —— 同一表达式里的
+    /// 临时守卫不会提前释放，会自锁。
+    fn wal_hot(&self) -> bool {
+        let wal = self.wal_lock();
+        wal.offset() * 10 >= wal.limit() * 9
+    }
+
+    fn alloc_seqno(&self, n: u64) -> u64 {
+        self.seqno.fetch_add(n, AtomicOrdering::AcqRel) + 1
+    }
+
+    /// 活跃分片 memtable 的总字节数（近似，P2 多分片口径）。
+    fn active_mem_bytes(&self) -> usize {
+        self.mems.iter().map(|m| m.approximate_size()).sum()
+    }
+
+    /// 活跃分片 memtable 总字节数的粗口径（读每片 `size_hint`，8KB 粒度）：
+    /// 快路径水位判断用它，避免逐 op 读被其它线程频繁改写的 arena 字段。
+    /// 内存模式下没有分片快路径，慢路径仍用精确口径，故这里只在非 in_memory 下用。
+    fn active_mem_bytes_approx(&self) -> usize {
+        self.mems.iter().map(|m| m.size_hint()).sum()
+    }
+
+    /// 活跃 + 冻结 memtable 的总字节数（近似）。
+    fn mem_bytes(&self) -> usize {
+        self.active_mem_bytes()
+            + self.imm.iter().map(|m| m.approximate_size()).sum::<usize>()
+    }
+
+    /// 活跃 + 冻结 memtable 的条目总数（近似）。
+    fn mem_count(&self) -> u64 {
+        self.mems
+            .iter()
+            .chain(self.imm.iter())
+            .map(|m| m.count())
+            .sum()
+    }
+
+    /// 所有活跃分片都为空。
+    fn mems_empty(&self) -> bool {
+        self.mems.iter().all(|m| m.is_empty())
+    }
+
     /// 用默认 IO 后端打开（`SyncIo`；`in_memory` 时换成 `MemIo`）。
     pub fn open(opts: Options) -> Result<Self, Error> {
         if opts.in_memory {
@@ -1473,7 +1772,10 @@ impl Core {
         };
         let rp = wal::replay(&*io, &opts.dir, log_number, min)?;
 
-        let mem = MemTable::with_alloc_limit(log_number, opts.arena_limit_bytes);
+        let nmem = opts.write_memtables.max(1);
+        let mems: Vec<Arc<MemTable>> = (0..nmem)
+            .map(|_| Arc::new(MemTable::with_alloc_limit(log_number, opts.arena_limit_bytes)))
+            .collect();
         // 有 WAL 需要重放 ⇒ 上次不是干净关闭 ⇒ vLog 计量可能漏扣旧 ref（见字段注释）
         let recovered_from_wal = !rp.batches.is_empty();
         let mut seqno = version.seqno;
@@ -1491,11 +1793,14 @@ impl Core {
                             WalValue::Ref(r) => MemPayload::Ref(*r),
                         };
                         // 重放时分配失败 ⇒ 打开失败：宁可报错，也不要"重放出半个状态"。
-                        mem.put(s, key, payload)
+                        mems[shard_of_key(key, nmem)]
+                            .put(s, key, payload)
+                            .map(|_| ())
                             .map_err(|e| Error::ReadOnly(e.to_string()))?;
                     }
-                    WalOp::Delete { key } => mem
+                    WalOp::Delete { key } => mems[shard_of_key(key, nmem)]
                         .delete(s, key)
+                        .map(|_| ())
                         .map_err(|e| Error::ReadOnly(e.to_string()))?,
                 }
                 seqno = seqno.max(s);
@@ -1570,6 +1875,16 @@ impl Core {
             opts.vlog_segment_bytes,
             next_seg_id,
         );
+        // P2 多活跃段：活跃 vLog 段按条带化分片（1 = 单活跃段，旧行为）。
+        // 分片数取 `write_memtables` 的 2 倍（仅 >1 时）：tmpfs 上同一文件并发
+        // pwrite 会被 inode rwsem 串行，多一倍文件压低同文件冲突；单分片保持 1
+        // 个活跃段，不改变默认单线程行为。
+        let nmem_shards = opts.write_memtables.max(1);
+        vlog_writer.set_shards(if nmem_shards <= 1 {
+            1
+        } else {
+            nmem_shards * 4
+        });
         // 逐条目压缩（P2）：默认关；打开后不可压值仍按原样存。
         if opts.vlog_compression != 0 {
             vlog_writer.set_compression(crate::vlog::VlogCompression {
@@ -1635,17 +1950,21 @@ impl Core {
                 } else {
                     Some(wal.file_handle())
                 },
+                vlog: None,
             },
         ));
+        let wal_hot0 = wal.offset() * 10 >= wal.limit() * 9;
         let mut db = Core {
             io,
             opts,
             version: Arc::new(version),
             sst_ids,
             manifest,
-            mem: Arc::new(mem),
+            mems,
+            shard_locks: (0..nmem).map(|_| SpinMutex::new(())).collect(),
             imm: Vec::new(),
-            wal,
+            wal: SpinMutex::new(wal),
+            wal_hot_hint: AtomicBool::new(wal_hot0),
             tables,
             pending_sst_deletes: Vec::new(),
             pending_edits: Vec::new(),
@@ -1655,10 +1974,10 @@ impl Core {
             reclaim_floor: Arc::new(AtomicU64::new(0)),
             watcher_pins: Arc::new(AtomicUsize::new(0)),
             block_cache,
-            read_only,
+            read_only: AtomicBool::new(read_only),
             vlog_writer,
             vlog_reader: Arc::new(vlog_reader),
-            vlog_stats,
+            vlog_stats: ShardedVlogStats::from_merged(vlog_stats),
             // 自动 GC 的增长阀门从当前 vLog 总量起跳（S5）。
             last_auto_gc_bytes: vlog_total0,
             limiter,
@@ -1666,12 +1985,12 @@ impl Core {
             counters: Counters::default(),
             stall,
             last_stall: None,
-            seqno,
+            seqno: AtomicU64::new(seqno),
             needs_recount: recovered_from_wal,
-            last_vlog_seg: None,
+            last_vlog_segs: Vec::new(),
             _lock: lock,
             watchers: crate::watch::Registry::default(),
-            last_write_ms: open_ms,
+            last_write_ms: AtomicU64::new(open_ms),
             vlog_readers: Arc::new(AtomicUsize::new(0)),
             commits,
             pending_sync: None,
@@ -1687,7 +2006,7 @@ impl Core {
         // 每段一次 fsync，open 时才发生，代价可忽略。
         //
         // 只读打开不做：fsync 是写操作。
-        if !db.read_only {
+        if !db.read_only.load(AtomicOrdering::Acquire) {
             db.sync_all_vlog_segments()?;
         }
         // P1-03：重启后 writer 的进程内去重索引是空的；从已有段重建，
@@ -1715,8 +2034,8 @@ impl Core {
             .collect();
         let reader = Arc::clone(&self.vlog_reader);
         for (seg_id, committed) in segs {
-            self.vlog_writer.restore_segment(seg_id);
             let w = &mut self.vlog_writer;
+            w.restore_segment(seg_id);
             let _ = reader.scan_segment_for_index(seg_id, committed, |off, _meta, _key, val| {
                 if off <= u32::MAX as u64 {
                     let fp = VlogWriter::value_fingerprint(val);
@@ -1835,7 +2154,7 @@ impl Core {
         // 从未被调用过，就是这么漏的）。在这里统一兜住，读路径不受影响。
         if let Err(e) = &r {
             if is_fatal_write_error(e) {
-                self.read_only = true;
+                self.read_only.store(true, AtomicOrdering::Release);
             }
         }
         r
@@ -1847,23 +2166,31 @@ impl Core {
     /// 换来的是"manifest 认识所有**可能被 WAL 引用**的段"，这样
     /// `cleanup_dir` 按"不在 manifest 即孤儿"清理才是安全的（DD-069）。
     fn record_active_segment(&mut self) -> Result<(), Error> {
-        let Some(meta) = self.vlog_writer.active_meta() else {
-            return Ok(());
-        };
-        if self.last_vlog_seg == Some(meta.seg_id) {
-            return Ok(());
+        let metas = self.vlog_writer.active_metas();
+        // 只保留仍是活跃段的 id（封段 / 释放后自然清掉，避免集合无限增长）。
+        self.last_vlog_segs
+            .retain(|id| metas.iter().any(|m| m.seg_id == *id));
+        let mut added = false;
+        for meta in metas {
+            if self.last_vlog_segs.contains(&meta.seg_id) {
+                continue;
+            }
+            let edit = VersionEdit::AddSegment(meta.clone());
+            self.manifest.append(&edit)?;
+            Arc::make_mut(&mut self.version).apply(&edit);
+            // 统计分母用**已写入长度**（见 `refresh_vlog_stats` 的说明，DD-074）。
+            // 注意 manifest 里的 `AddSegment` 仍然携带 `committed_len`（已落盘长度）——
+            // 那是恢复时唯一可信的量，两者用途不同，不能混。
+            self.vlog_stats
+                .set_total(meta.seg_id, meta.total_bytes);
+            self.last_vlog_segs.push(meta.seg_id);
+            added = true;
         }
-        let edit = VersionEdit::AddSegment(meta);
-        self.manifest.append(&edit)?;
-        Arc::make_mut(&mut self.version).apply(&edit);
-        // 新活跃段可能已经带着引用（本批写进去的）被登记 ⇒ 同批补一条
-        // `SegmentRefs`，否则"已提交的引用"没有对应的 pin，GC 会删掉目标段。
-        self.persist_dirty_seg_refs()?;
-        // 统计分母用**已写入长度**（见 `refresh_vlog_stats` 的说明，DD-074）。
-        // 注意 manifest 里的 `AddSegment` 仍然携带 `committed_len`（已落盘长度）——
-        // 那是恢复时唯一可信的量，两者用途不同，不能混。
-        self.vlog_stats.set_total(meta.seg_id, meta.total_bytes);
-        self.last_vlog_seg = Some(meta.seg_id);
+        if added {
+            // 新活跃段可能已经带着引用（本批写进去的）被登记 ⇒ 同批补一条
+            // `SegmentRefs`，否则"已提交的引用"没有对应的 pin，GC 会删掉目标段。
+            self.persist_dirty_seg_refs()?;
+        }
         Ok(())
     }
 
@@ -1905,7 +2232,7 @@ impl Core {
     }
 
     fn ensure_writable(&self, what: &str) -> Result<(), Error> {
-        if self.read_only {
+        if self.read_only.load(AtomicOrdering::Acquire) {
             return Err(self.read_only_error(what));
         }
         Ok(())
@@ -1930,7 +2257,7 @@ impl Core {
             return Ok(());
         }
         // 已转只读：写快速失败（读仍然可用），不要反复尝试分配
-        if self.read_only {
+        if self.read_only.load(AtomicOrdering::Acquire) {
             return Err(self.read_only_error("写入"));
         }
         // 单批字节上限（09 篇 §2.1）：超限直接拒绝，避免一条 WriteBatch 把
@@ -1963,7 +2290,7 @@ impl Core {
                 self.opts.compaction_enabled
             )));
         }
-        let base = self.seqno + 1;
+        let base = self.alloc_seqno(ops.len() as u64);
         let mut batch = WalBatch::new(base);
         // 内存模式不写 WAL（见 `Options::in_memory`）：连 `WalBatch` 的 value 副本
         // 都不必造，省掉一次全量拷贝 + 一次全量释放。
@@ -1988,7 +2315,8 @@ impl Core {
                     // 只查 memtable：零 IO、O(log n)。已 flush 到 SST 的旧 ref 这里
                     // 数不到（**少估**，方向安全），GC 逐条探测后会精确校正。
                     if self.opts.vlog_enabled {
-                        if let Some(e) = self.mem.get(k) {
+                        let shard = shard_of_key(k, self.mems.len());
+                        if let Some(e) = self.mems[shard].get(k) {
                             let r = e.value_ref;
                             if !r.is_tombstone() && r.is_vlog() {
                                 self.vlog_stats.add_discardable(
@@ -2053,6 +2381,7 @@ impl Core {
         // 它们自行负责 flush（见 `Core::flush`）。
 
         // 1) vLog 先落盘：WAL 里的 ref 绝不能指向未落盘的 vLog 位置（DD-008）
+        let mut pending_vlog: Option<VlogSyncTarget> = None;
         if shapes.iter().any(|s| matches!(s, Some(Some(_)))) {
             // **先 pwrite 攒批缓冲**：条目在 append 时只进了内存缓冲，
             // 不 flush 会有两个问题：① C1 的语义（"已写、未 fsync"）不成立；
@@ -2069,21 +2398,49 @@ impl Core {
             //
             // 安全性由两处保证：① flush 在写 SST 之前会 sync vLog（SST 里的 ref
             // 必须指向已落盘数据）；② GC 的 `copy_batch` 在回写 ref 之前会 sync。
-            if self.opts.sync_writes {
-                self.vlog_writer.sync()?;
+            //
+            // P1-3：`Deferred` / `Async` 的 vLog fsync 不在 core 写锁内做，而是登记
+            // 同步目标交给锁外组提交（leader 先刷 vLog 再刷 WAL）。`Inline`（直接调
+            // `Core::write` 的测试 / 维护路径）与内存模式保持就地 fsync。
+            // P2 多活跃段：慢路径一批可能写进多个活跃段，而 `VlogSyncTarget`
+            // 只带一个段（组提交合并时保留最新一份会漏刷别的段）⇒ 多分片时
+            // 不走延迟同步，改为在写锁内同步全部活跃段（单分片行为不变）。
+            let defer_vlog_sync = !self.opts.in_memory
+                && self.wal_sync_mode != WalSyncMode::Inline
+                && (self.opts.sync_writes || self.wal_sync_mode == WalSyncMode::Async)
+                && self.mems.len() <= 1;
+            if self.opts.sync_writes && !defer_vlog_sync {
+                self.sync_vlog()?;
             }
             self.refresh_vlog_stats();
             // 段可能刚滚出来：**立刻**写进 manifest，否则崩溃后它就是"孤儿"
             // （manifest 不认识它，但 WAL 里的 ref 指着它）。
             self.record_active_segment()?;
-            // C2：vLog 已落盘、WAL 还没落盘
-            self.io
-                .crash_point(CrashPoint::AfterVlogSyncBeforeWalSync)?;
+            if defer_vlog_sync {
+                pending_vlog = self.vlog_writer.active_sync_target().map(|(seg_id, offset, file)| {
+                    VlogSyncTarget {
+                        token: self.commits.next_vlog_token(),
+                        seg_id,
+                        offset,
+                        file,
+                    }
+                });
+            } else {
+                // C2：vLog 已落盘、WAL 还没落盘（就地路径在写锁内触发；
+                // 延迟路径由锁外组提交在 vLog fsync 与 WAL fsync 之间触发）
+                self.io
+                    .crash_point(CrashPoint::AfterVlogSyncBeforeWalSync)?;
+            }
         }
         // 2) WAL 落盘（ack 承诺点）；内存模式没有 WAL，也就没有承诺点
         self.pending_sync = None;
         if wal_enabled {
-            self.wal.add_batch(&batch)?;
+            {
+                // LOCK-ORDER: L17 wal-writer（追加后刷新快路径热提示）
+                let mut wal = self.wal_lock();
+                wal.add_batch(&batch)?;
+                self.note_wal_offset(&wal);
+            }
             let last = base + ops.len() as u64 - 1;
             // `Deferred` / `Async` 都不在本函数里 fsync：同步点交给 `DB` 门面在
             // `db-write-mu` 之外完成（DD-132，组提交）。`Async` 还要在
@@ -2093,12 +2450,16 @@ impl Core {
                 WalSyncMode::Async => true,
             };
             if want_flush {
-                self.wal.flush_to_os()?;
-                let target = SyncTarget {
-                    seqno: last,
-                    offset: self.wal.offset(),
-                    log_number: self.wal.log_number(),
-                    file: Some(self.wal.file_handle()),
+                let target = {
+                    let mut wal = self.wal_lock();
+                    wal.flush_to_os()?;
+                    SyncTarget {
+                        seqno: last,
+                        offset: wal.offset(),
+                        log_number: wal.log_number(),
+                        file: Some(wal.file_handle()),
+                        vlog: pending_vlog,
+                    }
                 };
                 self.commits.note_appended(&target);
                 if self.wal_sync_mode == WalSyncMode::Inline {
@@ -2117,13 +2478,16 @@ impl Core {
         //
         // 分配失败 ⇒ **转只读**：WAL 里已有的这条记录在重启后仍会重放，
         // 所以"不写 memtable"不会丢数据；继续写只会反复失败（03 篇 §11）。
+        let nmem = self.mems.len();
         for (i, (k, v)) in ops.iter().enumerate() {
             let s = base + i as u64;
+            let shard = shard_of_key(k, nmem);
+            let mem = &mut self.mems[shard];
             let r = match (&shapes[i], v) {
-                (None, _) => self.mem.delete(s, k),
-                (Some(Some(r)), _) => self.mem.put(s, k, MemPayload::Ref(*r)),
+                (None, _) => mem.delete(s, k),
+                (Some(Some(r)), _) => mem.put(s, k, MemPayload::Ref(*r)),
                 (Some(None), Some(val)) => match expires[i] {
-                    Some(ms) => self.mem.put(
+                    Some(ms) => mem.put(
                         s,
                         k,
                         MemPayload::InlineTtl {
@@ -2131,19 +2495,18 @@ impl Core {
                             value: val,
                         },
                     ),
-                    None => self.mem.put(s, k, MemPayload::Inline(val)),
+                    None => mem.put(s, k, MemPayload::Inline(val)),
                 },
                 (Some(None), None) => unreachable!("delete 已在上面处理"),
             };
             if let Err(e) = r {
-                self.read_only = true;
+                self.read_only.store(true, AtomicOrdering::Release);
                 return Err(Error::ReadOnly(e.to_string()));
             }
         }
-        self.seqno = base + ops.len() as u64 - 1;
         // 内存模式：没有 WAL，写进 memtable 就算持久（进程内语义）。
         if !wal_enabled {
-            self.commits.advance_durable(self.seqno);
+            self.commits.advance_durable(self.seqno.load(AtomicOrdering::Acquire));
         }
 
         // 指标：写入量与被删/被写的 key 数
@@ -2178,8 +2541,281 @@ impl Core {
         //
         // `seqno` 是**落盘序号**（DD-130）：订阅方可以把它记下来当 `watch(since)`
         // 的起点，重启后仍成立。
-        self.watchers.publish(base, self.seqno, ops);
+        self.watchers.publish(base, base + ops.len() as u64 - 1, ops);
         Ok(())
+    }
+
+    /// 单条写入快路径（P2）：锁外编码 → vLog 预留并直写 → WAL 追加 → 分片锁插入
+    /// memtable → 锁外计量，全程只持 `core` **读守卫**；与慢路径（`&mut self`，持
+    /// `core` 写锁）天然互斥，因此不需要额外的暂停协议。
+    ///
+    /// 返回 [`FastOutcome::Fallback`] 时尚未做任何可见修改；资格检查覆盖：
+    /// 多分片未开、内存模式/只读、存在变更订阅者（投递需按 seqno 串行）、
+    /// 停顿水位非 None、imm 队列满、内存预算到、WAL 逼近上限，以及 vLog 不能
+    /// 原地追加（压缩/去重/CDC/delta 开启、无活跃段或剩余空间不足，需慢路径
+    /// 滚动新段并登记 manifest）。
+    ///
+    /// 订阅相关说明：`DB::subscribe`/`watch` 持 `core` **写守卫**注册订阅，本
+    /// 路径持 `core` **读守卫**，两者天然互斥；注册完成后本路径的
+    /// `has_subscribers()` 必为真并回退慢路径，因此快路径不必（也不会）投递事件。
+    fn write_one_fast(
+        &self,
+        key: &[u8],
+        value: Option<&[u8]>,
+        expire: Option<u64>,
+    ) -> Result<FastOutcome, Error> {
+        let r = self.write_one_fast_inner(key, value, expire);
+        if let Err(e) = &r {
+            if is_fatal_write_error(e) {
+                self.read_only.store(true, AtomicOrdering::Release);
+            }
+        }
+        r
+    }
+
+    fn write_one_fast_inner(
+        &self,
+        key: &[u8],
+        value: Option<&[u8]>,
+        expire: Option<u64>,
+    ) -> Result<FastOutcome, Error> {
+        // 与慢路径 write_checked / write_inner 保持同一校验顺序：
+        // key 上限 → 保留前缀 → 只读 → 单批字节上限。
+        if key.len() > crate::types::internal_key::MAX_USER_KEY_BYTES {
+            return Err(Error::InvalidOptions(format!(
+                "key 过长（{} > {} 字节）",
+                key.len(),
+                crate::types::internal_key::MAX_USER_KEY_BYTES
+            )));
+        }
+        check_user_key(key)?;
+        if self.read_only.load(AtomicOrdering::Acquire) {
+            return Err(self.read_only_error("写入"));
+        }
+        let batch_bytes = (key.len() + value.map_or(0, |v| v.len())) as u64;
+        if batch_bytes > self.opts.max_batch_bytes {
+            return Err(Error::InvalidOptions(format!(
+                "单批 {} 字节超过 max_batch_bytes={}",
+                batch_bytes, self.opts.max_batch_bytes
+            )));
+        }
+        let nmem = self.mems.len();
+        if nmem <= 1
+            || self.opts.in_memory
+            || self.opts.read_only
+            || self.watchers.has_subscribers()
+            || self.imm.len() >= bg_flush::QUEUE_DEPTH
+            || self.stall.evaluate(&self.version, self.imm.len()) != StallLevel::None
+            || self.active_mem_bytes_approx() >= self.opts.write_buffer_bytes
+            || self.wal_hot_hint.load(AtomicOrdering::Acquire)
+            || (self.opts.sync_writes && nmem > 1)
+        {
+            // 承诺持久化 + 多分片的组合回退慢路径：`VlogSyncTarget` 只带一个段，
+            // 多活跃段下组提交合并会漏刷其它段的 vLog（见慢路径 `defer_vlog_sync`）。
+            return Ok(FastOutcome::Fallback);
+        }
+        let shard = shard_of_key(key, nmem);
+        let mut vlog_ref: Option<ValueRef> = None;
+        let mut pending_vlog: Option<VlogSyncTarget> = None;
+        // 本次 vLog 条目的段级计量：（段号，写入结束偏移）。
+        let mut vlog_stat: Option<(u32, u64)> = None;
+        if let Some(val) = value {
+            let use_vlog = self.opts.vlog_enabled && val.len() > self.opts.inline_max_bytes;
+            if use_vlog {
+                let body_len = match expire {
+                    Some(_) => 8 + val.len(),
+                    None => val.len(),
+                };
+                // 1) 锁外编码（CRC + 拷贝可并行），不占任何全局锁；缓冲线程局部复用。
+                let enc = VLOG_ENC_BUF.with(|cell| -> Result<Option<PlainReservation>, Error> {
+                    let mut g = cell.borrow_mut();
+                    let (encoded, body) = &mut *g;
+                    encoded.clear();
+                    encoded.reserve(crate::types::vlog_entry::encoded_len(key.len(), body_len));
+                    match expire {
+                        Some(ms) => {
+                            body.clear();
+                            body.extend_from_slice(&ms.to_le_bytes());
+                            body.extend_from_slice(val);
+                            crate::types::vlog_entry::append_entry(encoded, key, body, 0);
+                        }
+                        None => {
+                            crate::types::vlog_entry::append_entry(encoded, key, val, 0);
+                        }
+                    }
+                    // 2) 分片锁内预留唯一偏移，锁外直接 pwrite 本条字节（不能原地追加就
+                    //    回退慢路径，此时未改计量）。线程轮转分片，错开并发落盘文件。
+                    let vlog_shard = thread_vlog_shard(self.vlog_writer.shard_count());
+                    self.vlog_reserve_and_write(vlog_shard, key.len(), body_len, encoded)
+                        .map_err(Error::from)
+                })?;
+                let Some(res) = enc else {
+                    return Ok(FastOutcome::Fallback);
+                };
+                Counters::add(&self.counters.vlog_write_bytes, res.len());
+                // C1：vLog 数据已写、尚未 fsync
+                self.io.crash_point(CrashPoint::BeforeVlogSync)?;
+                // Deferred 语义：承诺持久化时交给锁外组提交（leader 先刷 vLog 再刷
+                // WAL）；否则按旧语义在 vLog 追加后触发 C2。
+                if self.opts.sync_writes {
+                    pending_vlog = Some(VlogSyncTarget {
+                        token: self.commits.next_vlog_token(),
+                        seg_id: res.seg_id(),
+                        offset: res.end(),
+                        file: res.file(),
+                    });
+                } else {
+                    self.io
+                        .crash_point(CrashPoint::AfterVlogSyncBeforeWalSync)?;
+                }
+                vlog_ref = Some(match expire {
+                    Some(_) => ValueRef::expire_vlog(res.seg_id(), res.offset(), body_len as u32),
+                    None => ValueRef::vlog(res.seg_id(), res.offset(), body_len as u32),
+                });
+                vlog_stat = Some((res.seg_id(), res.end()));
+            }
+        }
+        // 4) WAL 追加：放在分片锁之外，避免持 L14 等全局 L17 形成锁雪崩。
+        //    seqno 在 WAL 锁内分配，保证追加顺序与 seqno 单调一致
+        //   （组提交标记只能前进）。单条走借用编码（`add_single`），不做
+        //   key/value 的堆分配与 `WalOp` 中转，显著缩短 L17 临界区。
+        // 单条借用编码的元信息在锁外备好（纯栈上枚举，不含 seq），进一步缩短 L17
+        // 临界区里除「分配 seqno + 追加记录」之外的工作。
+        let single = match (value, vlog_ref, expire) {
+            (None, _, _) => SingleOp::Delete { key },
+            (Some(_), Some(r), _) => SingleOp::PutRef {
+                key,
+                value_ref: r,
+            },
+            (Some(v), None, Some(ms)) => SingleOp::PutInline {
+                key,
+                value: v,
+                expire_ms: Some(ms),
+            },
+            (Some(v), None, None) => SingleOp::PutInline {
+                key,
+                value: v,
+                expire_ms: None,
+            },
+        };
+        let (seq, sync_target, wal_pos): (u64, Option<SyncTarget>, (u64, u64)) = {
+            // LOCK-ORDER: L17 wal-writer
+            let mut wal = self.wal_lock();
+            let seq = self.alloc_seqno(1);
+            match wal.add_single(seq, single) {
+                Ok(_) => {}
+                // 极窄边界：WAL 在 90%~100% 之间被并发写满。回退慢路径泄压轮转后重试
+                //（vLog 已预留的字节成为无引用空洞，下次刷新/GC 自然回收）。
+                Err(WalError::TooLarge { .. }) => return Ok(FastOutcome::Fallback),
+                Err(e) => return Err(e.into()),
+            }
+            let pos = (wal.offset(), wal.limit());
+            let mut target = None;
+            if self.opts.sync_writes {
+                wal.flush_to_os()?;
+                let t = SyncTarget {
+                    seqno: seq,
+                    offset: wal.offset(),
+                    log_number: wal.log_number(),
+                    file: Some(wal.file_handle()),
+                    vlog: pending_vlog.take(),
+                };
+                self.commits.note_appended(&t);
+                target = Some(t);
+            }
+            (seq, target, pos)
+        };
+        // 热提示读取/翻转放在 L17 之外，不占 WAL 临界区。
+        self.note_wal_hot(wal_pos.0, wal_pos.1);
+        if !self.opts.sync_writes {
+            // C3：WAL 已追加、未 fsync（与慢路径同位置：memtable 生效之前）
+            self.io.crash_point(CrashPoint::AfterWalSync)?;
+        }
+        // 5) 分片锁只包「校验位置 + 挂链」：跳表检索移到锁外做只读遍历（乐观插入），
+        //    同 key 顺序由 seqno 定序（skiplist 按 (key, seq 降序) 排列，插入先后不影响
+        //    可见版本）。锁内校验失败（位置被并发插入改动）时回退完整搜索插入。
+        //    被覆盖的旧版本 `ValueRef` 由插入本身顺带返回，省掉锁内第二次查找。
+        //    内部 key 编码、count/max_seqno 更新与 vLog 计量都在锁外，缩短 L14 临界区。
+        let kind = if value.is_none() {
+            crate::types::internal_key::ValueKind::Deletion
+        } else {
+            crate::types::internal_key::ValueKind::Value
+        };
+        let mut stack = [0u8; 80];
+        let need = crate::types::internal_key::ikey_len(key.len());
+        let mut heap;
+        let ikey: &[u8] = if need <= stack.len() {
+            let n = crate::types::internal_key::encode_into_slice(&mut stack, key, seq, kind);
+            &stack[..n]
+        } else {
+            heap = Vec::with_capacity(need);
+            crate::types::internal_key::append_into(&mut heap, key, seq, kind);
+            &heap
+        };
+        let payload = match (value, vlog_ref) {
+            (None, _) => MemPayload::Tombstone,
+            (Some(_), Some(r)) => MemPayload::Ref(r),
+            (Some(val), None) => match expire {
+                Some(ms) => MemPayload::InlineTtl {
+                    expire_ms: ms,
+                    value: val,
+                },
+                None => MemPayload::Inline(val),
+            },
+        };
+        // 锁外只读遍历定位插入点：跳表检索（随机指针追逐、缓存缺失重）不再占着分片锁。
+        let pos = self.mems[shard].search_insert_pos(ikey);
+        let old_ref = {
+            let shard_guard = self.shard_lock(shard);
+            let ins = match self.mems[shard].insert_encoded_at(&pos, ikey, payload) {
+                Ok(InsertAtOutcome::Done(old)) => Ok(old),
+                Ok(InsertAtOutcome::Retry) => self.mems[shard].insert_encoded(ikey, payload),
+                Err(e) => Err(e),
+            };
+            drop(shard_guard);
+            match ins {
+                Ok(old) => {
+                    self.mems[shard].note_written(seq);
+                    old.filter(|r| !r.is_tombstone() && r.is_vlog())
+                }
+                Err(e) => {
+                    self.read_only.store(true, AtomicOrdering::Release);
+                    return Err(Error::ReadOnly(e.to_string()));
+                }
+            }
+        };
+        // 6) 旧 ref 垃圾计量与本次段 total 分片上报（放在分片锁外，缩短 L14 临界区）。
+        if let Some((seg_id, end)) = vlog_stat {
+            self.vlog_stats.grow_total(seg_id, end);
+        }
+        if let Some(r) = old_ref {
+            self.vlog_stats
+                .add_discardable(r.seg_id(), u64::from(r.len()) + key.len() as u64);
+        }
+        let written = value.map_or(0, |v| (key.len() + v.len()) as u64);
+        Counters::add(&self.counters.bytes_written, written);
+        if value.is_some() {
+            Counters::inc(&self.counters.puts);
+        } else {
+            Counters::inc(&self.counters.deletes);
+        }
+        // 毫秒级时间戳先与本线程上次上报值比较：同一毫秒内的其余写不再读共享原子。
+        let now = fast_now_ms(&self.opts);
+        FAST_LAST_WRITE_MS.with(|c| {
+            if now > c.get() {
+                c.set(now);
+                if now > self.last_write_ms.load(AtomicOrdering::Relaxed) {
+                    self.last_write_ms.store(now, AtomicOrdering::Release);
+                }
+            }
+        });
+        // 快路径不投递变更事件：存在订阅者时入口已回退慢路径（见
+        // `write_one_fast` 注释），因此此处无需再放分片锁去 publish。
+        let need_relieve = self.flush_needed_fast();
+        Ok(FastOutcome::Done {
+            sync: sync_target,
+            need_relieve,
+        })
     }
 
     /// 刷新停顿现场快照（10 篇 §5）。
@@ -2204,6 +2840,14 @@ impl Core {
         self.last_stall = Some(event);
     }
 
+    /// vLog fsync（P1-3）：先把锁外组提交已刷到的 `(seg_id, offset)` 回填到
+    /// `VlogWriter.committed`，避免重复 fsync；再执行 `sync()`。
+    fn sync_vlog(&mut self) -> Result<(), VlogError> {
+        let (seg, off) = self.commits.vlog_synced();
+        self.vlog_writer.note_synced(seg, off);
+        self.vlog_writer.sync()
+    }
+
     /// 同步点 fsync（DD-132）：leader 合并同组写者；失败即 fail-stop。
     fn sync_target(&mut self, target: &SyncTarget) -> Result<(), Error> {
         match self.commits.commit(target) {
@@ -2214,7 +2858,7 @@ impl Core {
             }
             Err(e) => {
                 if is_fatal_write_error(&e) {
-                    self.read_only = true;
+                    self.read_only.store(true, AtomicOrdering::Release);
                 }
                 Err(e)
             }
@@ -2227,13 +2871,18 @@ impl Core {
         if self.opts.in_memory {
             return;
         }
-        let advance_to = self.opts.flush_sync.then_some(self.seqno);
+        let advance_to = self.opts.flush_sync.then_some(self.seqno.load(AtomicOrdering::Acquire));
+        let (offset, log_number, file) = {
+            let wal = self.wal_lock();
+            (wal.offset(), wal.log_number(), wal.file_handle())
+        };
         self.commits.rebind(
             SyncTarget {
-                seqno: self.seqno,
-                offset: self.wal.offset(),
-                log_number: self.wal.log_number(),
-                file: Some(self.wal.file_handle()),
+                seqno: self.seqno.load(AtomicOrdering::Acquire),
+                offset,
+                log_number,
+                file: Some(file),
+                vlog: None,
             },
             advance_to,
         );
@@ -2244,26 +2893,33 @@ impl Core {
         if refs.is_empty() {
             return Ok(());
         }
-        let base = self.seqno + 1;
+        let base = self.alloc_seqno(refs.len() as u64);
         let mut batch = WalBatch::new(base);
         for (k, r) in refs {
             batch.put(k.clone(), WalValue::Ref(*r));
         }
-        self.wal.add_batch(&batch)?;
+        {
+            // LOCK-ORDER: L17 wal-writer（追加后刷新快路径热提示）
+            let mut wal = self.wal_lock();
+            wal.add_batch(&batch)?;
+            self.note_wal_offset(&wal);
+        }
         let synced = self.opts.sync_writes;
         if synced {
-            self.wal.sync()?;
+            self.wal_lock().sync()?;
         }
+        let nmem = self.mems.len();
         for (i, (k, r)) in refs.iter().enumerate() {
-            if let Err(e) = self.mem.put(base + i as u64, k, MemPayload::Ref(*r)) {
-                self.read_only = true;
+            let shard = shard_of_key(k, nmem);
+            if let Err(e) = self.mems[shard].put(base + i as u64, k, MemPayload::Ref(*r)) {
+                self.read_only.store(true, AtomicOrdering::Release);
                 return Err(Error::ReadOnly(e.to_string()));
             }
         }
-        self.seqno = base + refs.len() as u64 - 1;
+
         if synced {
             // 这次 fsync 覆盖到 `self.seqno`，水位可以直接推进。
-            self.commits.advance_durable(self.seqno);
+            self.commits.advance_durable(self.seqno.load(AtomicOrdering::Acquire));
         }
         Ok(())
     }
@@ -2373,7 +3029,7 @@ impl Core {
             }
         };
         let mut out = Vec::with_capacity(keys.len());
-        let read_seq = self.seqno;
+        let read_seq = self.seqno.load(AtomicOrdering::Acquire);
         for k in keys {
             Counters::inc(&self.counters.gets);
             let r = self
@@ -2509,7 +3165,7 @@ impl Core {
     fn drop_range_inner(&mut self, lo: &[u8], hi: Option<&[u8]>) -> Result<DropOutcome, Error> {
         let mut out = DropOutcome::default();
         // 先统计 memtable 里会被删掉的条数（flush 之后就看不见原始数据了）。
-        for e in self.mem.iter() {
+        for e in self.mems.iter().flat_map(|m| m.iter()) {
             if key_in_range(crate::lsm::memtable::entry_user_key(&e), lo, hi) {
                 out.memtable_entries_dropped += 1;
             }
@@ -2643,32 +3299,63 @@ impl Core {
             level_files.push(self.version.level_file_count(level));
             level_bytes.push(self.version.level_bytes(level));
         }
+        let (vlog_live, vlog_garbage) = {
+            let s = self.vlog_stats.snapshot();
+            let live = s.global_live();
+            let total = s.global_total();
+            (live, total.saturating_sub(live))
+        };
+        let (
+            vlog_compressed_bytes,
+            vlog_uncompressed_bytes,
+            vlog_compression_ratio,
+            vlog_dedup_refs,
+            vlog_dedup_saved_bytes,
+            vlog_cdc_values,
+            vlog_cdc_chunks,
+            vlog_cdc_chunk_refs,
+            vlog_cdc_saved_bytes,
+            vlog_delta_values,
+            vlog_delta_saved_bytes,
+        ) = {
+            let w = &self.vlog_writer;
+            (
+                w.compressed_bytes(),
+                w.uncompressed_bytes(),
+                w.compression_ratio(),
+                w.dedup_refs(),
+                w.dedup_saved_bytes(),
+                w.cdc_values(),
+                w.cdc_chunks(),
+                w.cdc_chunk_refs(),
+                w.cdc_saved_bytes(),
+                w.delta_values(),
+                w.delta_saved_bytes(),
+            )
+        };
         DbStats {
             level_files,
             level_bytes,
             sst_bytes: self.total_sst_bytes(),
-            memtable_bytes: self.mem.approximate_size() as u64,
-            vlog_live_bytes: self.vlog_stats.global_live(),
-            vlog_garbage_bytes: self
-                .vlog_stats
-                .global_total()
-                .saturating_sub(self.vlog_stats.global_live()),
+            memtable_bytes: self.mem_bytes() as u64,
+            vlog_live_bytes: vlog_live,
+            vlog_garbage_bytes: vlog_garbage,
             vlog_segments: self.version.segments.len(),
-            vlog_compressed_bytes: self.vlog_writer.compressed_bytes(),
-            vlog_uncompressed_bytes: self.vlog_writer.uncompressed_bytes(),
-            vlog_compression_ratio: self.vlog_writer.compression_ratio(),
-            vlog_dedup_refs: self.vlog_writer.dedup_refs(),
-            vlog_dedup_saved_bytes: self.vlog_writer.dedup_saved_bytes(),
-            vlog_cdc_values: self.vlog_writer.cdc_values(),
-            vlog_cdc_chunks: self.vlog_writer.cdc_chunks(),
-            vlog_cdc_chunk_refs: self.vlog_writer.cdc_chunk_refs(),
-            vlog_cdc_saved_bytes: self.vlog_writer.cdc_saved_bytes(),
-            vlog_delta_values: self.vlog_writer.delta_values(),
-            vlog_delta_saved_bytes: self.vlog_writer.delta_saved_bytes(),
+            vlog_compressed_bytes,
+            vlog_uncompressed_bytes,
+            vlog_compression_ratio,
+            vlog_dedup_refs,
+            vlog_dedup_saved_bytes,
+            vlog_cdc_values,
+            vlog_cdc_chunks,
+            vlog_cdc_chunk_refs,
+            vlog_cdc_saved_bytes,
+            vlog_delta_values,
+            vlog_delta_saved_bytes,
             vlog_decompress_errors: self.vlog_reader.decompress_errors(),
             open_tables: self.tables.open_count(),
             block_cache: self.block_cache.stats(),
-            seqno: self.seqno,
+            seqno: self.seqno.load(AtomicOrdering::Acquire),
             snapshot_count: self.watermarks.count(),
             min_retained_seqno: self.min_retained_seqno(),
             retained_versions: self.retained_versions(),
@@ -2681,7 +3368,7 @@ impl Core {
     /// 不精确（compaction 后未重算、忽略已冻结 imm），只用于观测"历史版本堆了
     /// 多少"，不参与任何正确性判定。
     fn retained_versions(&self) -> u64 {
-        let mut n: u64 = self.mem.count();
+        let mut n: u64 = self.mem_count();
         for level in 0..=self.opts.levels.max_level {
             for f in self.version.files_at_level(level) {
                 n = n.saturating_add(f.entry_count);
@@ -2770,7 +3457,7 @@ impl Core {
         // 以上），一次收集不构成负担，换来"全局最新"判定的直白实现。
         let mut versions: Vec<(u64, ValueRef)> = Vec::new();
         // ① memtable + 冻结 imm（同 key 按 seqno 降序）。
-        for m in std::iter::once(&*self.mem).chain(self.imm.iter().map(|m| &**m)) {
+        for m in self.mems.iter().chain(self.imm.iter()).map(|m| &**m) {
             for e in m.iter_from(key) {
                 if e.user_key() != key {
                     break;
@@ -2835,7 +3522,7 @@ impl Core {
 
     /// [`Self::lookup`] 的本体：额外返回"实际打开过文件的层数"。
     fn lookup_inner(&self, key: &[u8]) -> Result<(Option<Found>, u64), Error> {
-        let read_seq = self.seqno;
+        let read_seq = self.seqno.load(AtomicOrdering::Acquire);
         self.lookup_inner_via(key, read_seq, &|sst_id, level| {
             Ok(self.tables.get(sst_id, level)?)
         })
@@ -2855,7 +3542,7 @@ impl Core {
         F: Fn(u64, u8) -> Result<Arc<SstReader>, Error>,
     {
         // ① memtable：只认 `seqno <= read_seq` 的版本。
-        if let Some(e) = self.mem.get_at(key, read_seq) {
+        if let Some(e) = self.mems[shard_of_key(key, self.mems.len())].get_at(key, read_seq) {
             if perf::enabled() {
                 perf::add(|p| p.memtable_hits += 1);
             }
@@ -2982,10 +3669,10 @@ impl Core {
 
     /// 取"此刻"的扫描快照（版本 + memtable 身份 + 读序号）。
     fn snapshot_now(&self) -> ScanSnapshot {
-        let read_seq = self.seqno;
+        let read_seq = self.seqno.load(AtomicOrdering::Acquire);
         ScanSnapshot {
             version: Arc::clone(&self.version),
-            mem: Arc::clone(&self.mem),
+            mems: self.mems.clone(),
             imm: self.imm.clone(),
             read_seq,
             _pin: self.watermarks.pin(read_seq),
@@ -3024,7 +3711,7 @@ impl Core {
     /// - `seqno < reclaim_floor` ⇒ 其版本可能已被回收，返回 `SNAPSHOT_TOO_OLD`(14)；
     /// - `snapshot_enabled=false` ⇒ 只接受"当前"，更旧的一律 14。
     fn snapshot_at(&self, seqno: u64) -> Result<ScanSnapshot, Error> {
-        let now = self.seqno;
+        let now = self.seqno.load(AtomicOrdering::Acquire);
         let read_seq = seqno.min(now);
         if read_seq < now {
             if !self.opts.snapshot_enabled {
@@ -3041,7 +3728,7 @@ impl Core {
         }
         Ok(ScanSnapshot {
             version: Arc::clone(&self.version),
-            mem: Arc::clone(&self.mem),
+            mems: self.mems.clone(),
             imm: self.imm.clone(),
             read_seq,
             _pin: self.watermarks.pin(read_seq),
@@ -3058,7 +3745,7 @@ impl Core {
     /// 没有读者时等于当前 seqno ⇒ `snapshot_at(seqno)` 仍合法（回收下界不能越过
     /// 当前 seqno），但**保留版本的下界**必须用 [`Self::retention_floor`]。
     fn min_retained_seqno(&self) -> u64 {
-        self.watermarks.min().unwrap_or(self.seqno).min(self.seqno)
+        self.watermarks.min().unwrap_or(self.seqno.load(AtomicOrdering::Acquire)).min(self.seqno.load(AtomicOrdering::Acquire))
     }
 
     /// 写侧必须保留的版本下界（`seqno >= floor` 全部保留，另加一条锚点）。
@@ -3068,7 +3755,7 @@ impl Core {
     /// 等于 `seqno`，会把"最新之外的所有版本"都当成锚点钉住，compaction 不回收、
     /// vLog GC 也无从下手（io_throttle / cost_model 用例各抓到一次）。
     fn retention_floor(&self) -> u64 {
-        self.watermarks.min().unwrap_or(self.seqno + 1)
+        self.watermarks.min().unwrap_or(self.seqno.load(AtomicOrdering::Acquire) + 1)
     }
 
     fn scan_inner(&self, lo: Option<&[u8]>, hi: Option<&[u8]>) -> Result<Vec<KeyValue>, Error> {
@@ -3099,7 +3786,7 @@ impl Core {
     ) -> Result<Watcher, Error> {
         // 1) 先订阅：扫描窗口期间的写也会进队列（之后按 up_to_seqno 去重）。
         let sub = self.watchers.subscribe(buffer, include_values, None);
-        let now = self.seqno;
+        let now = self.seqno.load(AtomicOrdering::Acquire);
         let since = if since_seqno == u64::MAX || since_seqno > now {
             now
         } else {
@@ -3142,7 +3829,10 @@ impl Core {
         }
         let snap = self.snapshot_now();
         let ssts = self.scan_ssts(&snap, None, None, None)?;
-        let mut it = MergingIter::new(Some(snap.mem.iter()), ssts);
+        let mut it = MergingIter::new(None, ssts);
+        for m in &snap.mems {
+            it.add_mem(m.iter());
+        }
         for m in &snap.imm {
             it.add_mem(m.iter());
         }
@@ -3213,11 +3903,13 @@ impl Core {
         let ssts = self.scan_ssts(snap, lo, after, hi)?;
         // memtable 用 `iter_from(start)` 直接定位（`SkipIter` 构造后无法原位 seek），
         // SST 侧用 `MergingIter::seek(start)`。
-        let mem_it = match start {
-            Some(s) => Some(snap.mem.iter_from(s)),
-            None => Some(snap.mem.iter()),
-        };
-        let mut it = MergingIter::new(mem_it, ssts);
+        let mut it = MergingIter::new(None, ssts);
+        for m in &snap.mems {
+            it.add_mem(match start {
+                Some(s) => m.iter_from(s),
+                None => m.iter(),
+            });
+        }
         if let Some(s) = start {
             it.seek(s)?;
         }
@@ -3299,11 +3991,13 @@ impl Core {
         let ssts = self.scan_ssts(snap, lo, after, hi)?;
         // memtable 用 `iter_from(start)` 直接定位（`SkipIter` 构造后无法原位 seek），
         // SST 侧用 `MergingIter::seek(start)`。
-        let mem_it = match start {
-            Some(s) => Some(snap.mem.iter_from(s)),
-            None => Some(snap.mem.iter()),
-        };
-        let mut it = MergingIter::new(mem_it, ssts);
+        let mut it = MergingIter::new(None, ssts);
+        for m in &snap.mems {
+            it.add_mem(match start {
+                Some(s) => m.iter_from(s),
+                None => m.iter(),
+            });
+        }
         if let Some(s) = start {
             it.seek(s)?;
         }
@@ -3597,11 +4291,13 @@ impl Core {
         let upper = before.or(hi);
         let ssts = self.scan_ssts_rev(snap, lo, before, hi)?;
         // 归并（降序）。memtable 反向迭代器在构造时定位，SST 用 `seek_before`。
-        let mem_it = match upper {
-            Some(u) => Some(snap.mem.iter_before(u)),
-            None => Some(snap.mem.iter_rev()),
-        };
-        let mut it = MergingIterRev::new(mem_it, ssts);
+        let mut it = MergingIterRev::new(None, ssts);
+        for m in &snap.mems {
+            it.add_mem(match upper {
+                Some(u) => m.iter_before(u),
+                None => m.iter_rev(),
+            });
+        }
         it.seek_before(upper)?;
         // 已冻结的 memtable 参与归并（DD-125），顺序同正向：新→旧。
         for m in &snap.imm {
@@ -3715,11 +4411,13 @@ impl Core {
         let upper = before.or(hi);
         let ssts = self.scan_ssts_rev(snap, lo, before, hi)?;
         // 归并（降序）。memtable 反向迭代器在构造时定位，SST 用 `seek_before`。
-        let mem_it = match upper {
-            Some(u) => Some(snap.mem.iter_before(u)),
-            None => Some(snap.mem.iter_rev()),
-        };
-        let mut it = MergingIterRev::new(mem_it, ssts);
+        let mut it = MergingIterRev::new(None, ssts);
+        for m in &snap.mems {
+            it.add_mem(match upper {
+                Some(u) => m.iter_before(u),
+                None => m.iter_rev(),
+            });
+        }
         it.seek_before(upper)?;
         // 已冻结的 memtable 参与归并（DD-125），顺序同正向：新→旧。
         for m in &snap.imm {
@@ -3786,7 +4484,7 @@ impl Core {
             &self.opts.dir,
             self.manifest.number(),
             &self.version,
-            self.seqno,
+            self.seqno.load(AtomicOrdering::Acquire),
             dst,
         )
     }
@@ -3803,7 +4501,7 @@ impl Core {
             &self.opts.dir,
             self.manifest.number(),
             &self.version,
-            self.seqno,
+            self.seqno.load(AtomicOrdering::Acquire),
             w,
         )
     }
@@ -3837,10 +4535,46 @@ impl Core {
     /// 写路径的 `relieve` 与后台 flush worker 共用这一条判据：worker 每轮都要
     /// 重新判定，否则会在 memtable 未满时也反复冻结（S5）。
     fn flush_needed(&self) -> bool {
-        let wal_hot = !self.opts.in_memory && self.wal.offset() * 10 >= self.wal.limit() * 9;
+        let wal_hot = !self.opts.in_memory && self.wal_hot();
         !self.imm.is_empty()
-            || (!self.mem.is_empty()
-                && (self.mem.approximate_size() >= self.opts.write_buffer_bytes || wal_hot))
+            || (self.mems.iter().any(|m| !m.is_empty())
+                && (self.active_mem_bytes() >= self.opts.write_buffer_bytes || wal_hot))
+    }
+
+    /// 快路径泄压判定（无锁）：WAL 热提示读原子镜像，不抢 WAL 锁。
+    ///
+    /// 容量比较用分片 `size_hint` 粗口径（8KB 粒度），并且只在绝对必要时才扫
+    /// `is_empty`：原式 `any(!empty) && size >= buffer` 在 `size >= buffer` 时
+    /// 必然已有非空分片，因此常规路径完全不碰 `count`（写入方每 op 更新的共享行）。
+    fn flush_needed_fast(&self) -> bool {
+        if !self.imm.is_empty() {
+            return true;
+        }
+        if self.active_mem_bytes_approx() >= self.opts.write_buffer_bytes {
+            return true;
+        }
+        let wal_hot = !self.opts.in_memory && self.wal_hot_hint.load(AtomicOrdering::Acquire);
+        wal_hot && self.mems.iter().any(|m| !m.is_empty())
+    }
+
+    /// 持有 WAL 锁、偏移变化后刷新快路径热提示。
+    fn note_wal_offset(&self, wal: &WalWriter) {
+        self.note_wal_hot(wal.offset(), wal.limit());
+    }
+
+    /// 按（锁内取出的）WAL 偏移/上限刷新快路径热提示；仅在状态翻转时写共享原子。
+    #[inline]
+    fn note_wal_hot(&self, offset: u64, limit: u64) {
+        let hot = offset * 10 >= limit * 9;
+        // 仅状态翻转时写共享原子：热提示几乎恒为 false，逐 op store 会让所有
+        // 线程读它的缓存行反复失效。
+        if self
+            .wal_hot_hint
+            .load(AtomicOrdering::Relaxed)
+            != hot
+        {
+            self.wal_hot_hint.store(hot, AtomicOrdering::Release);
+        }
     }
 
     /// 冻结 memtable：摘到 `imm`、装一个空的新 memtable，并备好 flush 所需参数。
@@ -3852,11 +4586,34 @@ impl Core {
         // 挑一个 memtable 冻结：优先当前 memtable（最新），`mem` 为空时再取 `imm`
         // 里最旧的那一个 —— 后者只在 flush 失败回滚后出现（见 [`Self::flush_rollback`]）。
         // **必须先清旧再清新**：`imm` 里更旧的仍未落盘时不能轮转 WAL。
-        let (frozen, from_active) = if !self.mem.is_empty() {
+        let (frozen, from_active) = if self.opts.write_memtables > 1 {
+            // P2 多分片：把所有非空的活跃分片一起冻结进 `imm`（同一波次），
+            // 然后按 FIFO 取最旧的一块落盘；后续 prepare 会把同波次的其余块
+            // 逐块消费掉，WAL 轮转判据要求全部分片都为空。
+            let log_number = self.wal_lock().log_number();
+            for m in self.mems.iter_mut() {
+                if !m.is_empty() {
+                    let frozen = std::mem::replace(
+                        m,
+                        Arc::new(MemTable::with_alloc_limit(
+                            log_number,
+                            self.opts.arena_limit_bytes,
+                        )),
+                    );
+                    self.imm.insert(0, frozen);
+                }
+            }
+            if let Some(oldest) = self.imm.pop() {
+                (oldest, false)
+            } else {
+                return Ok(None);
+            }
+        } else if !self.mems[0].is_empty() {
+            let log_number = self.wal_lock().log_number();
             let frozen = std::mem::replace(
-                &mut self.mem,
+                &mut self.mems[0],
                 Arc::new(MemTable::with_alloc_limit(
-                    self.wal.log_number(),
+                    log_number,
                     self.opts.arena_limit_bytes,
                 )),
             );
@@ -3878,7 +4635,7 @@ impl Core {
         // `flush_sync=false` 跳过：SST 与 manifest 都还没落盘，这些 ref 也不会
         // 被任何**已提交**的结构引用；checkpoint 会在提交 manifest 之前补 vLog sync。
         if self.opts.flush_sync {
-            self.vlog_writer.sync()?;
+            self.sync_vlog()?;
         }
         // 号在 prepare 就**真正占用**：后台 compaction 可能同时在跑，两边都读
         // `version.next_sst_id` 会撞号（DD-127）。
@@ -3928,6 +4685,18 @@ impl Core {
     /// **必须在写锁内调用**。仅当 `imm` 清空后才轮转 WAL：多 imm 时更早的 WAL
     /// 仍被更旧的 imm 依赖，推进 `log_number` 会丢数据。
     fn flush_commit(&mut self, task: FlushTask, info: SstInfo) -> Result<(), Error> {
+        self.flush_commit_more(task, info, false)
+    }
+
+    /// 同 [`Self::flush_commit`]，`more_pending` 表示本批还有未提交的冻结块
+    /// （批量并行 flush 路径）：此时即使 `imm` 已被全部取出，也不能轮转 WAL——
+    /// 后续块的数据还只存在于旧 WAL 里，提前推进 `log_number` 并删旧 WAL 会丢数据。
+    fn flush_commit_more(
+        &mut self,
+        task: FlushTask,
+        info: SstInfo,
+        more_pending: bool,
+    ) -> Result<(), Error> {
         Counters::inc(&self.counters.flushes);
         Counters::add(&self.counters.flush_output_bytes, info.file_size);
         let fm = info.to_file_meta();
@@ -3940,7 +4709,7 @@ impl Core {
         // 写"当前已分配到的最大 seqno"，而不是冻结时刻的取值：多 imm 时按
         // "旧 → 新"落盘会让旧值把 manifest 的 seqno 带回去，重启后新写复用
         // 已存在于 SST 的 seqno，L0 新鲜度判定就乱了。
-        edits.push(VersionEdit::SetSeqno(self.seqno));
+        edits.push(VersionEdit::SetSeqno(self.seqno.load(AtomicOrdering::Acquire)));
 
         // vLog 段元数据：新段 AddSegment，已有段 UpdateSegment（05 篇 §4）。
         for m in &task.segments {
@@ -3981,13 +4750,14 @@ impl Core {
         // 判据是"除本次要落盘的这块之外没有别的 memtable"（`imm` 的摘除在
         // manifest 提交之后，所以这里按身份排除它）。
         let rotate = !self.opts.in_memory
-            && self.mem.is_empty()
+            && !more_pending
+            && self.mems_empty()
             && self.imm.iter().all(|m| Arc::ptr_eq(m, &task.mem));
 
         if self.opts.flush_sync {
             // 默认路径：整组落盘**之后**才动内存版本——提交失败时磁盘与内存仍一致，
             // 不会出现"内存已认为 flush 完成、manifest 里却没有"的状态。
-            let new_log = rotate.then(|| self.wal.log_number() + 1);
+            let new_log = rotate.then(|| self.wal_lock().log_number() + 1);
             if let Some(nl) = new_log {
                 edits.push(VersionEdit::SetLogNumber(nl));
             }
@@ -4029,9 +4799,9 @@ impl Core {
             // 还是旧的。如果新 WAL 创建失败后继续把写追加到**旧** WAL，重启时会按
             // `new_log` 开始重放 —— 旧 WAL 不再被引用，那些写就**丢了**。因此这里必须
             // fail-stop：转只读，让调用方重启（冻结数据已在 SST 里，安全）。
-            if let Some(nl) = rotate.then(|| self.wal.log_number() + 1) {
-                let old_log = self.wal.log_number();
-                self.wal = match WalWriter::create_with_limit(
+            if let Some(nl) = rotate.then(|| self.wal_lock().log_number() + 1) {
+                let old_log = self.wal_lock().log_number();
+                let rotated = match WalWriter::create_with_limit(
                     &*self.io,
                     &self.opts.dir,
                     nl,
@@ -4039,12 +4809,18 @@ impl Core {
                 ) {
                     Ok(w) => w,
                     Err(e) => {
-                        self.read_only = true;
+                        self.read_only.store(true, AtomicOrdering::Release);
                         return Err(Error::ReadOnly(format!(
                             "flush 后轮转 WAL（log {nl}）失败，已转只读以免后续写入落到旧 WAL：{e}"
                         )));
                     }
                 };
+                {
+                    // LOCK-ORDER: L17 wal-writer（轮转后刷新快路径热提示）
+                    let mut wal = self.wal_lock();
+                    *wal = rotated;
+                    self.note_wal_offset(&wal);
+                }
                 // 轮转前必须"排空"组提交（计划 §6 约束 5）：等在飞的 leader
                 // fsync 完旧文件，再把水位整体推到 `seqno`（此时所有 ≤ seqno 的
                 // 数据已在 fsync 过的 SST 里），最后换上新 WAL 的标记。
@@ -4058,7 +4834,7 @@ impl Core {
             if self.manifest.should_roll() {
                 self.manifest.roll(&self.version)?;
             }
-        } else if !self.in_checkpoint && self.wal.offset() * 10 >= self.wal.limit() * 9 {
+        } else if !self.in_checkpoint && self.wal_hot() {
             // WAL 用掉 90%：不 checkpoint 就没法轮转，下一次写会撞 WAL 上限。
             // 这里立即做一次（摊到每 ~230MB 写入上，可忽略）。
             self.checkpoint()?;
@@ -4077,8 +4853,8 @@ impl Core {
         if !task.from_active {
             // 旧冻结块：原样回到最旧位。
             self.imm.push(task.mem);
-        } else if self.mem.is_empty() {
-            self.mem = task.mem;
+        } else if self.mems[0].is_empty() {
+            self.mems[0] = task.mem;
         } else {
             // 冻结后已有新写：它比 `imm` 里所有块都新，放回最新位。
             self.imm.insert(0, task.mem);
@@ -4113,7 +4889,7 @@ impl Core {
         flushed?;
 
         // ② vLog 先于 manifest：已 ack 的写可能带着 vLog ref（DD-008）。
-        self.vlog_writer.sync()?;
+        self.sync_vlog()?;
 
         if self.pending_edits.is_empty() {
             // 默认路径（`flush_sync=true`）：flush 已逐次持久化并轮转过 WAL。
@@ -4153,15 +4929,15 @@ impl Core {
         if edits.is_empty() {
             return Ok(());
         }
-        let new_log = self.wal.log_number() + 1;
-        edits.push(VersionEdit::SetSeqno(self.seqno));
+        let new_log = self.wal_lock().log_number() + 1;
+        edits.push(VersionEdit::SetSeqno(self.seqno.load(AtomicOrdering::Acquire)));
         edits.push(VersionEdit::SetLogNumber(new_log));
         self.manifest.append_many(&edits)?;
         Arc::make_mut(&mut self.version).apply(&VersionEdit::SetLogNumber(new_log));
 
         // ⑤ 轮转 WAL。顺序：先建新、再删旧 —— 中途失败最多留一个空 WAL。
-        let old_log = self.wal.log_number();
-        self.wal = match WalWriter::create_with_limit(
+        let old_log = self.wal_lock().log_number();
+        let rotated = match WalWriter::create_with_limit(
             &*self.io,
             &self.opts.dir,
             new_log,
@@ -4169,12 +4945,18 @@ impl Core {
         ) {
             Ok(w) => w,
             Err(e) => {
-                self.read_only = true;
+                self.read_only.store(true, AtomicOrdering::Release);
                 return Err(Error::ReadOnly(format!(
                     "checkpoint 后轮转 WAL（log {new_log}）失败，已转只读以免后续写入落到旧 WAL：{e}"
                 )));
             }
         };
+        {
+            // LOCK-ORDER: L17 wal-writer（轮转后刷新快路径热提示）
+            let mut wal = self.wal_lock();
+            *wal = rotated;
+            self.note_wal_offset(&wal);
+        }
         // 同 flush 的轮转：排空组提交后再删旧 WAL。
         self.rebind_wal_sync();
         let _ = self
@@ -4322,7 +5104,7 @@ impl Core {
     /// 这些 SST 里的 ref 必须指向已落盘的段数据，否则崩溃后段文件偏短 ⇒ 读出错值。
     fn sync_vlog_before_manifest(&mut self) -> Result<(), Error> {
         if !self.opts.flush_sync {
-            self.vlog_writer.sync()?;
+            self.sync_vlog()?;
         }
         Ok(())
     }
@@ -4556,7 +5338,7 @@ impl Core {
             new_refs.push((key.clone(), r));
         }
         // 新位置必须先落盘，才能回写指向它的 ref。
-        self.vlog_writer.sync()?;
+        self.sync_vlog()?;
         // 搬迁量 = 新位置的物理值字节数（`ValueRef.len` 已是物理口径）。
         let moved_bytes: u64 = new_refs.iter().map(|(_, r)| r.len() as u64).sum();
         Ok((new_refs, moved_bytes))
@@ -4581,10 +5363,11 @@ impl Core {
     /// 返回每个段的对比结果，供 `ebony-inspect` 与测试直接断言偏差。
     pub fn recount_vlog(&mut self) -> Result<Vec<VlogRecount>, Error> {
         self.ensure_writable("recount_vlog")?;
-        let active = self.vlog_writer.active_seg_id();
+        let active = self.vlog_writer.active_seg_ids();
         let mut out = Vec::new();
-        for seg_id in self.vlog_stats.segment_ids() {
-            if Some(seg_id) == active {
+        let seg_ids = self.vlog_stats.segment_ids();
+        for seg_id in seg_ids {
+            if active.contains(&seg_id) {
                 continue; // 活跃段还在追加，不是 GC 候选（I1）
             }
             let committed = self.vlog_stats.total_bytes(seg_id);
@@ -4662,14 +5445,17 @@ impl Core {
         if self.vlog_readers.load(AtomicOrdering::SeqCst) != 0 {
             return false;
         }
-        if self.opts.now_ms().saturating_sub(self.last_write_ms) < self.opts.vlog_gc_idle_ms {
+        if self.opts.now_ms().saturating_sub(self.last_write_ms.load(AtomicOrdering::Relaxed)) < self.opts.vlog_gc_idle_ms {
             return false;
         }
-        let total = self.vlog_stats.global_total();
+        let (total, discardable) = {
+            let s = self.vlog_stats.snapshot();
+            (s.global_total(), s.global_discardable())
+        };
         let grown = total.saturating_sub(self.last_auto_gc_bytes);
         (grown >= self.opts.vlog_gc_min_bytes
-            || self.vlog_stats.global_discardable() >= self.opts.vlog_gc_min_bytes)
-            && self.vlog_stats.global_discardable() < total
+            || discardable >= self.opts.vlog_gc_min_bytes)
+            && discardable < total
     }
 
     /// 段级 pin 精化（P1-①）：清掉已无存活引用条目支撑的跨段边。
@@ -4685,7 +5471,7 @@ impl Core {
     ///
     /// 活跃段仍在追加，不扫（保守保留它的全部边）；源段已不在版本里则直接清边；
     /// 扫描或解析异常时保守保留原边（宁可多 pin，不能误删活数据）。
-    fn refine_seg_pins(&mut self, active_id: Option<u32>) -> Result<bool, Error> {
+    fn refine_seg_pins(&mut self, active_ids: &[u32]) -> Result<bool, Error> {
         let mut by_src: std::collections::BTreeMap<u32, std::collections::BTreeSet<u32>> =
             std::collections::BTreeMap::new();
         for (src, refs) in &self.version.seg_refs {
@@ -4704,7 +5490,7 @@ impl Core {
             self.version.segments.iter().map(|s| s.seg_id).collect();
         let mut changed = false;
         for (src, targets) in by_src {
-            if Some(src) == active_id {
+            if active_ids.contains(&src) {
                 continue; // 活跃段还在追加：保守保留
             }
             if !known.contains(&src) {
@@ -4791,9 +5577,9 @@ impl Core {
         // 被引用段的字节还活着，删了等于把别处的值一起删掉。
         //
         // P1-①：先做 pin 精化，死引用条目支撑的陈旧边不再 pin 目标段。
-        let active_id = self.vlog_writer.active_seg_id();
-        self.refine_seg_pins(active_id)?;
-        let mut exclude: Vec<u32> = active_id.into_iter().collect();
+        let active_ids = self.vlog_writer.active_seg_ids();
+        self.refine_seg_pins(&active_ids)?;
+        let mut exclude: Vec<u32> = active_ids;
         let mut pinned: std::collections::BTreeSet<u32> = self.version.pinned_segments();
         for (_src, refs) in self.vlog_writer.all_out_refs() {
             pinned.extend(refs);
@@ -4810,18 +5596,21 @@ impl Core {
         // 一旦随 flush 进了 SST，后续覆盖写就数不到那段垃圾。因此统计选不出候选时
         // 必须**探测兜底**——否则"覆盖写大 value"这类最典型的 KV 分离负载永远
         // 选不到候选，空间只增不减。
-        let selected = crate::vlog::gc::select_segment(&self.vlog_stats, &gc_opts, &exclude);
-        let from_probe = selected.is_none();
-        let candidates: Vec<u32> = match selected {
-            Some(s) => vec![s],
-            None => self
-                .vlog_stats
-                .segment_ids()
-                .into_iter()
-                .filter(|id| !exclude.contains(id))
-                .take(PROBE_LIMIT)
-                .collect(),
+        let (selected, candidates): (Option<u32>, Vec<u32>) = {
+            let stats = self.vlog_stats.snapshot();
+            let selected = crate::vlog::gc::select_segment(&stats, &gc_opts, &exclude);
+            let candidates = match selected {
+                Some(s) => vec![s],
+                None => stats
+                    .segment_ids()
+                    .into_iter()
+                    .filter(|id| !exclude.contains(id))
+                    .take(PROBE_LIMIT)
+                    .collect(),
+            };
+            (selected, candidates)
         };
+        let from_probe = selected.is_none();
         if candidates.is_empty() {
             return Ok(None);
         }
@@ -5080,6 +5869,10 @@ impl Core {
     /// 采集一次指标快照（计数器 + 当前 gauge）。
     pub fn metrics(&self) -> MetricsSnapshot {
         let bcs = self.block_cache.stats();
+        let (vlog_live_bytes, vlog_garbage_bytes) = {
+            let s = self.vlog_stats.snapshot();
+            (s.global_live(), s.global_discardable())
+        };
         MetricsSnapshot {
             puts: Counters::get(&self.counters.puts),
             deletes: Counters::get(&self.counters.deletes),
@@ -5104,9 +5897,9 @@ impl Core {
             vlog_gc_moved_bytes: Counters::get(&self.counters.vlog_gc_moved_bytes),
             l0_files: self.version.l0_count() as u64,
             sst_bytes: self.version.total_bytes(),
-            memtable_bytes: self.mem.approximate_size() as u64,
-            vlog_live_bytes: self.vlog_stats.global_live(),
-            vlog_garbage_bytes: self.vlog_stats.global_discardable(),
+            memtable_bytes: self.mem_bytes() as u64,
+            vlog_live_bytes,
+            vlog_garbage_bytes,
             open_tables: self.tables.open_count() as u64,
             // `Version` 由 DB 独占持有 ⇒ 恒为 1（无泄漏可能，见字段注释）
             live_versions: 1,
@@ -5124,7 +5917,7 @@ impl Core {
 
     /// vLog 统计（live / discardable / 垃圾率）。
     pub fn vlog_stats(&self) -> VlogStats {
-        self.vlog_stats.clone()
+        self.vlog_stats.snapshot()
     }
 
     /// 关闭数据库。
@@ -5141,12 +5934,12 @@ impl Core {
     /// 直接 `drop` 不做 flush：未 flush 的数据靠 WAL 重放恢复（与设计一致）。
     pub fn close(mut self) -> Result<(), Error> {
         // 只读库没有需要落盘的状态：完成一次 flush/WAL sync 会违反"目录字节不变"。
-        if self.read_only {
+        if self.read_only.load(AtomicOrdering::Acquire) {
             return Ok(());
         }
         self.flush()?;
         self.checkpoint()?;
-        self.wal.sync()?;
+        self.wal_lock().sync()?;
         Ok(())
     }
 
@@ -5155,7 +5948,7 @@ impl Core {
     // ------------------------------------------------------------------
 
     pub fn seqno(&self) -> u64 {
-        self.seqno
+        self.seqno.load(AtomicOrdering::Acquire)
     }
 
     pub fn l0_file_count(&self) -> usize {
@@ -5163,7 +5956,7 @@ impl Core {
     }
 
     pub fn memtable_bytes(&self) -> usize {
-        self.mem.approximate_size()
+        self.mem_bytes()
     }
 
     /// 最近一次写路径上的停顿评估结果（含上下文，10 篇 §5）。
@@ -5355,7 +6148,7 @@ fn parse_sst_name(name: &str) -> Option<u64> {
 /// 的新 SST，剩余批次既看不到新 SST、也看不到已清空的 memtable ⇒ **键凭空消失**。
 /// 反过来只冻结 memtable 也不够：compaction 会让文件集合漂移。
 ///
-/// 因此快照持有 `Arc<MemTable>`：flush 换的是 `Core.mem` 这个指针，旧 memtable
+/// 因此快照持有 `Arc<MemTable>`：flush 换的是 `Core.mems` 里的指针，旧 memtable
 /// 对象因为被快照引用而继续存活，里面**仍保有已 flush 的全部键** ⇒ 不丢键。
 ///
 /// 口径（与 12 篇 §2.1 一致）：快照创建后新写入的键**可能**可见（写进同一个
@@ -5364,8 +6157,8 @@ fn parse_sst_name(name: &str) -> Option<u64> {
 pub struct ScanSnapshot {
     /// 文件集合快照。
     pub version: Arc<Version>,
-    /// memtable 身份快照（flush 后旧对象仍存活）。
-    pub mem: Arc<MemTable>,
+    /// 活跃 memtable 分片身份快照（flush 后旧对象仍存活，P2 多分片）。
+    pub mems: Vec<Arc<MemTable>>,
     /// 已冻结 memtable 的身份快照（DD-125）。
     ///
     /// 快照必须把它一起钉住：否则 flush 的 SST 落盘窗口里（数据既不在 `mem`、
@@ -5543,7 +6336,7 @@ impl<'a> RevScanCursor<'a> {
 ///
 /// # 并发模型（DD-125 / DD-127）
 ///
-/// 内部是 `Arc<RwLock<Core>>` + 两把编排锁：
+/// 内部是 `Arc<CoreLock<Core>>` + 两把编排锁：
 ///
 /// - **读**（`get`/`multi_get`/`scan`/`scan_range`/各类统计）：取读锁 ⇒ **多读并发**；
 /// - **写**（`put`/`delete`/`write`）：先取 `write_mu` 串行化写者，`core` 写锁只在
@@ -5570,13 +6363,13 @@ impl<'a> RevScanCursor<'a> {
 /// 记住一条规则：**快照/游标各自归还，不必先归还 db**。
 #[derive(Clone)]
 pub struct ReadHandle {
-    core: Arc<RwLock<Core>>,
+    core: Arc<CoreLock<Core>>,
 }
 
 impl ReadHandle {
-    fn r(&self) -> std::sync::RwLockReadGuard<'_, Core> {
+    fn r(&self) -> crate::core_lock::CoreReadGuard<'_, Core> {
         // LOCK-ORDER: L3 db-core
-        self.core.read().unwrap_or_else(|e| e.into_inner())
+        self.core.read()
     }
 
     /// 见 [`DB::get_at`]。
@@ -5722,7 +6515,9 @@ impl ReadHandle {
         merge.set_read_seq(Some(snapshot.read_seq));
         // 新鲜度顺序与 `scan_page` 相同：mem → 冻结 memtable → L0 → L1…。
         // mem 来源之间由 seqno 决胜负（`read_seq` 已钉住），插入顺序不影响结果。
-        merge.add_owned_mem(snapshot.mem.owned_iter(lo));
+        for m in &snapshot.mems {
+            merge.add_owned_mem(m.owned_iter(lo));
+        }
         for m in &snapshot.imm {
             merge.add_owned_mem(m.owned_iter(lo));
         }
@@ -5855,7 +6650,7 @@ pub struct DB {
     /// 访问它。`close` 里也先把它置 `None` 再取走 `core`。
     bg: Option<bg::Worker>,
     /// 用 `Arc` 而不是裸 `RwLock`：后台 worker 需要一份独立于 `DB` 的句柄。
-    core: Arc<RwLock<Core>>,
+    core: Arc<CoreLock<Core>>,
     /// 目录副本：`dir()` 要返回 `&Path`，而引用无法穿过锁守卫。
     dir: PathBuf,
     /// **写者串行化锁**（DD-125）：与 `core` 的写锁是两把独立的锁。
@@ -5876,12 +6671,14 @@ pub struct DB {
     commits: Arc<CommitState>,
     /// 与 `Core` 同一个 IO 后端：锁外 fsync 之后要触发 C3 崩溃点（DD-028）。
     io: Arc<dyn IoBackend>,
+    /// 单条写是否启用快路径（P2）：`write_memtables > 1` 且非内存模式/非只读。
+    fast_write: bool,
 }
 
 impl std::fmt::Debug for DB {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // LOCK-ORDER: L3 db-core
-        let g = self.core.read().unwrap_or_else(|e| e.into_inner());
+        let g = self.core.read();
         std::fmt::Debug::fmt(&*g, f)
     }
 }
@@ -5910,7 +6707,9 @@ impl DB {
         let want_bg_flush = core.opts.background_flush && !core.opts.read_only;
         let commits = Arc::clone(&core.commits);
         let io = Arc::clone(&core.io);
-        let core = Arc::new(RwLock::new(core));
+        let fast_write =
+            core.opts.write_memtables > 1 && !core.opts.in_memory && !core.opts.read_only;
+        let core = Arc::new(CoreLock::new(core));
         let compact_mu = Arc::new(Mutex::new(()));
         let bg = if want_bg {
             bg::Worker::start(Arc::clone(&core), Arc::clone(&compact_mu))
@@ -5932,19 +6731,20 @@ impl DB {
             compact_mu,
             commits: Arc::clone(&commits),
             io,
+            fast_write,
         })
     }
 
     /// 取读锁（中毒时继续）。
-    fn r(&self) -> std::sync::RwLockReadGuard<'_, Core> {
+    fn r(&self) -> crate::core_lock::CoreReadGuard<'_, Core> {
         // LOCK-ORDER: L3 db-core
-        self.core.read().unwrap_or_else(|e| e.into_inner())
+        self.core.read()
     }
 
     /// 取写锁（中毒时继续）。
-    fn w(&self) -> std::sync::RwLockWriteGuard<'_, Core> {
+    fn w(&self) -> crate::core_lock::CoreWriteGuard<'_, Core> {
         // LOCK-ORDER: L3 db-core
-        self.core.write().unwrap_or_else(|e| e.into_inner())
+        self.core.write()
     }
 
     // ---- 写入编排（DD-125：锁外 flush / compaction） ----
@@ -5996,7 +6796,8 @@ impl DB {
             core.wal_sync_mode = WalSyncMode::Inline;
             let out = r?;
             // 自动 GC 的空闲判据（S5）：任何一次成功写入都算"忙"。
-            core.last_write_ms = core.opts.now_ms();
+            core.last_write_ms
+                .store(core.opts.now_ms(), AtomicOrdering::Release);
             (out, core.pending_sync.take())
         };
         // 3) 锁外 fsync：组提交在这里合并（`Async` 没有同步点，直接跳过）。
@@ -6015,7 +6816,12 @@ impl DB {
 
     /// 锁外消费同步点：leader 失败时让写路径 fail-stop（转只读）。
     fn drive_sync(&self, target: &SyncTarget) -> Result<(), Error> {
-        match self.commits.commit(target) {
+        // P1-3：leader 先刷 vLog，再在两次 fsync 之间触发 C2 崩溃点，最后刷 WAL。
+        let after_vlog = || -> Result<(), Error> {
+            self.io.crash_point(CrashPoint::AfterVlogSyncBeforeWalSync)?;
+            Ok(())
+        };
+        match self.commits.commit_with(target, &after_vlog) {
             Ok(()) => {
                 // C3：WAL 已落盘（可能是 leader 顺带刷的组）—— 此后崩溃必须能重放。
                 self.io.crash_point(CrashPoint::AfterWalSync)?;
@@ -6023,7 +6829,7 @@ impl DB {
             }
             Err(e) => {
                 if is_fatal_write_error(&e) {
-                    self.w().read_only = true;
+                    self.w().read_only.store(true, AtomicOrdering::Release);
                 }
                 Err(e)
             }
@@ -6036,8 +6842,7 @@ impl DB {
         loop {
             let (need, hard) = {
                 let core = self.r();
-                let wal_hot =
-                    !core.opts.in_memory && core.wal.offset() * 10 >= core.wal.limit() * 9;
+                let wal_hot = !core.opts.in_memory && core.wal_hot();
                 // `hard`：写者必须等 flush 做完才能继续的条件 —— WAL 逼近上限
                 // （要轮转）或冻结块已经排到队列上限（再多就超内存预算）。
                 let hard = wal_hot || core.imm.len() >= bg_flush::QUEUE_DEPTH;
@@ -6055,7 +6860,7 @@ impl DB {
                     }
                     fw.wait_idle()?;
                 }
-                None => self.flush_staged()?,
+                None => self.flush_staged_batch()?,
             }
         }
         // L0 到 Stop 水位 → compaction（必要时先把 memtable 落下去）
@@ -6071,7 +6876,7 @@ impl DB {
             }
             let has_pending = {
                 let core = self.r();
-                !core.mem.is_empty() || !core.imm.is_empty()
+                !core.mems_empty() || !core.imm.is_empty()
             };
             if has_pending {
                 self.flush_pending()?;
@@ -6105,9 +6910,9 @@ impl DB {
         }
         while {
             let core = self.r();
-            !core.mem.is_empty() || !core.imm.is_empty()
+            !core.mems_empty() || !core.imm.is_empty()
         } {
-            self.flush_staged()?;
+            self.flush_staged_batch()?;
         }
         Ok(())
     }
@@ -6143,7 +6948,99 @@ impl DB {
         }
     }
 
-    /// 最多一轮 staged compaction：`prepare`（短锁）→ `run`（锁外）→ `commit`（短锁）。
+    /// 批量 staged flush（P2 多分片写扩展性）：把当前所有可冻结的 memtable 一次
+    /// 取出，**锁外并行**写各自的 SST，再按旧 → 新顺序逐个提交。
+    ///
+    /// 只有 `write_memtables > 1` 才走并行：`write_memtables == 1` 只有单块，
+    /// 直接退回逐块串行的 [`Self::flush_staged`]。
+    fn flush_staged_batch(&self) -> Result<(), Error> {
+        if self.r().opts.write_memtables <= 1 {
+            return self.flush_staged();
+        }
+        // 1) 短写锁内把所有待落盘块取出（旧 → 新）。
+        let mut tasks = Vec::new();
+        {
+            let mut core = self.w();
+            loop {
+                match core.flush_prepare() {
+                    Ok(Some(t)) => tasks.push(t),
+                    Ok(None) => break,
+                    Err(e) => {
+                        // 取出失败：把已取出的块按新 → 旧放回 imm，恢复原顺序。
+                        for t in tasks.into_iter().rev() {
+                            core.flush_rollback(t);
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        let n = tasks.len();
+        if n == 0 {
+            return Ok(());
+        }
+        // 2) 锁外执行 SST 写盘：每个块写独立文件，块间不共享可变状态。
+        let results: Vec<Result<SstInfo, Error>> = if n == 1 {
+            vec![Core::flush_run(&tasks[0])]
+        } else {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                for (i, task) in tasks.iter().enumerate() {
+                    let tx = tx.clone();
+                    scope.spawn(move || {
+                        let _ = tx.send((i, Core::flush_run(task)));
+                    });
+                }
+            });
+            drop(tx);
+            let mut slots: Vec<Option<Result<SstInfo, Error>>> = (0..n).map(|_| None).collect();
+            for (i, r) in rx.iter() {
+                slots[i] = Some(r);
+            }
+            slots
+                .into_iter()
+                .map(|o| o.expect("并行 flush 工作线程必须回传每个块的结果"))
+                .collect()
+        };
+        // 3) 短写锁内按旧 → 新提交；失败块及后续块按新 → 旧放回 imm。
+        let mut core = self.w();
+        let mut iter = tasks.into_iter().zip(results);
+        let mut committed = 0usize;
+        while let Some((task, res)) = iter.next() {
+            match res {
+                Ok(info) => {
+                    // 还有后续块（或后续会回滚回 imm）时禁止轮转 WAL：旧 WAL 里
+                    // 仍有未落盘块的数据，提前轮转并删旧 WAL 会丢数据。
+                    let more = committed + 1 < n;
+                    match core.flush_commit_more(task, info, more) {
+                        Ok(()) => committed += 1,
+                        Err(e) => {
+                            let mut rest: Vec<FlushTask> = iter.map(|(t, _)| t).collect();
+                            for t in rest.drain(..).rev() {
+                                core.flush_rollback(t);
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+                Err(e) => {
+                    // 本块写 SST 失败：前序已提交（提交时 more=true，未轮转 WAL），
+                    // 本块及后续块按新 → 旧放回 imm。
+                    let mut rest = vec![task];
+                    rest.extend(iter.map(|(t, _)| t));
+                    for t in rest.drain(..).rev() {
+                        core.flush_rollback(t);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        drop(core);
+        if let Some(bg) = &self.bg {
+            bg.request();
+        }
+        Ok(())
+    }
     ///
     /// 返回本轮执行的 compaction 次数（0 表示没有可压的计划）。
     ///
@@ -6381,7 +7278,7 @@ impl DB {
 
     /// 取当前 seqno（快照 / watch 的基准位置）。
     pub fn snapshot_seqno(&self) -> u64 {
-        self.r().seqno
+        self.r().seqno()
     }
 
     /// 带历史补齐的变更游标（DD-131）。
@@ -6389,7 +7286,9 @@ impl DB {
     /// `since_seqno == u64::MAX` 表示"只看新写"（等价 `subscribe`）。
     /// 起始位置早于回收下界返回 [`crate::Error::SeqnoTooOld`]（码 16）。
     pub fn watch(&self, since_seqno: u64) -> Result<crate::Watcher, Error> {
-        self.r().watch(since_seqno, 1024, true)
+        // 取 `core` 写守卫：与 P2 快路径（读守卫）互斥，保证"注册订阅"与
+        // "快路径判定无订阅"之间不会互相漏看。
+        self.w().watch(since_seqno, 1024, true)
     }
 
     /// 订阅本库的变更（M5，DD-110）：只收**订阅之后**发生的写。
@@ -6401,7 +7300,8 @@ impl DB {
     /// 投递发生在**写路径内**且永不阻塞；回调请由调用方在自己的线程上拉取
     /// （C ABI 层就是这么做的）。`Subscription` `Drop` 后自动注销。
     pub fn subscribe(&self, buffer: usize, include_values: bool) -> crate::Subscription {
-        self.r().subscription(buffer, include_values, None)
+        // 取写守卫（同 `watch`）：与快路径互斥，避免订阅期间的并发快写漏投递。
+        self.w().subscription(buffer, include_values, None)
     }
 
     /// 带**前缀过滤**的订阅（DD-124）：只投递 key 以 `prefix` 开头的变更。
@@ -6418,7 +7318,7 @@ impl DB {
         prefix: &[u8],
     ) -> crate::Subscription {
         let p = (!prefix.is_empty()).then_some(prefix);
-        self.r().subscription(buffer, include_values, p)
+        self.w().subscription(buffer, include_values, p)
     }
 
     /// 全库流式游标（等价于 `scan()` 的流式版本）。
@@ -6536,7 +7436,7 @@ impl DB {
     /// 持有读锁再检查：否则一次并发 flush 可能在"检查 manifest 引用的文件"和
     /// "打开该文件"之间换掉版本，产生假失败。
     pub fn verify(&self) -> crate::verify::VerifyReport {
-        let core = self.core.read().unwrap_or_else(|e| e.into_inner());
+        let core = self.core.read();
         // 用**本库自己的** IO 后端，而不是写死 `SyncIo`：内存库（`MemIo`）和
         // 故障注入后端（`FaultyFs`）才能真正检查到自己的"磁盘视图"。写死
         // `SyncIo` 时，内存库会去读一个不存在的目录，报出一串与真实状态无关
@@ -6602,12 +7502,51 @@ impl DB {
         self.r().total_sst_bytes()
     }
 
-    // ---- 写（串行） ----
+    // ---- 写（串行 / P2 快路径） ----
     //
-    // 全部走 `write_staged`：写者用独立的 `write_mu` 串行化，flush / compaction
-    // 的长 IO 在释放 `core` 写锁后执行，读者不被阻塞（DD-125）。
+    // `write_memtables == 1` 时全部走 `write_staged`：写者用独立的 `write_mu`
+    // 串行化，flush / compaction 的长 IO 在释放 `core` 写锁后执行，读者不被阻塞
+    // （DD-125）。`write_memtables > 1` 时单条 put/put_with_ttl/delete 先试快路径
+    // （`core` 读守卫 + 分片锁，与慢路径的写锁天然互斥）；不适合时回退慢路径。
+
+    /// 单条写快路径（P2）：`Ok(true)` = 已完成，`Ok(false)` = 回退 `write_staged`。
+    fn try_fast_write(
+        &self,
+        key: &[u8],
+        value: Option<&[u8]>,
+        ttl: Option<std::time::Duration>,
+    ) -> Result<bool, Error> {
+        if !self.fast_write {
+            return Ok(false);
+        }
+        let outcome = {
+            let core = self.r();
+            let expire = ttl.map(|t| core.opts.now_ms().saturating_add(t.as_millis() as u64));
+            core.write_one_fast(key, value, expire)?
+        };
+        match outcome {
+            FastOutcome::Fallback => Ok(false),
+            FastOutcome::Done {
+                sync,
+                need_relieve,
+            } => {
+                if let Some(t) = sync {
+                    self.drive_sync(&t)?;
+                }
+                if need_relieve {
+                    // LOCK-ORDER: L1 db-write-mu
+                    let _writer = self.write_mu.lock().unwrap_or_else(|e| e.into_inner());
+                    self.relieve()?;
+                }
+                Ok(true)
+            }
+        }
+    }
 
     pub fn put(&self, key: &[u8], value: &[u8]) -> Result<(), Error> {
+        if self.try_fast_write(key, Some(value), None)? {
+            return Ok(());
+        }
         self.write_staged(|core| core.put(key, value))
     }
 
@@ -6618,6 +7557,9 @@ impl DB {
         value: &[u8],
         ttl: std::time::Duration,
     ) -> Result<(), Error> {
+        if self.try_fast_write(key, Some(value), Some(ttl))? {
+            return Ok(());
+        }
         self.write_staged(|core| core.put_with_ttl(key, value, ttl))
     }
 
@@ -6627,6 +7569,9 @@ impl DB {
     }
 
     pub fn delete(&self, key: &[u8]) -> Result<(), Error> {
+        if self.try_fast_write(key, None, None)? {
+            return Ok(());
+        }
         self.write_staged(|core| core.delete(key))
     }
 
@@ -6647,9 +7592,9 @@ impl DB {
     /// `sync_writes=false` 时同样会 flush 到页缓存 —— 这是异步写的语义下限。
     pub fn write_async(&self, batch: &WriteBatch) -> Result<CommitHandle, Error> {
         let seqno = self.write_staged_mode(WalSyncMode::Async, |core| {
-            let before = core.seqno;
+            let before = core.seqno.load(AtomicOrdering::Acquire);
             core.write_batch(batch)?;
-            Ok(core.seqno.max(before))
+            Ok(core.seqno.load(AtomicOrdering::Acquire).max(before))
         })?;
         Ok(CommitHandle::new(Arc::clone(&self.commits), seqno))
     }
@@ -6666,10 +7611,10 @@ impl DB {
     pub fn wait_durable(&self, seqno: u64, timeout: Option<Duration>) -> Result<bool, Error> {
         {
             let core = self.r();
-            if seqno > core.seqno {
+            let allocated = core.seqno.load(AtomicOrdering::Acquire);
+            if seqno > allocated {
                 return Err(Error::InvalidOptions(format!(
-                    "等待的 seqno {seqno} 超过已分配范围 {}",
-                    core.seqno
+                    "等待的 seqno {seqno} 超过已分配范围 {allocated}"
                 )));
             }
         }
@@ -6877,12 +7822,12 @@ impl DB {
 
     /// 关闭：先停后台 worker，再 flush 残留数据并刷盘。
     pub fn close(mut self) -> Result<(), Error> {
-        // 先 join 线程：它们持有 `Arc<RwLock<Core>>`，不停掉就取不回独占的 `Core`。
+        // 先 join 线程：它们持有 `Arc<CoreLock<Core>>`，不停掉就取不回独占的 `Core`。
         self.bg_flush = None;
         self.bg = None;
         let lock = Arc::try_unwrap(self.core)
             .map_err(|_| Error::Corrupt("close 时仍有其他句柄持有 DB".into()))?;
-        let core = lock.into_inner().unwrap_or_else(|e| e.into_inner());
+        let core = lock.into_inner();
         let r = core.close();
         // 组提交收尾（DD-132）：唤醒所有等待者，让未完成的 `CommitHandle::wait()`
         // 拿到 `CLOSED`（不因关闭而假装成功）。
@@ -6940,7 +7885,7 @@ mod bg {
         /// `db-compact-mu` 跑轮次时也要读它，不能让 L2 与 L2 嵌套。
         pending: AtomicBool,
         stop: AtomicBool,
-        core: Arc<RwLock<Core>>,
+        core: Arc<CoreLock<Core>>,
         compact_mu: Arc<Mutex<()>>,
         /// 自动 GC 的轮询间隔（S5）：`Some` 时线程在空闲里也会定时醒来，
         /// 好让"写者停了"这件事本身能触发 GC —— 否则没有请求就永远不醒。
@@ -6976,11 +7921,11 @@ mod bg {
 
     impl Worker {
         /// 启动线程；**创建失败返回 `None`**（退回同步 compaction，不影响正确性）。
-        pub(super) fn start(core: Arc<RwLock<Core>>, compact_mu: Arc<Mutex<()>>) -> Option<Self> {
+        pub(super) fn start(core: Arc<CoreLock<Core>>, compact_mu: Arc<Mutex<()>>) -> Option<Self> {
             // 自动 GC 开着才需要定时醒来；间隔取 `vlog_gc_idle_ms`（下限 100ms，
             // 免得配置成 0 变成忙轮询）。
             let tick = {
-                let c = core.read().unwrap_or_else(|e| e.into_inner());
+                let c = core.read();
                 c.opts
                     .vlog_gc_auto
                     .then(|| std::time::Duration::from_millis(c.opts.vlog_gc_idle_ms.max(100)))
@@ -7113,7 +8058,7 @@ mod bg {
                 // 口径与 `compactions` 一致；写路径会在 Stop 水位同步兜底，
                 // 所以这里只记账，不把库变成只读。
                 // LOCK-ORDER: L3 db-core
-                let core = shared.core.read().unwrap_or_else(|e| e.into_inner());
+                let core = shared.core.read();
                 Counters::inc(&core.counters.bg_compaction_errors);
             }
         }
@@ -7141,7 +8086,7 @@ mod bg {
             let _serial = shared.compact_mu.lock().unwrap_or_else(|e| e.into_inner());
             let task = {
                 // LOCK-ORDER: L3 db-core
-                let mut core = shared.core.write().unwrap_or_else(|e| e.into_inner());
+                let mut core = shared.core.write();
                 core.compact_prepare_background()?
             };
             let Some(task) = task else {
@@ -7152,7 +8097,7 @@ mod bg {
                 // 全满足才会走到这里，此时没有写者在等，长临界区换来的是空间回收。
                 let ran = {
                     // LOCK-ORDER: L3 db-core
-                    let mut core = shared.core.write().unwrap_or_else(|e| e.into_inner());
+                    let mut core = shared.core.write();
                     if !core.gc_auto_due() {
                         false
                     } else {
@@ -7160,7 +8105,8 @@ mod bg {
                             Ok(o) => {
                                 // 不论这轮是否真的搬了段，都把"增长阀门"推到当前位置：
                                 // 否则探了一轮没找到合适段，下一个 tick 又会再探一遍。
-                                core.last_auto_gc_bytes = core.vlog_stats.global_total();
+                                let total = core.vlog_stats.global_total();
+                                core.last_auto_gc_bytes = total;
                                 let ran = o.is_some();
                                 if ran {
                                     Counters::inc(&core.counters.gc_auto_runs);
@@ -7185,7 +8131,7 @@ mod bg {
             let outcome = Core::compact_run(&task)?;
             {
                 // LOCK-ORDER: L3 db-core
-                let mut core = shared.core.write().unwrap_or_else(|e| e.into_inner());
+                let mut core = shared.core.write();
                 core.compact_commit(&task.plan, true, outcome)?;
             }
         }
@@ -7250,7 +8196,7 @@ mod bg_flush {
         cv: Condvar,
         pending: AtomicBool,
         stop: AtomicBool,
-        core: Arc<RwLock<Core>>,
+        core: Arc<CoreLock<Core>>,
         /// 新 L0 落盘后叫醒压缩方；没有 compaction worker 时为 `None`。
         compactor: Option<bg::Waker>,
     }
@@ -7263,7 +8209,7 @@ mod bg_flush {
 
     impl Worker {
         /// 启动线程；创建失败返回 `None`（退回写线程同步 flush，不影响正确性）。
-        pub(super) fn start(core: Arc<RwLock<Core>>, compactor: Option<bg::Waker>) -> Option<Self> {
+        pub(super) fn start(core: Arc<CoreLock<Core>>, compactor: Option<bg::Waker>) -> Option<Self> {
             let shared = Arc::new(Shared {
                 flags: Mutex::new(Flags {
                     running: false,
@@ -7382,7 +8328,7 @@ mod bg_flush {
             shared.pending.store(false, AtomicOrdering::SeqCst);
             let need = {
                 // LOCK-ORDER: L3 db-core
-                let core = shared.core.read().unwrap_or_else(|e| e.into_inner());
+                let core = shared.core.read();
                 core.flush_needed()
             };
             if !need {
@@ -7390,7 +8336,7 @@ mod bg_flush {
             }
             let task = {
                 // LOCK-ORDER: L3 db-core
-                let mut core = shared.core.write().unwrap_or_else(|e| e.into_inner());
+                let mut core = shared.core.write();
                 core.flush_prepare()?
             };
             let Some(task) = task else {
@@ -7401,7 +8347,7 @@ mod bg_flush {
                 Ok(info) => {
                     {
                         // LOCK-ORDER: L3 db-core
-                        let mut core = shared.core.write().unwrap_or_else(|e| e.into_inner());
+                        let mut core = shared.core.write();
                         core.flush_commit(task, info)?;
                     }
                     if let Some(c) = &shared.compactor {
@@ -7410,7 +8356,7 @@ mod bg_flush {
                 }
                 Err(e) => {
                     // LOCK-ORDER: L3 db-core
-                    let mut core = shared.core.write().unwrap_or_else(|e| e.into_inner());
+                    let mut core = shared.core.write();
                     core.flush_rollback(task);
                     return Err(e);
                 }

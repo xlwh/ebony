@@ -53,7 +53,7 @@ worker 与手动维护（`compact_range` / `drop_range` / `drop_prefix` / `backu
 | L2 | `buf-pool` | `ebony/src/io/buf_pool.rs` | 对齐缓冲池的分桶空闲表 |
 | L2 | `db-compact-mu` | `ebony/src/db.rs` | compaction 串行化（DD-127）：后台 worker 一整轮与手动维护操作互斥。与 `bg-state`、`buf-pool` 同层但**互不嵌套** |
 | L2 | `bg-state` | `ebony/src/db.rs` | 后台 worker 的标志位 + 条件等待（DD-127）。只在等待/唤醒的瞬间持有，**不持它做 IO、不持它取 `db-compact-mu`** |
-| L3 | `db-core` | `ebony/src/db.rs` | `DB` 的 `RwLock<Core>`（写锁串行、读锁共享） |
+| L3 | `db-core` | `ebony/src/db.rs` | `DB` 的 `CoreLock<Core>`（P1-1b 大读者读写锁：读锁共享、写锁串行） |
 | L4 | `table-cache` | `ebony/src/lsm/cache.rs` | `TableCache` 的句柄 LRU（内部 `Mutex`） |
 | L5 | `block-cache` | `ebony/src/lsm/cache.rs` | `BlockCache` 的分片 LRU |
 | L6 | `vlog-read` | `ebony/src/vlog/reader.rs` | vLog 段句柄缓存与读计数 |
@@ -63,12 +63,29 @@ worker 与手动维护（`compact_range` / `drop_range` / `drop_prefix` / `backu
 | L9 | `watch` | `ebony/src/watch.rs` | 订阅注册表 L9a（`Registry::lock`）与每订阅队列 L9b（`Inner::push`）：写路径持 `db-core` 时只做非阻塞入队。**固定先 L9a 后 L9b** —— `subscribe` / `publish` / `Subscription::drop` 都是"先拿注册表再拿队列"，反过来（drop 先 `close()` 再摘注册表）会与它们形成 ABBA |
 | L10 | `test-sink` | `*/mod tests` 内的计数器 | 测试专用，不参与生产路径 |
 | L11 | `wal-sync-mu` | `ebony/src/commit.rs` | 组提交 leader 门（DD-132）：同一时刻只有一个写者做 WAL fsync；轮转 / checkpoint / 关闭经它排空（`draining`）。**fsync 本身不持它** —— leader 置标志后放锁刷盘，再回来收尾 |
-| L12 | `wal-sync-mark` | `ebony/src/commit.rs` | 最新 WAL 同步标记（`seqno` / `offset` / 日志号 / 文件句柄）。追加路径在 `db-write-mu` 内登记一次（短临界区），leader 在 L11 临界区内快照它 |
+| L12 | `wal-sync-mark` | `ebony/src/commit.rs` | 最新 WAL 同步标记（`seqno` / `offset` / 日志号 / 文件句柄 / vLog 同步目标）。追加路径在 `db-write-mu` 内登记一次（短临界区），leader 在 L11 临界区内快照它 |
+| L13 | `core-wait` | `ebony/src/core_lock.rs` | `CoreLock` 的读者回退等待 / 写者进出互斥与条件变量（P1-1b）。只在读者回退等待与写者进出时短持，**不包业务临界区**，也不在持它时取其它锁 |
+| L14 | `mem-shard` | `ebony/src/db.rs` | P2 多分片 memtable 的每分片写锁（`Mutex<()>`）：同 key 顺序与跨分片并发写入的边界。只在 `db-core` 读守卫（快路径）或写锁（慢路径独占，不取它）内获取 |
+| L15 | `vlog-writer` | `ebony/src/vlog/writer.rs` | P2 多活跃段的**每分片**自旋锁（`SpinMutex<Option<Active>>`，按 key 哈希条带）：快路径只锁自己命中的分片做偏移预留（`reserved` 唯一推进），随后**锁外**直接 pwrite 本条字节到该分片段文件，无 leader/follower 等待；慢路径持 `db-core` 写守卫经 `get_mut()` 独占访问，不实际取锁。**全局 `VlogWriter` 锁已移除** |
+| L16 | `vlog-stats` | `ebony/src/db.rs` | P2 把 `VlogStats` 从 `Core` 写锁里拆出的计量结构；P2-3 起为 `ShardedVlogStats`（16 个分片各带一把 `SpinMutex<VlogStats>`，按线程条带取片）：垃圾/总量计量。每次只锁一个分片且**不嵌套其它锁**（快路径在 L14/L15/L17 之外单独调用；慢路径持 `db-core` 写锁时也只短暂取对应分片）。旧全局 `Mutex<VlogStats>` 已删除 |
+| L17 | `wal-writer` | `ebony/src/db.rs` | P2 把 `WalWriter` 从 `Core` 写锁里拆出的独立 `Mutex`：WAL 追加/轮转检查/页缓存 flush 都在它内完成。快路径**先**单独持 L17 追加 WAL（不出现在 L14/L15 临界区内，避免锁雪崩），释放后再进入 L14 → L15 → L16；分配 seqno 与登记 L12 `wal-sync-mark` 均在它内完成（跨函数固定顺序 L17 → L12） |
+| L18 | `vlog-sleep` | 预留（当前未使用） | 已随「快路径 vLog 改为分片锁内预留 + 锁外直接 pwrite」删除组写等待与兜底睡眠锁；编号保留不复用，避免旧引用歧义 |
 
 嵌套关系（低 → 高）：`db-write-mu` → `db-core` → `table-cache` → `block-cache`；
 `db-core` → `vlog-read`；`db-core` → `rate-limit`；`db-core` → `watch`
 （订阅投递只做非阻塞入队；注册表与队列同级，且不反向获取 `db-core`）；
 `db-write-mu` → `wal-sync-mu` → `wal-sync-mark`（组提交，DD-132）。
+P2 快路径（`write_memtables > 1` 的单条写）在 `db-core` **读守卫**内按下列顺序短暂取锁，
+各锁互不嵌套：先 `vlog-writer`（L15，只锁命中的条带做偏移预留，pwrite 在锁外）、再
+`wal-writer`（L17，在其内分配 seqno、追加 WAL 并登记 L12 `wal-sync-mark`，跨函数固定
+顺序 L17 → L12）；随后在**锁外**对 `mem-shard` 做只读乐观检索，再取 `mem-shard`（L14）
+做位置校验与挂链（校验失败在同锁内回退完整搜索插入）；vLog 分片统计（L16）与容量提示
+均在上述锁释放后单独取/**免锁**完成。
+慢路径持 `db-core` 写锁独占（与快路径读守卫天然互斥，不需要暂停协议），
+同样只短暂取 L15 / L17、并通过 L16 的分片短暂计量（不嵌套）。
+vLog 快路径不再有组写 leader/follower 等待与条件变量（L18 `vlog-sleep` 已删除）。
+vLog fsync 与 WAL fsync 都在释放
+`db-core` 之后交给组提交。
 跨函数的固定顺序是 `db-write-mu` → `db-compact-mu` → `db-core`：手动维护先取
 写者锁、再取 compaction 锁、最后短持 `db-core`；后台 worker 只走后两段（它从不取
 `db-write-mu`），因此写者持 `db-write-mu` 等 worker 不会形成环。
@@ -92,8 +109,11 @@ worker 与手动维护（`compact_range` / `drop_range` / `drop_prefix` / `backu
   `db-core` **都释放之后**执行（`DB::write_staged_mode` 的第 3 步），追加路径只
   做页缓存 flush + 登记标记；leader 的 fsync 同样在 `wal-sync-mu` 之外。
   例外只有两处，且都在写路径之外的维护动作里：轮转 / checkpoint / 关闭持
-  `db-core` 时取 `wal-sync-mu` 做排空（L3 → L11），以及 vLog 段的 fsync
-  （保持就地执行，不参与组提交）。
+  `db-core` 时取 `wal-sync-mu` 做排空（L3 → L11），以及 `Inline`（直接调
+  `Core::write` 的测试 / 维护路径）与内存模式下的 vLog 段 fsync。`DB` 门面的
+  同步写（`Deferred` / `Async`）的 vLog fsync 已移出 `db-core`（P1-3），与 WAL
+  同走锁外组提交：leader 先刷 vLog，再刷 WAL，中间触发
+  `AfterVlogSyncBeforeWalSync` 崩溃点。
 
 ## 变更纪律
 

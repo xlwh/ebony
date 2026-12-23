@@ -29,6 +29,9 @@ THREADS=${THREADS:-1}
 TASKSET_CPU=${TASKSET_CPU:-}
 # 重复次数：同一 workload 跑 k 次取中位数，并报 CV（要求 <5%）。
 REPEAT=${REPEAT:-1}
+# 并发写分片数（P2，仅 ebony 侧有）：2 的幂且 ≤16，默认 1 = 关闭快路径。
+# 仅在 THREADS>1 且写负载时体现差异，需在报告里注明该口径。
+WRITE_MEMTABLES=${WRITE_MEMTABLES:-1}
 
 # ---- 配平参数（两侧同一个数）----
 MIN_BLOB=512
@@ -71,7 +74,7 @@ VDELTA=${VDELTA:-0}
 VDELTA_MIN_LEN=${VDELTA_MIN_LEN:-256}
 
 EBN_COMMON=(--num "$NUM" --value_size "$VSIZE" --inline_max "$MIN_BLOB"
-  --threads "$THREADS"
+  --threads "$THREADS" --write_memtables "$WRITE_MEMTABLES"
   --block_size "$BLOCK" --target_file_size "$TARGET_FILE" --write_buffer "$WRITE_BUF"
   --bloom_bits "$BLOOM" --vlog_segment "$BLOB_FILE" --gc_threshold 0.2
   --compression "$COMP" --value_pattern "$VPAT"
@@ -105,7 +108,7 @@ fi
   echo "nproc=$(nproc)"
   echo "loadavg=$(cat /proc/loadavg)"
   echo "num=$NUM vsize=$VSIZE reads=$READS seek=$SEEK seek_reads=$SEEK_READS"
-  echo "taskset_cpu=${TASKSET_CPU:-none} repeat=$REPEAT threads=$THREADS"
+  echo "taskset_cpu=${TASKSET_CPU:-none} repeat=$REPEAT threads=$THREADS write_memtables=$WRITE_MEMTABLES（仅 ebony 侧）"
   echo "value_pattern=$VPAT（rocksdb 侧为 db_bench 内置生成器，两者可压缩性一致）"
   # 口径自证：dbcmp 启动时会打印该口径下值的实测 zstd -1 压缩比，落进 env.txt，
   # 免得以后又出现"两侧数据不同却直接比压缩口径指标"。
@@ -209,7 +212,7 @@ measure() {
   rm -f "$opsf" "$p50f" "$p99f" "$wf" "$dbf"
 }
 
-echo "=== 配置：num=$NUM value=$VSIZE reads=$READS seek=$SEEK seek_reads=$SEEK_READS threads=$THREADS repeat=$REPEAT taskset=${TASKSET_CPU:-none} drop_cache=${DROP_CACHE:-1} value_pattern=$VPAT comp=ebony:$COMP/rocks:$RCOMP vlog_comp=ebony:$VCOMP@L$VCOMP_LEVEL vlog_dedup=$VDEDUP vlog_cdc=$VCDC vlog_cold=$VCOLD/$VCDC_COLD_ONLY/$VCDC_COMPRESS vlog_delta=$VDELTA ==="
+echo "=== 配置：num=$NUM value=$VSIZE reads=$READS seek=$SEEK seek_reads=$SEEK_READS threads=$THREADS write_memtables=$WRITE_MEMTABLES repeat=$REPEAT taskset=${TASKSET_CPU:-none} drop_cache=${DROP_CACHE:-1} value_pattern=$VPAT comp=ebony:$COMP/rocks:$RCOMP vlog_comp=ebony:$VCOMP@L$VCOMP_LEVEL vlog_dedup=$VDEDUP vlog_cdc=$VCDC vlog_cold=$VCOLD/$VCDC_COLD_ONLY/$VCDC_COMPRESS vlog_delta=$VDELTA ==="
 echo "=== 配平：min_blob=$MIN_BLOB blob_file=$BLOB_FILE block=$BLOCK target=$TARGET_FILE wbuf=$WRITE_BUF bloom=$BLOOM 压缩=ebony:$COMP/rocks:$RCOMP sync=off vlog_comp=ebony:$VCOMP@L$VCOMP_LEVEL ==="
 echo "=== 环境：$(cat /proc/loadavg) ==="
 

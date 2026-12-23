@@ -13,10 +13,105 @@
 
 use super::{wal_file_name, WalError, WAL_FILE_BYTES, WAL_FILE_BYTES_MIN};
 use crate::io::{IoBackend, OpenOpts, SyncKind, UnifiedFile};
+use crate::types::coding::{crc32c, put_u16, put_u32};
+use crate::types::value_ref::ValueRef;
 use crate::types::wal_record::WAL_BLOCK_SIZE;
-use crate::types::wal_record::{append_phys_record, plan_fragments, PlanPiece, WriteBatch};
+use crate::types::wal_record::{
+    append_phys_record, plan_fragments, PlanPiece, RecordType, WriteBatch, OP_DELETE, OP_PUT,
+    WAL_PHYS_HEADER_SIZE,
+};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// 快路径单条 WAL 记录（借用形态，不分配 key/value 副本）。
+pub enum SingleOp<'a> {
+    /// value 在 vLog：写 16B 引用。
+    PutRef { key: &'a [u8], value_ref: ValueRef },
+    /// 内联值（含可选 TTL 前缀）。
+    PutInline {
+        key: &'a [u8],
+        value: &'a [u8],
+        expire_ms: Option<u64>,
+    },
+    Delete { key: &'a [u8] },
+}
+
+impl SingleOp<'_> {
+    #[inline]
+    fn key(&self) -> &[u8] {
+        match self {
+            SingleOp::PutRef { key, .. }
+            | SingleOp::PutInline { key, .. }
+            | SingleOp::Delete { key } => key,
+        }
+    }
+
+    #[inline]
+    fn entry_len(&self) -> usize {
+        match self {
+            SingleOp::PutRef { key, .. } => 1 + 2 + 4 + key.len() + 16,
+            SingleOp::PutInline { key, value, .. } => {
+                1 + 2 + 4 + key.len() + 16 + value.len() + if self.has_expire() { 8 } else { 0 }
+            }
+            SingleOp::Delete { key } => 1 + 2 + key.len(),
+        }
+    }
+
+    #[inline]
+    fn has_expire(&self) -> bool {
+        matches!(
+            self,
+            SingleOp::PutInline {
+                expire_ms: Some(_),
+                ..
+            }
+        )
+    }
+
+    fn encode_entry(&self, out: &mut Vec<u8>) {
+        let key = self.key();
+        match self {
+            SingleOp::PutRef { value_ref, .. } => {
+                out.push(OP_PUT);
+                out.extend_from_slice(&(key.len() as u16).to_le_bytes());
+                out.extend_from_slice(&value_ref.len().to_le_bytes());
+                out.extend_from_slice(key);
+                out.extend_from_slice(&value_ref.encode());
+            }
+            SingleOp::PutInline {
+                value, expire_ms, ..
+            } => {
+                let r = match expire_ms {
+                    Some(ms) => {
+                        let mut v = Vec::with_capacity(8 + value.len());
+                        v.extend_from_slice(&ms.to_le_bytes());
+                        v.extend_from_slice(value);
+                        let r = ValueRef::expire_inline(v.len() as u32);
+                        out.push(OP_PUT);
+                        out.extend_from_slice(&(key.len() as u16).to_le_bytes());
+                        out.extend_from_slice(&r.len().to_le_bytes());
+                        out.extend_from_slice(key);
+                        out.extend_from_slice(&r.encode());
+                        out.extend_from_slice(&v);
+                        return;
+                    }
+                    None => ValueRef::inline(value.len() as u32),
+                };
+                out.push(OP_PUT);
+                out.extend_from_slice(&(key.len() as u16).to_le_bytes());
+                out.extend_from_slice(&r.len().to_le_bytes());
+                out.extend_from_slice(key);
+                out.extend_from_slice(&r.encode());
+                out.extend_from_slice(value);
+            }
+            SingleOp::Delete { .. } => {
+                out.push(OP_DELETE);
+                out.extend_from_slice(&(key.len() as u16).to_le_bytes());
+                out.extend_from_slice(key);
+            }
+        }
+    }
+}
 
 /// WAL 写入器。
 pub struct WalWriter {
@@ -228,6 +323,82 @@ impl WalWriter {
             self.flush_buf()?;
         }
         Ok(batch.seq)
+    }
+
+    /// 追加单条记录（快路径专用，Pn=1）。
+    ///
+    /// 与 [`Self::add_batch`] 产出**逐字节相同**的 WAL 逻辑记录（seq + count=1 +
+    /// 一条 entry），但借用 key/value、直接编码进 `self.buf`，不做 `WalOp`/`Vec`
+    /// 分配；仅当记录跨 32KB block 边界时回退到复用 `payload` 的切分路径。
+    pub fn add_single(&mut self, seq: u64, op: SingleOp<'_>) -> Result<u64, WalError> {
+        let key = op.key();
+        assert!(
+            key.len() <= u16::MAX as usize,
+            "WAL key 超长: {} > 65535",
+            key.len()
+        );
+        let payload_len = 12 + op.entry_len();
+        if payload_len as u64 > self.limit {
+            return Err(WalError::BatchTooLarge {
+                size: payload_len as u64,
+                limit: self.limit,
+            });
+        }
+        if self.offset + payload_len as u64 > self.limit {
+            return Err(WalError::TooLarge {
+                size: self.offset + payload_len as u64,
+                limit: self.limit,
+            });
+        }
+        let block_off = (self.offset % WAL_BLOCK_SIZE as u64) as usize;
+        let space = WAL_BLOCK_SIZE - block_off;
+        let start = self.buf.len();
+        if space > WAL_PHYS_HEADER_SIZE && WAL_PHYS_HEADER_SIZE + payload_len <= space {
+            // 常见路径：记录完整落在当前 block 内，直接写进缓冲（无中转拷贝）。
+            self.buf.resize(start + WAL_PHYS_HEADER_SIZE, 0);
+            self.buf.extend_from_slice(&seq.to_le_bytes());
+            self.buf.extend_from_slice(&1u32.to_le_bytes());
+            op.encode_entry(&mut self.buf);
+            debug_assert_eq!(self.buf.len(), start + WAL_PHYS_HEADER_SIZE + payload_len);
+            put_u16(&mut self.buf, start + 4, payload_len as u16);
+            self.buf[start + 6] = RecordType::Full.as_u8();
+            let crc = crc32c(&self.buf[start + 4..start + WAL_PHYS_HEADER_SIZE + payload_len]);
+            put_u32(&mut self.buf, start, crc);
+        } else {
+            let mut payload = std::mem::take(&mut self.payload);
+            payload.clear();
+            payload.extend_from_slice(&seq.to_le_bytes());
+            payload.extend_from_slice(&1u32.to_le_bytes());
+            op.encode_entry(&mut payload);
+            debug_assert_eq!(payload.len(), payload_len);
+            let plan = plan_fragments(payload.len(), block_off);
+            let mut cursor = 0usize;
+            for piece in plan {
+                match piece {
+                    PlanPiece::ZeroPad(n) => {
+                        self.buf.resize(self.buf.len() + n, 0);
+                    }
+                    PlanPiece::Record {
+                        rec_type,
+                        payload_len,
+                    } => {
+                        append_phys_record(
+                            &mut self.buf,
+                            rec_type,
+                            &payload[cursor..cursor + payload_len],
+                        );
+                        cursor += payload_len;
+                    }
+                }
+            }
+            debug_assert_eq!(cursor, payload.len(), "切分未覆盖全部 payload");
+            self.payload = payload;
+        }
+        self.offset += (self.buf.len() - start) as u64;
+        if self.buf.len() >= WAL_BUF_FLUSH_BYTES {
+            self.flush_buf()?;
+        }
+        Ok(seq)
     }
 
     /// 把缓冲的字节一次 pwrite 落盘（**不 fsync**——fsync 只属于 [`Self::sync`]）。

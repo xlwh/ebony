@@ -1,8 +1,12 @@
 # Ebony 多线程 / 多核支持专项（立项方案）
 
-> 状态：P0 完成、P1-1 首轮完成（2026-12-23）。目标：把 ebony 从"读可并发、写单写者、
-> 后台单 worker"推进到"多写者可扩展、后台可并行、读扩展性可量化"，并与
-> RocksDB 在 `--threads=1/4/8/16` 同口径下对比。
+> 状态：P0/P1/P2 全部完成并验收（2026-12-23）：`write_memtables=4/8` 下写吞吐
+> T4 ≥2×T1、T8 ≥3×T1 达成，对 RocksDB 同线程归一化比值 ≥0.8 达成，
+> `write_memtables=1` 无回退；全量门禁（`cargo test -p ebony --features fault-inject`
+> 与 clippy）通过。实测数据与口径见 `docs/bench/2026-12-23-multithread-baseline.md` §6/§7。
+> 目标：把 ebony 从"读可并发、写单写者、后台单 worker"推进到
+> "多写者可扩展、后台可并行、读扩展性可量化"，并与 RocksDB 在
+> `--threads=1/4/8/16` 同口径下对比。
 
 ## 1. 背景：当前并发现状与差距
 
@@ -85,8 +89,34 @@
   `seqno <= read_seq` 版本；单 active（默认）时路径与现状一致。
 - flush：每个 memtable 独立冻结/落 SST；`imm` 队列与 WAL 轮转水位改为"所有覆盖该
   WAL 的 memtable 均已 flush 才能删旧 WAL"。
-- 选项建议：`write_memtables`（默认 1，可设 2/4）+ `background_flush` 默认策略复评；
-  同步写组提交扩展到 vLog（先确保 vLog durable 再让 WAL durable）。
+- 选项建议：`write_memtables`（默认 1，可设 2/4/8，2 的幂且 ≤16）+ `background_flush`
+  默认策略复评；同步写组提交扩展到 vLog（先确保 vLog durable 再让 WAL durable）。
+
+**P2 落地简化（与上表设计的差异）**：
+- **互斥方式**：`core` 锁改为自定义 big-reader 读写锁 `CoreLock`（`ebony/src/core_lock.rs`）；
+  快路径持 `core` **读守卫** + 分片锁，慢路径（`&mut Core`）持 `core` **写守卫**，
+  两者天然互斥，因此**取消**了原设计的 `fast_paused` 暂停协议。
+- **快路径范围**：仅 `write_memtables > 1` 启用，且只覆盖单条 `put` / `put_with_ttl` /
+  `delete`；`write_memtables == 1` 时 `fast_write = false`，全部走原 `write_staged`
+  （零额外开销、语义不变）。`write` / `write_batch` / `write_async` / `expire_at` 仍走慢路径。
+- **分片锁与 WAL/vLog**：快路径在分片锁内完成「seqno 原子分配 → vLog 原地追加+flush →
+  WAL 追加 → memtable 插入」；不同分片并行，同 key 由分片锁串行。vLog/WAL 写入仍各由
+  短锁（L15/L17）保护；`sync_writes=true` 的 fsync 在锁外走组提交（vLog 先于 WAL）。
+- **内存预算**：`write_buffer_bytes` 是**全部分片合计**预算；任一检查（预算到、imm 队列满、
+  停顿水位非 None、WAL 逼近上限、vLog 不能原地追加、存在变更订阅者）不满足即回退慢路径。
+- **订阅语义**：`DB::subscribe` / `watch` / `subscribe_prefix` 持 `core` 写守卫注册订阅；
+  存在订阅者时快路径回退慢路径，由写锁串行化 `publish`，保证事件按 seqno 有序投递
+  （快路径不投递事件）。
+- **读路径**：活跃分片按 key 哈希只查对应分片；imm 队列里的冻结 memtable 与 SST 全查，
+  合并取 `seqno <= read_seq` 的最高版本；`scan` 对所有分片 + imm + SST 做 k 路归并。
+- **校验**：`Options::write_memtables` 仅允许 2 的幂且 `<= 16`（默认 1）；已同步
+  `options::validate`、`OptionsBuilder`、C ABI（`EBONY_OPT_WRITE_MEMTABLES = 44`）、
+  `dbcmp --write_memtables`、`run_compare.sh WRITE_MEMTABLES`。
+- **快路径辅助优化（保留）**：写入侧 vLog 按线程条带分片（`VlogStats` 16 分片
+  `ShardedVlogStats` + 线程局部编码缓冲）、`fast_now_ms` 每 16 次采样、`note_written`
+  两处 `max_seqno` CAS 改 Relaxed、`refresh_size_hint` 步长 8 KB、单条写 `SingleOp`
+  移出 WAL 临界区；memtable 乐观插入 `search_insert_pos`/`insert_encoded_at` 与
+  `prefetch_node`/`prefetch_lower` 并发预取，缩短分片写锁内的检索临界区。
 
 ## 4. 分阶段路线图与验收门
 
@@ -139,9 +169,18 @@
 - [x] P0-2 `run_compare.sh THREADS` 透传 + env 留痕
 - [x] P0-3 远端 `threads=1/4/8/16` 基线落档（`docs/bench/2026-12-23-multithread-baseline.md`）
 - [x] P1-1 读热点排查与优化（TableCache 分片实验无收益已回退；读热点计数器按线程分片落地，readmissing 8/16 线程 +24%/+17%，见基线文档 §5）
-- [ ] P1-1b `RwLock<Core>` 读锁争用专项（每 op 仅剩的共享原子）：设计评估 epoch 快照/无锁读版本句柄，消除读路径全局锁字 RMW；vLog reader fd 缓存锁复测
-- [ ] P1-2 `background_flush` 默认策略复评；压缩口径 `compaction_threads` 复测
-- [ ] P1-3 vLog fsync 外移 + 组提交扩展
-- [ ] P2-1 设计评审：多 active memtable + 分片写锁 + WAL 恢复细节
-- [ ] P2-2 实现与测试矩阵
-- [ ] P2-3 远端对比验收与文档
+- [x] P1-1b `RwLock<Core>` 读锁争用专项：以自定义 big-reader `CoreLock`（`ebony/src/core_lock.rs`）
+  替换 `RwLock<Core>`，每 op 读锁降为无写者时单次共享计数读；vLog reader fd 缓存锁复测并入文档
+- [x] P1-2 `background_flush` 默认策略复评；压缩口径 `compaction_threads` 复测
+  （wm=4 下 `background_flush=1` 吞吐 +4~7% 但 wm=1 尾延迟 P99 恶化约 18~33%，保持默认
+  `false`；`compaction_threads=4` 在压缩口径 T1/T8 均略慢 6~10%，保持默认 1；
+  见基线文档 §7）
+- [x] P1-3 vLog fsync 外移 + 组提交扩展（`VlogSyncTarget` 接入组提交，vLog 先于 WAL durable；
+  快/慢路径锁内都不再 fsync）
+- [x] P2-1 设计评审：多 active memtable + 分片写锁 + WAL 恢复细节（落地简化见 §3 末尾）
+- [x] P2-2 实现与测试矩阵（`write_memtables` 选项/接口同步；`tests/concurrency.rs` 新增
+  `write_memtables=4/8` 并发模型、快照隔离、vLog 大值、watcher 有序、`sync_writes` 崩溃恢复、
+  同 key 并发重开一致性 6 个用例）
+- [x] P2-3 远端对比验收与文档（wm=4：fillrandom T4 2.36×、T8 3.17×；wm=8：T4 2.25×、
+  T8 3.04×；对 RocksDB 同线程归一化比值 fillrandom 1.60~2.65×；`write_memtables=1`
+  无回退；读扩展 wm=1 readrandom T8 3.32×；锁序/基线文档已回填，见基线文档 §6）

@@ -206,7 +206,11 @@ impl StallController {
         } else {
             prev
         };
-        self.last_level.store(next.as_u8(), Ordering::Release);
+        // 只在等级变化时写共享原子：每次写都 store 会让多线程在同一个
+        // cacheline 上反复独占失效（快路径每次写都会 evaluate 一次）。
+        if next != prev {
+            self.last_level.store(next.as_u8(), Ordering::Release);
+        }
         next
     }
 

@@ -397,16 +397,18 @@ pub fn append_entry(out: &mut Vec<u8>, key: &[u8], value: &[u8], meta: u8) -> us
     );
     let total = encoded_len(key.len(), value.len());
     let start = out.len();
+    // 先只扩头，再追加 key/value，最后仅补 pad：避免先把整个值区清零再覆写
+    // （4KB 值会多一次整段写）。
+    out.resize(start + VLOG_HEADER_SIZE, 0);
+    out.extend_from_slice(key);
+    out.extend_from_slice(value);
+    // 仅 pad 区域由 resize 置 0；CRC 覆盖它，所以必须恒为 0x00（否则同一逻辑 entry
+    // 会有多种合法编码）。
     out.resize(start + total, 0);
 
     put_u16(out, start + 5, key.len() as u16);
     put_u32(out, start + 7, value.len() as u32);
     out[start + 4] = meta;
-    out[start + VLOG_HEADER_SIZE..start + VLOG_HEADER_SIZE + key.len()].copy_from_slice(key);
-    let vstart = start + VLOG_HEADER_SIZE + key.len();
-    out[vstart..vstart + value.len()].copy_from_slice(value);
-    // pad 区域已由 resize 置 0；CRC 覆盖它，所以必须恒为 0x00（否则同一逻辑 entry
-    // 会有多种合法编码）。
     let body_len = total - 4;
     let crc = crc32c(&out[start + 4..start + 4 + body_len]);
     put_u32(out, start, crc);

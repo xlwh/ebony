@@ -12,7 +12,7 @@ pub mod reader;
 pub mod writer;
 
 pub use reader::{replay, ReplayResult, WalReader};
-pub use writer::WalWriter;
+pub use writer::{SingleOp, WalWriter};
 
 use crate::io::IoError;
 use crate::types::DecodeError;

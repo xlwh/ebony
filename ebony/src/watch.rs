@@ -22,7 +22,7 @@
 //! 或重入都会把写路径拖死 —— 那正是"故障放大器"。
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -108,6 +108,9 @@ type SubFilter = (bool, Option<Vec<u8>>);
 #[derive(Clone, Default)]
 pub(crate) struct Registry {
     subs: Arc<Mutex<Vec<Arc<Inner>>>>,
+    /// 订阅者数量（无锁快查，P2 快路径每次写入都会读它）：`subscribe` 加 1，
+    /// `Subscription::drop` 摘除成功后减 1。
+    count: Arc<AtomicUsize>,
 }
 
 impl Registry {
@@ -132,9 +135,11 @@ impl Registry {
         });
         // LOCK-ORDER: L9a registry
         self.lock().push(Arc::clone(&inner));
+        self.count.fetch_add(1, Ordering::Release);
         Subscription {
             inner,
             registry: Arc::clone(&self.subs),
+            count: Arc::clone(&self.count),
         }
     }
 
@@ -167,6 +172,14 @@ impl Registry {
             };
             s.push(batch);
         }
+    }
+
+    /// 是否至少有一个订阅者（P2 快路径用）：无订阅时走快路径，有订阅则回退
+    /// 慢路径（由写锁串行化并同步 `publish`，保证投递顺序与 seqno 一致）。
+    ///
+    /// 走无锁计数，避免每次写入都抢 `L9a registry` 锁。
+    pub(crate) fn has_subscribers(&self) -> bool {
+        self.count.load(Ordering::Acquire) > 0
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Arc<Inner>>> {
@@ -217,6 +230,7 @@ fn build_batch(
 pub struct Subscription {
     inner: Arc<Inner>,
     registry: Arc<Mutex<Vec<Arc<Inner>>>>,
+    count: Arc<AtomicUsize>,
 }
 
 impl std::fmt::Debug for Subscription {
@@ -314,7 +328,11 @@ impl Drop for Subscription {
         {
             // LOCK-ORDER: L9a registry
             let mut subs = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+            let before = subs.len();
             subs.retain(|s| !Arc::ptr_eq(s, &self.inner));
+            if subs.len() < before {
+                self.count.fetch_sub(1, Ordering::Release);
+            }
         }
         // 即便已经不在表里也要关：唤醒可能正阻塞在 `recv_timeout` 的消费者。
         self.close();

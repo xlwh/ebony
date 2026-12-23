@@ -31,7 +31,7 @@
 use crate::db::Error;
 use crate::io::{IoError, SyncKind, UnifiedFile};
 use crate::lsm::wal::WalError;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -48,6 +48,22 @@ pub(crate) struct SyncTarget {
     #[allow(dead_code)]
     pub log_number: u64,
     pub file: Option<Arc<dyn UnifiedFile>>,
+    /// 该批引用的 vLog 同步目标（P1-3）：leader 必须先把它 fsync 完，再 fsync WAL，
+    /// 保证 WAL 里的 ref 不会指向未落盘的 vLog。
+    pub vlog: Option<VlogSyncTarget>,
+}
+
+/// vLog 段的"已刷到这里"标记（P1-3）。
+///
+/// `token` 是全局递增的批量号（[`CommitState::next_vlog_token`]），leader 刷完后
+/// 推进 `vlog_durable`；`seg_id`/`offset` 用于回填 `VlogWriter.committed`。
+#[derive(Clone)]
+pub(crate) struct VlogSyncTarget {
+    #[allow(dead_code)]
+    pub token: u64,
+    pub seg_id: u32,
+    pub offset: u64,
+    pub file: Arc<dyn UnifiedFile>,
 }
 
 struct Gate {
@@ -65,6 +81,13 @@ struct Gate {
 /// 因此句柄可以比 `DB` 活得久（关闭后等待得到 `CLOSED` 而不是悬垂）。
 pub struct CommitState {
     durable: AtomicU64,
+    /// 已 fsync 的最大 vLog 批量号（P1-3）。
+    vlog_durable: AtomicU64,
+    /// vLog 批量号分配器（单调递增）。
+    vlog_seq: AtomicU64,
+    /// 最近一次完成的 vLog fsync 的 `(seg_id, offset)`（供写线程懒回填 committed）。
+    vlog_synced_seg: AtomicU32,
+    vlog_synced_off: AtomicU64,
     group_commit: bool,
     in_memory: bool,
     /// LOCK-ORDER: L12 wal-sync-mark
@@ -111,6 +134,10 @@ impl CommitState {
     ) -> Self {
         CommitState {
             durable: AtomicU64::new(durable_seqno),
+            vlog_durable: AtomicU64::new(0),
+            vlog_seq: AtomicU64::new(0),
+            vlog_synced_seg: AtomicU32::new(u32::MAX),
+            vlog_synced_off: AtomicU64::new(0),
             group_commit,
             in_memory,
             mark: Mutex::new(mark),
@@ -129,11 +156,32 @@ impl CommitState {
         self.durable.load(Ordering::Acquire)
     }
 
+    /// 分配一个 vLog 同步批量号（写了 vLog 的批次在登记目标前调用）。
+    pub(crate) fn next_vlog_token(&self) -> u64 {
+        self.vlog_seq.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// 最近一次完成的 vLog fsync 覆盖到的 `(seg_id, offset)`。
+    pub(crate) fn vlog_synced(&self) -> (u32, u64) {
+        (
+            self.vlog_synced_seg.load(Ordering::Acquire),
+            self.vlog_synced_off.load(Ordering::Acquire),
+        )
+    }
+
     /// 记录"已追加到 WAL 的边界"（写路径在 `db-core` 写锁内调用）。
     ///
     /// 内存模式没有 WAL：追加即持久，直接把水位推到 `note.seqno`。
+    /// 不带 vLog 目标的批次继承旧标记里的 vLog 目标，避免组提交漏刷前一批的 vLog。
     pub(crate) fn note_appended(&self, note: &SyncTarget) {
-        *lock_mark(&self.mark) = note.clone();
+        {
+            let mut m = lock_mark(&self.mark);
+            let old_vlog = m.vlog.clone();
+            *m = note.clone();
+            if m.vlog.is_none() {
+                m.vlog = old_vlog;
+            }
+        }
         if self.in_memory {
             self.durable.fetch_max(note.seqno, Ordering::AcqRel);
         }
@@ -185,6 +233,18 @@ impl CommitState {
     /// `group_commit=true`（默认）时用**最新**追加标记去 fsync（合并同组写者），
     /// 否则只刷本次的 `target`（对照口径）。
     pub(crate) fn commit(&self, target: &SyncTarget) -> Result<(), Error> {
+        self.commit_with(target, &|| Ok(()))
+    }
+
+    /// 同 [`Self::commit`]，但在"vLog 已 durable、WAL 尚未 fsync"之间执行
+    /// `after_vlog`（P1-3：`DB::drive_sync` 用它触发 `AfterVlogSyncBeforeWalSync`
+    /// 崩溃点）。`after_vlog` 返回错误时只释放 leader、不写 `gate.error`
+    /// （故障注入模拟进程崩溃，不是真实 IO 失败）。
+    pub(crate) fn commit_with(
+        &self,
+        target: &SyncTarget,
+        after_vlog: &dyn Fn() -> Result<(), Error>,
+    ) -> Result<(), Error> {
         if self.in_memory {
             return Ok(());
         }
@@ -216,7 +276,18 @@ impl CommitState {
                     target.clone()
                 }
             };
-            // 阶段 2（**不持任何锁**）：fsync。这是组提交的全部收益来源。
+            // 阶段 2a（不持锁）：先刷 vLog（P1-3）。失败按 IO 错误广播。
+            let vlog_res = self.sync_vlog(&chosen);
+            if let Err(e) = vlog_res {
+                self.finish_leader(&chosen, Err(e))?;
+            }
+            if chosen.vlog.is_some() {
+                if let Err(e) = after_vlog() {
+                    self.abort_leader();
+                    return Err(e);
+                }
+            }
+            // 阶段 2b（**不持任何锁**）：fsync WAL。这是组提交的全部收益来源。
             let res = match &chosen.file {
                 Some(f) => f.fsync(SyncKind::Data),
                 // 内存模式已在前面返回；没有 WAL 文件说明无需 fsync。
@@ -224,6 +295,27 @@ impl CommitState {
             };
             self.finish_leader(&chosen, res)?;
         }
+    }
+
+    /// 若目标带 vLog 且尚未 durable，则 fsync 对应段并推进 vLog 水位。
+    fn sync_vlog(&self, chosen: &SyncTarget) -> Result<(), IoError> {
+        let Some(v) = &chosen.vlog else {
+            return Ok(());
+        };
+        if v.token > self.vlog_durable.load(Ordering::Acquire) {
+            v.file.fsync(SyncKind::Data)?;
+            self.vlog_durable.fetch_max(v.token, Ordering::AcqRel);
+            self.vlog_synced_seg.store(v.seg_id, Ordering::Release);
+            self.vlog_synced_off.store(v.offset, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    /// 释放 leader 但不广播错误（vLog 之后的崩溃点注入走了这条路径）。
+    fn abort_leader(&self) {
+        let mut gate = lock_gate(&self.gate);
+        gate.leader = false;
+        self.cv.notify_all();
     }
 
     /// leader 收尾：清标志、推进水位 / 广播错误并唤醒整组。
@@ -302,6 +394,10 @@ impl CommitState {
                 }
             };
             // 阶段 2（不持锁）：自己当 leader 刷一次（G0 兜底）。
+            // 先 vLog 后 WAL（P1-3）。
+            if let Err(e) = self.sync_vlog(&chosen) {
+                self.finish_leader(&chosen, Err(e))?;
+            }
             let res = match &chosen.file {
                 Some(f) => f.fsync(SyncKind::Data),
                 None => Ok(()),

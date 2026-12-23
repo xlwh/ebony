@@ -19,15 +19,14 @@
 //! v1 用"段级累计 + GC 时逐条探测"（05 篇 §6.2 的按需扫描），P4 再考虑
 //! compaction 顺手维护 per-seg live bitmap。
 
-use std::collections::HashMap;
-
-/// 段级计量。
+/// 段级计量（写作热路径每次写入都要更新，用按 `seg_id` 下标的紧凑数组代替
+/// `HashMap`，省掉每 op 两次 SipHash 查找与表项探测）。
 #[derive(Debug, Clone, Default)]
 pub struct VlogStats {
-    /// seg_id → 已提交字节数。
-    total: HashMap<u32, u64>,
-    /// seg_id → 已确认垃圾字节数。
-    discardable: HashMap<u32, u64>,
+    /// 下标 = `seg_id`；值为 0 表示未登记 / 已 forgotten。
+    total: Vec<u64>,
+    /// 下标 = `seg_id`；值为 0 表示未登记 / 已 forgotten。
+    discardable: Vec<u64>,
 }
 
 impl VlogStats {
@@ -35,13 +34,40 @@ impl VlogStats {
         VlogStats::default()
     }
 
+    #[inline]
+    fn ensure(&mut self, seg_id: u32) {
+        let idx = seg_id as usize;
+        if idx >= self.total.len() {
+            self.total.resize(idx + 1, 0);
+            self.discardable.resize(idx + 1, 0);
+        }
+    }
+
+    /// 单调增长一段的 total（并发快路径用）：只前进不后退，并把 discardable 夹紧。
+    ///
+    /// 多写者并发写入同一活跃段时，加 stats 锁的顺序与预留偏移的顺序可能不一致；
+    /// 直接 `set_total` 会把较大的 total 覆盖成较小的值，进而让 `add_discardable`
+    /// 截断垃圾计量。这里取 max 保证单调。
+    pub(crate) fn grow_total(&mut self, seg_id: u32, total_bytes: u64) {
+        self.ensure(seg_id);
+        let idx = seg_id as usize;
+        let e = &mut self.total[idx];
+        if total_bytes > *e {
+            *e = total_bytes;
+        }
+        let now = *e;
+        let d = &mut self.discardable[idx];
+        *d = (*d).min(now);
+    }
+
     /// 记录/更新某段的总字节（来自 manifest 的 `committed_len`）。
     pub fn set_total(&mut self, seg_id: u32, total: u64) {
-        self.total.insert(seg_id, total);
+        self.ensure(seg_id);
+        let idx = seg_id as usize;
+        self.total[idx] = total;
         // 垃圾数不应超过总数
-        if let Some(d) = self.discardable.get_mut(&seg_id) {
-            *d = (*d).min(total);
-        }
+        let d = &mut self.discardable[idx];
+        *d = (*d).min(total);
     }
 
     /// 上报一段垃圾（覆盖写/删除导致的失效字节）。
@@ -51,10 +77,14 @@ impl VlogStats {
     /// 超过 total，`live_bytes` 被夹成 0、垃圾率算成"整段可回收"，GC 就可能把
     /// 活数据当垃圾清掉。方向永远是"宁少勿多"——少记垃圾只浪费空间。
     pub fn add_discardable(&mut self, seg_id: u32, bytes: u64) {
-        let Some(total) = self.total.get(&seg_id).copied() else {
+        let idx = seg_id as usize;
+        let Some(&total) = self.total.get(idx) else {
             return;
         };
-        let e = self.discardable.entry(seg_id).or_insert(0);
+        if total == 0 {
+            return;
+        }
+        let e = &mut self.discardable[idx];
         *e = (*e).saturating_add(bytes).min(total);
     }
 
@@ -64,30 +94,40 @@ impl VlogStats {
     /// GC 逐条探测后可以拿到精确值，用它校正。
     pub fn set_discardable(&mut self, seg_id: u32, bytes: u64) {
         // 同 `add_discardable`：total 未知时不能写入，否则违反 I4
-        let Some(total) = self.total.get(&seg_id).copied() else {
+        let idx = seg_id as usize;
+        let Some(&total) = self.total.get(idx) else {
             return;
         };
-        self.discardable.insert(seg_id, bytes.min(total));
+        if total == 0 {
+            return;
+        }
+        self.discardable[idx] = bytes.min(total);
     }
 
     /// 整段判死（GC 完成或段文件已被删除）。
     pub fn mark_dead(&mut self, seg_id: u32) {
-        let total = self.total.get(&seg_id).copied().unwrap_or(0);
-        self.discardable.insert(seg_id, total);
+        let idx = seg_id as usize;
+        if idx < self.total.len() {
+            let total = self.total[idx];
+            self.discardable[idx] = total;
+        }
     }
 
     /// 移除段的全部记录（段文件已 unlink）。
     pub fn forget(&mut self, seg_id: u32) {
-        self.total.remove(&seg_id);
-        self.discardable.remove(&seg_id);
+        let idx = seg_id as usize;
+        if idx < self.total.len() {
+            self.total[idx] = 0;
+            self.discardable[idx] = 0;
+        }
     }
 
     pub fn total_bytes(&self, seg_id: u32) -> u64 {
-        self.total.get(&seg_id).copied().unwrap_or(0)
+        self.total.get(seg_id as usize).copied().unwrap_or(0)
     }
 
     pub fn discardable_bytes(&self, seg_id: u32) -> u64 {
-        self.discardable.get(&seg_id).copied().unwrap_or(0)
+        self.discardable.get(seg_id as usize).copied().unwrap_or(0)
     }
 
     pub fn live_bytes(&self, seg_id: u32) -> u64 {
@@ -105,26 +145,23 @@ impl VlogStats {
         }
     }
 
-    /// 全局垃圾字节数。
     /// 所有已登记段的 id（升序）。GC 的探测兜底按它挑最老的段。
     pub fn segment_ids(&self) -> Vec<u32> {
-        let mut v: Vec<u32> = self
-            .total
+        self.total
             .iter()
+            .enumerate()
             .filter(|(_, &t)| t > 0)
-            .map(|(&id, _)| id)
-            .collect();
-        v.sort_unstable();
-        v
+            .map(|(id, _)| id as u32)
+            .collect()
     }
 
     pub fn global_discardable(&self) -> u64 {
-        self.discardable.values().sum()
+        self.discardable.iter().sum()
     }
 
     /// 全局总字节数。
     pub fn global_total(&self) -> u64 {
-        self.total.values().sum()
+        self.total.iter().sum()
     }
 
     pub fn global_live(&self) -> u64 {
@@ -154,18 +191,31 @@ impl VlogStats {
         if self.global_discardable() < min_bytes {
             return None;
         }
-        self.total
-            .keys()
-            .filter(|id| !exclude.contains(id))
-            .filter(|id| self.garbage_ratio(**id) >= threshold_ratio)
-            .max_by(|a, b| {
-                self.garbage_ratio(**a)
-                    .partial_cmp(&self.garbage_ratio(**b))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    // 垃圾率相同则选 seg_id 小的，保证确定性
-                    .then_with(|| b.cmp(a))
-            })
-            .copied()
+        let mut best: Option<(u32, f64)> = None;
+        for (i, &t) in self.total.iter().enumerate() {
+            if t == 0 {
+                continue;
+            }
+            let id = i as u32;
+            if exclude.contains(&id) {
+                continue;
+            }
+            let ratio = self.garbage_ratio(id);
+            if ratio < threshold_ratio {
+                continue;
+            }
+            let better = match best {
+                None => true,
+                Some((bid, br)) => {
+                    // 垃圾率更高优先；相同则选 seg_id 小的，保证确定性
+                    ratio > br || (ratio == br && id < bid)
+                }
+            };
+            if better {
+                best = Some((id, ratio));
+            }
+        }
+        best.map(|(id, _)| id)
     }
 
     /// 从 manifest 的段元数据重建计量。

@@ -20,7 +20,8 @@
 //! `seg_id` 优先从 `free_ids`（已 Dead 的段）复用，其次递增。复用前会把文件
 //! `truncate(0)`，保证不会读到上一轮的残留字节。
 
-use crate::io::{IoBackend, OpenOpts, SyncKind, UnifiedFile};
+use crate::core_lock::SpinMutex;
+use crate::io::{IoBackend, IoError, OpenOpts, SyncKind, UnifiedFile};
 use crate::types::value_ref::ValueRef;
 use crate::types::version_edit::{
     SegmentMeta, SegmentState, VLOG_FORMAT_ENTRY_BLOCK, VLOG_FORMAT_ENTRY_CDC,
@@ -38,6 +39,7 @@ use crate::vlog::segment::segment_file_name;
 use crate::vlog::VlogError;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// 段内保留空间：单条 entry 上限 = `seg_size - 4KB`（01 篇 §5.3）。
@@ -52,15 +54,18 @@ const WRITE_BUF_BYTES: usize = 1 << 20;
 /// 当前活跃段。
 struct Active {
     seg_id: u32,
-    file: Box<dyn UnifiedFile>,
+    /// `Arc` 而不是 `Box`：组提交 leader 在锁外持有段句柄做 fsync（P1-3）。
+    file: Arc<dyn UnifiedFile>,
     /// 已写入偏移。
     reserved: u64,
     /// 已 fsync 偏移。
     committed: u64,
-    /// 已编码、尚未 pwrite 的字节（从 `buf_base` 开始连续）。
+    /// 已编码、尚未 pwrite 的字节（从 `buf_base` 开始连续；仅慢路径使用）。
     buf: Vec<u8>,
-    /// `buf[0]` 在段文件里的偏移。
+    /// `buf[0]` 在段文件里的偏移（缓冲为空时恒等于 `reserved`）。
     buf_base: u64,
+    /// 写入失败的错误（只有首错；写路径据此报错）。
+    write_err: Option<IoError>,
     /// 本段是否出现过压缩条目（决定 `SegmentMeta.vlog_format`）。
     has_compressed: bool,
     /// 本段是否出现过引用条目（决定 `SegmentMeta.vlog_format`）。
@@ -291,12 +296,58 @@ fn hash64(v: &[u8]) -> u64 {
     h
 }
 
+/// 快路径预留结果（[`VlogWriter::queue_plain`] 返回）。
+///
+/// 编码在分片锁外完成后，由调用方按 `offset` 直接 pwrite 本条字节落进段文件；
+/// 偏移已在分片锁内唯一预留，同分片多线程按偏移并发写互不覆盖。
+pub(crate) struct PlainReservation {
+    seg_id: u32,
+    offset: u64,
+    file: Arc<dyn UnifiedFile>,
+    len: u64,
+}
+
+impl PlainReservation {
+    pub(crate) fn seg_id(&self) -> u32 {
+        self.seg_id
+    }
+    pub(crate) fn offset(&self) -> u64 {
+        self.offset
+    }
+    /// 本条 entry 结束偏移（`offset + len`）。
+    pub(crate) fn end(&self) -> u64 {
+        self.offset + self.len
+    }
+    pub(crate) fn len(&self) -> u64 {
+        self.len
+    }
+    pub(crate) fn file(&self) -> Arc<dyn UnifiedFile> {
+        Arc::clone(&self.file)
+    }
+}
+
 /// vLog 写入器。
 pub struct VlogWriter {
     io: Arc<dyn IoBackend>,
     dir: PathBuf,
     seg_size: u64,
-    active: Option<Active>,
+    /// 活跃段列表（P2 多活跃段：按 key 分片条带化；默认长度 1 退化为单活跃段）。
+    ///
+    /// 分片数由上层按 `write_memtables` 通过 [`Self::set_shards`] 设置：单文件
+    /// pwrite 在 tmpfs 上只有 ~4.6GB/s（且同文件写入被 inode 锁串行），多分片
+    /// 各自独立文件，才能让写吞吐随线程数扩展。
+    ///
+    /// 每个分片独立自旋锁（L15）：快路径只锁自己命中的分片做偏移预留（pwrite
+    /// 在锁外），不再需要全局 writer 锁；慢路径持有 core 写守卫（排除了所有
+    /// 快路径读者），用 `get_mut()` 直接独占访问。
+    actives: Vec<SpinMutex<Option<Active>>>,
+    /// 慢路径（`append` / `append_cold` / `append_raw`）当前操作的分片下标。
+    cur_shard: usize,
+    /// 快路径上报的「已满分片」位图（bit i = 分片 i 的活跃段装不下，需要滚段）。
+    ///
+    /// 快路径只读 `&self` 不能滚段，只能置位并回退慢路径；慢路径持有 `&mut self`
+    /// 时调用 [`Self::rotate_full_shards`] 统一封段换段，避免满段让固定分片的线程永久回退。
+    full_shards: AtomicU64,
     next_seg_id: u32,
     /// 可复用的 seg_id（来自已 Dead 的段）。
     free_ids: Vec<u32>,
@@ -348,9 +399,9 @@ pub struct VlogWriter {
     out_refs: BTreeMap<u32, BTreeSet<u32>>,
     /// 自上次持久化以来 out-refs 有变化的段号。
     dirty_refs: BTreeSet<u32>,
-    /// 累计追加次数与字节数（指标用）。
-    appends: u64,
-    bytes_written: u64,
+    /// 累计追加次数与字节数（指标用；快路径无锁原子累加）。
+    appends: AtomicU64,
+    bytes_written: AtomicU64,
     /// 压缩条目的**物理**值区字节数（指标用）。
     compressed_bytes: u64,
     /// 压缩条目的**逻辑**值字节数（指标用，压缩比 = 本项 / `compressed_bytes`）。
@@ -372,10 +423,23 @@ pub struct VlogWriter {
 impl std::fmt::Debug for VlogWriter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VlogWriter")
-            .field("active_seg", &self.active.as_ref().map(|a| a.seg_id))
+            .field(
+                "active_seg",
+                &{
+                    let mut v = Vec::new();
+                    for s in &self.actives {
+                        // LOCK-ORDER: L15 vlog-writer（分片锁）
+                        let g = s.lock();
+                        if let Some(a) = g.as_ref() {
+                            v.push(a.seg_id);
+                        }
+                    }
+                    v
+                },
+            )
             .field("sealed", &self.sealed.len())
             .field("free_ids", &self.free_ids.len())
-            .field("bytes_written", &self.bytes_written)
+            .field("bytes_written", &self.bytes_written.load(Ordering::Relaxed))
             .finish()
     }
 }
@@ -404,6 +468,19 @@ fn seg_format(a: &Active) -> u8 {
     f
 }
 
+/// 活跃段 → 元数据（`SegmentState::Active`）。
+fn active_meta_of(a: &Active) -> SegmentMeta {
+    SegmentMeta {
+        seg_id: a.seg_id,
+        committed_len: a.committed,
+        total_bytes: a.reserved,
+        discardable_bytes: 0,
+        live_bytes: a.reserved,
+        state: SegmentState::Active,
+        vlog_format: seg_format(a),
+    }
+}
+
 impl VlogWriter {
     pub fn create(
         io: Arc<dyn IoBackend>,
@@ -419,7 +496,9 @@ impl VlogWriter {
             io,
             dir: dir.into(),
             seg_size,
-            active: None,
+            actives: vec![SpinMutex::new(None)],
+            cur_shard: 0,
+            full_shards: AtomicU64::new(0),
             next_seg_id,
             free_ids: Vec::new(),
             sealed: Vec::new(),
@@ -446,8 +525,8 @@ impl VlogWriter {
             live_segs: HashSet::new(),
             out_refs: BTreeMap::new(),
             dirty_refs: BTreeSet::new(),
-            appends: 0,
-            bytes_written: 0,
+            appends: AtomicU64::new(0),
+            bytes_written: AtomicU64::new(0),
             compressed_bytes: 0,
             uncompressed_bytes: 0,
             dedup_refs: 0,
@@ -562,16 +641,91 @@ impl VlogWriter {
         self.seg_size
     }
 
+    /// 设置活跃段分片数（P2 多活跃段条带化；必须在第一次追加之前调用）。
+    ///
+    /// `1`（默认）退化为单活跃段，行为与旧版完全一致；`>1` 时每个分片有独立
+    /// 活跃段文件、独立组写进度与 leader，慢路径与快路径都按 key 哈希落到固定分片。
+    pub fn set_shards(&mut self, n: usize) {
+        let n = n.max(1);
+        debug_assert!(
+            self.actives.iter_mut().all(|s| s.get_mut().is_none()),
+            "分片数只能在第一次追加之前设置"
+        );
+        if n != self.actives.len() {
+            self.actives = (0..n).map(|_| SpinMutex::new(None)).collect();
+            self.cur_shard = 0;
+        }
+    }
+
+    /// 活跃段分片数。
+    pub fn shard_count(&self) -> usize {
+        self.actives.len()
+    }
+
+    /// key 落在哪个分片（与 `db` 的 memtable 分片同一映射，慢路径与快路径一致）。
+    fn shard_of(&self, key: &[u8]) -> usize {
+        crate::vlog::shard_of_key(key, self.actives.len())
+    }
+
+    /// 当前分片的活跃段（只读；慢路径专用，调用方已独占访问）。
+    fn cur(&mut self) -> Option<&Active> {
+        let i = self
+            .cur_shard
+            .min(self.actives.len().saturating_sub(1));
+        self.actives.get_mut(i).and_then(|s| s.get_mut().as_ref())
+    }
+
+    /// 当前分片的活跃段（可变；慢路径专用，调用方已独占访问）。
+    fn cur_mut(&mut self) -> Option<&mut Active> {
+        let i = self
+            .cur_shard
+            .min(self.actives.len().saturating_sub(1));
+        self.actives.get_mut(i).and_then(|s| s.get_mut().as_mut())
+    }
+
     pub fn active_seg_id(&self) -> Option<u32> {
-        self.active.as_ref().map(|a| a.seg_id)
+        for s in &self.actives {
+            // LOCK-ORDER: L15 vlog-writer（分片锁）
+            let g = s.lock();
+            if let Some(a) = g.as_ref() {
+                return Some(a.seg_id);
+            }
+        }
+        None
+    }
+
+    /// 全部活跃段的段号（P2 多活跃段：GC 排除活跃段用）。
+    pub fn active_seg_ids(&self) -> Vec<u32> {
+        let mut v = Vec::new();
+        for s in &self.actives {
+            // LOCK-ORDER: L15 vlog-writer（分片锁）
+            let g = s.lock();
+            if let Some(a) = g.as_ref() {
+                v.push(a.seg_id);
+            }
+        }
+        v
+    }
+
+    /// 全部活跃段的元数据（写 manifest 的 `AddSegment` / `UpdateSegment` 用）。
+    pub fn active_metas(&self) -> Vec<SegmentMeta> {
+        let mut v = Vec::new();
+        for s in &self.actives {
+            // LOCK-ORDER: L15 vlog-writer（分片锁）
+            let g = s.lock();
+            if let Some(a) = g.as_ref() {
+                v.push(active_meta_of(a));
+            }
+        }
+        v
     }
 
     pub fn appends(&self) -> u64 {
-        self.appends
+        self.appends.load(Ordering::Relaxed)
     }
 
     pub fn bytes_written(&self) -> u64 {
-        self.bytes_written
+        self.bytes_written.load(Ordering::Relaxed)
     }
 
     /// 归还一个可复用的 seg_id（GC 把段标为 Dead 后调用）。
@@ -781,6 +935,8 @@ impl VlogWriter {
     /// `buf`，由调用方在批次末尾 `flush()` 一次 pwrite 落盘；否则 4KB 值就是
     /// 每条一次 syscall，写吞吐被 pwrite 卡在 ~80K ops/s。
     pub fn append(&mut self, key: &[u8], value: &[u8]) -> Result<ValueRef, VlogError> {
+        self.rotate_full_shards()?;
+        self.cur_shard = self.shard_of(key);
         let dedup = self.dedup.enabled && value.len() >= self.dedup.min_len;
         let cdc = self.cdc.enabled
             && value.len() >= self.cdc.min_len
@@ -830,16 +986,18 @@ impl VlogWriter {
             return Ok(None);
         }
         // 必须能塞进某个活跃段（引用本身不拆 entry）；放不下就先封段滚新段。
-        if self.active.is_none() {
-            self.rotate()?;
+        if self.cur().is_none() {
+            let s = self.cur_shard;
+            self.rotate(s)?;
         }
         let need_rotate = {
-            let a = self.active.as_ref().expect("刚 rotate 过");
+            let a = self.cur().expect("刚 rotate 过");
             a.reserved + need > self.seg_size
         };
         if need_rotate {
             self.seal_active()?;
-            self.rotate()?;
+            let s = self.cur_shard;
+            self.rotate(s)?;
         }
         let mut zone = [0u8; VLOG_REF_ZONE_LEN];
         zone[..4].copy_from_slice(&(value.len() as u32).to_le_bytes());
@@ -957,6 +1115,8 @@ impl VlogWriter {
     ///   只在这里生效，热写路径不付压缩/切块成本；
     /// - 去重仍按整值索引先试引用，保证跨段去重收益不丢。
     pub fn append_cold(&mut self, key: &[u8], value: &[u8]) -> Result<ValueRef, VlogError> {
+        self.rotate_full_shards()?;
+        self.cur_shard = self.shard_of(key);
         let prev_cold = self.cold_ctx;
         let prev_sup = self.suppress_delta;
         self.cold_ctx = true;
@@ -1026,6 +1186,100 @@ impl VlogWriter {
         Ok(None)
     }
 
+    /// 快路径：锁住 key 命中的分片，为本条预留唯一偏移并返回定位写句柄。
+    ///
+    /// 编码（含 CRC）与随后的 pwrite 都在分片锁外完成：锁内只推进 `reserved`
+    /// （偏移唯一预留），各分片独立文件 / 独立锁，互不阻塞；同分片多线程按
+    /// 各自偏移直接 pwrite（不依赖文件偏移，互不覆盖），不再有 leader/follower
+    /// 等待与攒批缓冲的二次拷贝。返回 `None` 表示应回退慢路径（压缩 / 去重 /
+    /// CDC / delta 开启、该分片无活跃段、慢路径攒批缓冲未刷空、或本条会触发滚段）。
+    pub(crate) fn queue_plain(
+        &self,
+        shard: usize,
+        key_len: usize,
+        value_len: usize,
+    ) -> Result<Option<PlainReservation>, VlogError> {
+        if self.compression.enabled
+            || self.dedup.enabled
+            || self.cdc.enabled
+            || self.delta.enabled
+        {
+            return Ok(None);
+        }
+        let idx = shard.min(self.actives.len().saturating_sub(1));
+        let Some(slot) = self.actives.get(idx) else {
+            return Ok(None);
+        };
+        // LOCK-ORDER: L15 vlog-writer（分片锁）
+        let mut g = slot.lock();
+        let Some(a) = g.as_mut() else {
+            return Ok(None);
+        };
+        if let Some(e) = &a.write_err {
+            return Err(VlogError::Io(e.clone()));
+        }
+        // 慢路径攒批缓冲必须已刷空：保证快路径直写与慢路径缓冲在段内按偏移
+        // 连续衔接（缓冲非空时回退慢路径先把它刷掉）。
+        if !a.buf.is_empty() {
+            return Ok(None);
+        }
+        debug_assert_eq!(a.buf_base, a.reserved);
+        let need = encoded_len(key_len, value_len) as u64;
+        if need > self.seg_size - RESERVED_TAIL {
+            return Ok(None);
+        }
+        if a.reserved + need > self.seg_size {
+            // 段满：记位并回退慢路径（慢路径独占时会滚段换新活跃段）。
+            if idx < 64 {
+                self.full_shards.fetch_or(1u64 << idx, Ordering::Relaxed);
+            }
+            return Ok(None);
+        }
+        let offset = a.reserved;
+        let seg_id = a.seg_id;
+        let file = Arc::clone(&a.file);
+        a.reserved += need;
+        // 快路径不经过 `buf`：让 `buf_base` 跟上 `reserved`，慢路径下一次
+        // encode 进 `buf` 时仍从 `buf_base`（== reserved）接续。
+        a.buf_base = a.reserved;
+        self.appends.fetch_add(1, Ordering::Relaxed);
+        self.bytes_written.fetch_add(need, Ordering::Relaxed);
+        Ok(Some(PlainReservation {
+            seg_id,
+            offset,
+            file,
+            len: need,
+        }))
+    }
+
+    /// 快路径 pwrite 失败：锁分片记录首错并返回（后续写入据此报错）。
+    pub(crate) fn note_write_failed(
+        &self,
+        shard: usize,
+        seg_id: u32,
+        err: VlogError,
+    ) -> VlogError {
+        let idx = shard.min(self.actives.len().saturating_sub(1));
+        let Some(slot) = self.actives.get(idx) else {
+            return err;
+        };
+        // LOCK-ORDER: L15 vlog-writer（分片锁）
+        let mut g = slot.lock();
+        let Some(a) = g.as_mut() else {
+            return err;
+        };
+        match err {
+            VlogError::Io(io_err) => {
+                if a.write_err.is_none() && a.seg_id == seg_id {
+                    a.write_err = Some(io_err.clone());
+                }
+                VlogError::Io(a.write_err.clone().unwrap_or(io_err))
+            }
+            other => other,
+        }
+    }
+
+
     /// 常规路径：先试 delta（P2-②，仅热写路径），再按配置试 zstd，压不动就存原文。
     fn append_plain(&mut self, key: &[u8], value: &[u8]) -> Result<ValueRef, VlogError> {
         // P2-②：有同 key 基值且公共前缀够长时写前缀增量（冷搬迁不建 delta 依赖）。
@@ -1054,7 +1308,10 @@ impl VlogWriter {
         }
         let r = self.append_zone(key, value, 0, value.len())?;
         // 原文条目才可作为后续 delta 的基值（压缩/引用/分块条目都不满足"未压缩普通条目"）。
-        self.remember_delta_base(key, &r, value);
+        // delta 关闭时连基值缓存都不维护：否则每次写都会白拷贝一份 value 并插 HashMap。
+        if self.delta.enabled && !self.suppress_delta {
+            self.remember_delta_base(key, &r, value);
+        }
         Ok(r)
     }
 
@@ -1192,6 +1449,12 @@ impl VlogWriter {
         } else {
             vlen
         };
+        // 按搬运条目的 key 选分片（与 `append` 同一哈希规则）。
+        let key = entry
+            .get(VLOG_HEADER_SIZE..VLOG_HEADER_SIZE + klen)
+            .unwrap_or(&[]);
+        self.rotate_full_shards()?;
+        self.cur_shard = self.shard_of(key);
         self.append_slot(need, meta, vlen as u32, logical_len, |buf| {
             buf.extend_from_slice(entry)
         })
@@ -1213,21 +1476,23 @@ impl VlogWriter {
         if need > limit {
             return Err(VlogError::EntryTooLarge { size: need, limit });
         }
-        if self.active.is_none() {
-            self.rotate()?;
+        if self.cur().is_none() {
+            let s = self.cur_shard;
+            self.rotate(s)?;
         }
         // 放不下就滚动（不拆 entry）
         let need_rotate = {
-            let a = self.active.as_ref().expect("刚 rotate 过");
+            let a = self.cur().expect("刚 rotate 过");
             a.reserved + need > self.seg_size
         };
         if need_rotate {
             self.seal_active()?;
-            self.rotate()?;
+            let s = self.cur_shard;
+            self.rotate(s)?;
         }
 
         let (seg_id, offset) = {
-            let a = self.active.as_mut().expect("rotate 之后必然有 active");
+            let a = self.cur_mut().expect("rotate 之后必然有 active");
             let offset = a.reserved;
             let before = a.buf.len();
             encode(&mut a.buf);
@@ -1250,16 +1515,15 @@ impl VlogWriter {
             }
             (a.seg_id, offset)
         };
-        self.appends += 1;
-        self.bytes_written += need;
+        self.appends.fetch_add(1, Ordering::Relaxed);
+        self.bytes_written.fetch_add(need, Ordering::Relaxed);
         if meta & VLOG_META_COMPRESSED != 0 {
             self.compressed_bytes += phys_vlen as u64;
             self.uncompressed_bytes += logical_len as u64;
         }
         // 兜底：调用方不按批 flush（GC 之外的裸用）也不会把内存撑爆。
         if self
-            .active
-            .as_ref()
+            .cur()
             .is_some_and(|a| a.buf.len() >= WRITE_BUF_BYTES)
         {
             self.flush()?;
@@ -1268,14 +1532,8 @@ impl VlogWriter {
         Ok(ValueRef::vlog(seg_id, offset, phys_vlen))
     }
 
-    /// 把攒批缓冲 pwrite 到段文件（**不** fsync）。
-    ///
-    /// 必须在"这些 ref 可能被读到"之前调用：写路径在更新 memtable 之前 flush，
-    /// 保证进程内读者能立刻读到刚写的大 value（不必等 fsync）。
-    pub fn flush(&mut self) -> Result<(), VlogError> {
-        let Some(a) = self.active.as_mut() else {
-            return Ok(());
-        };
+    /// 把单个活跃段的攒批缓冲 pwrite 到段文件。
+    fn flush_one(a: &mut Active) -> Result<(), VlogError> {
         if a.buf.is_empty() {
             return Ok(());
         }
@@ -1285,14 +1543,26 @@ impl VlogWriter {
         Ok(())
     }
 
-    /// `fdatasync` 当前活跃段，推进 `committed`。
+    /// 把攒批缓冲 pwrite 到段文件（**不** fsync）。
+    ///
+    /// 必须在"这些 ref 可能被读到"之前调用：写路径在更新 memtable 之前 flush，
+    /// 保证进程内读者能立刻读到刚写的大 value（不必等 fsync）。
+    /// 多活跃段时刷全部活跃段（单活跃段退化为旧行为）。
+    pub fn flush(&mut self) -> Result<(), VlogError> {
+        for a in self.actives.iter_mut().filter_map(|s| s.get_mut().as_mut()) {
+            Self::flush_one(a)?;
+        }
+        Ok(())
+    }
+
+    /// `fdatasync` 所有活跃段，推进 `committed`。
     ///
     /// **这是 vLog 的持久化承诺点**：ack 之前必须调用过它（DD-008）。
     pub fn sync(&mut self) -> Result<(), VlogError> {
         self.flush()?;
-        if let Some(a) = self.active.as_mut() {
+        for a in self.actives.iter_mut().filter_map(|s| s.get_mut().as_mut()) {
             if a.committed == a.reserved {
-                return Ok(());
+                continue;
             }
             a.file.fsync(SyncKind::Data)?;
             a.committed = a.reserved;
@@ -1300,10 +1570,85 @@ impl VlogWriter {
         Ok(())
     }
 
-    /// 封段：sync 后产出 `Sealed` 元数据。
+    /// 只 flush + fsync 当前分片的活跃段（封段前用，避免多分片时多刷别的段）。
+    fn sync_cur(&mut self) -> Result<(), VlogError> {
+        let Some(a) = self.cur_mut() else {
+            return Ok(());
+        };
+        Self::flush_one(a)?;
+        if a.committed != a.reserved {
+            a.file.fsync(SyncKind::Data)?;
+            a.committed = a.reserved;
+        }
+        Ok(())
+    }
+
+    /// 当前活跃段的锁外 fsync 句柄与已覆盖末端（P1-3）。
+    ///
+    /// 返回 `(seg_id, reserved, file)`：调用方在**不持写锁**时对 `file` 做
+    /// `fdatasync`，覆盖此前的 append + flush；成功后再调用 [`Self::note_synced`]
+    /// 推进 `committed`（否则 `seal_active` 会重复 fsync）。
+    pub(crate) fn active_sync_target(&self) -> Option<(u32, u64, Arc<dyn UnifiedFile>)> {
+        // 慢路径用（多活跃段时上层不走延迟同步，改为全段就地同步）。
+        let idx = self
+            .cur_shard
+            .min(self.actives.len().saturating_sub(1));
+        let slot = self.actives.get(idx)?;
+        // LOCK-ORDER: L15 vlog-writer（分片锁）
+        let g = slot.lock();
+        g.as_ref()
+            .map(|a| (a.seg_id, a.reserved, Arc::clone(&a.file)))
+    }
+
+    /// 登记"外部已把该段 fsync 到 `offset`"（组提交 leader 锁外刷完后调用）。
+    pub(crate) fn note_synced(&mut self, seg_id: u32, offset: u64) {
+        for a in self.actives.iter_mut().filter_map(|s| s.get_mut().as_mut()) {
+            if a.seg_id == seg_id && offset > a.committed {
+                a.committed = offset;
+            }
+        }
+    }
+
+    /// 轮转快路径上报的已满分片（慢路径独占 `&mut self` 时调用）。
+    ///
+    /// 把位置位对应的活跃段封存（sync + 产 Sealed 元数据）并滚新段；位图一次性取走，
+    /// 之后快路径线程固定落回该分片的新段，不再永久回退慢路径。
+    pub(crate) fn rotate_full_shards(&mut self) -> Result<(), VlogError> {
+        let bits = self.full_shards.swap(0, Ordering::Relaxed);
+        if bits == 0 {
+            return Ok(());
+        }
+        let n = self.actives.len().min(64);
+        for idx in 0..n {
+            if bits & (1u64 << idx) == 0 {
+                continue;
+            }
+            if let Some(mut a) = self.actives[idx].get_mut().take() {
+                Self::flush_one(&mut a)?;
+                if a.committed != a.reserved {
+                    a.file.fsync(SyncKind::Data)?;
+                    a.committed = a.reserved;
+                }
+                self.sealed.push(SegmentMeta {
+                    seg_id: a.seg_id,
+                    committed_len: a.committed,
+                    total_bytes: a.reserved,
+                    discardable_bytes: 0,
+                    live_bytes: a.reserved,
+                    state: SegmentState::Sealed,
+                    vlog_format: seg_format(&a),
+                });
+            }
+            self.rotate(idx)?;
+        }
+        Ok(())
+    }
+
+    /// 封段：sync 后产出 `Sealed` 元数据（多活跃段时封当前分片的活跃段）。
     pub fn seal_active(&mut self) -> Result<Option<SegmentMeta>, VlogError> {
-        self.sync()?;
-        let Some(a) = self.active.take() else {
+        self.sync_cur()?;
+        let idx = self.cur_shard.min(self.actives.len().saturating_sub(1));
+        let Some(a) = self.actives.get_mut(idx).and_then(|x| x.get_mut().take()) else {
             return Ok(None);
         };
         let meta = SegmentMeta {
@@ -1320,17 +1665,16 @@ impl VlogWriter {
         Ok(Some(meta))
     }
 
-    /// 当前活跃段的元数据（用于写 manifest 的 `AddSegment` / `UpdateSegment`）。
+    /// 活跃段的元数据（用于写 manifest 的 `AddSegment` / `UpdateSegment`）。
     pub fn active_meta(&self) -> Option<SegmentMeta> {
-        self.active.as_ref().map(|a| SegmentMeta {
-            seg_id: a.seg_id,
-            committed_len: a.committed,
-            total_bytes: a.reserved,
-            discardable_bytes: 0,
-            live_bytes: a.reserved,
-            state: SegmentState::Active,
-            vlog_format: seg_format(a),
-        })
+        for s in &self.actives {
+            // LOCK-ORDER: L15 vlog-writer（分片锁）
+            let g = s.lock();
+            if let Some(a) = g.as_ref() {
+                return Some(active_meta_of(a));
+            }
+        }
+        None
     }
 
     /// 已封段列表。
@@ -1341,9 +1685,7 @@ impl VlogWriter {
     /// 全部段（已封 + 活跃）。
     pub fn segments(&self) -> Vec<SegmentMeta> {
         let mut v = self.sealed.clone();
-        if let Some(m) = self.active_meta() {
-            v.push(m);
-        }
+        v.extend(self.active_metas());
         v
     }
 
@@ -1358,14 +1700,18 @@ impl VlogWriter {
         }
     }
 
-    /// 开新段（必要时截断复用文件）。
-    fn rotate(&mut self) -> Result<(), VlogError> {
+    /// 开新段（必要时截断复用文件），写入指定分片的活跃槽位。
+    fn rotate(&mut self, shard: usize) -> Result<(), VlogError> {
+        debug_assert!(shard < self.actives.len());
+        let idx = shard.min(self.actives.len().saturating_sub(1));
         // 防御：正常路径（`seal_active`）已经把缓冲 sync 下去了，这里再兜一次，
         // 免得以后有人直接调 rotate 时把未落盘的缓冲丢掉。
-        self.flush()?;
+        if let Some(a) = self.actives.get_mut(idx).and_then(|x| x.get_mut().as_mut()) {
+            Self::flush_one(a)?;
+        }
         let seg_id = self.next_id();
         let path = self.dir.join(segment_file_name(seg_id));
-        let file = self.io.open(&path, OpenOpts::create_rw())?;
+        let file: Arc<dyn UnifiedFile> = Arc::from(self.io.open(&path, OpenOpts::create_rw())?);
         // 复用 id 时必须清空旧内容，否则会读到上一轮残留（01 篇 §5.2）。
         file.truncate(0)?;
         // "文件存在"与"长度为 0"都必须落盘：
@@ -1374,13 +1720,14 @@ impl VlogWriter {
         file.fsync(SyncKind::Full)?;
         self.io.fsync_dir(&self.dir)?;
         self.live_segs.insert(seg_id);
-        self.active = Some(Active {
+        *self.actives[idx].get_mut() = Some(Active {
             seg_id,
             file,
             reserved: 0,
             committed: 0,
             buf: Vec::new(),
             buf_base: 0,
+            write_err: None,
             has_compressed: false,
             has_dedup: false,
             has_cdc: false,

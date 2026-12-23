@@ -33,6 +33,7 @@ pub mod vlog;
 pub mod backup;
 pub mod capi;
 pub mod commit;
+mod core_lock;
 pub mod cost;
 pub mod db;
 pub mod loglimit;

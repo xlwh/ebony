@@ -12,8 +12,12 @@
 //!
 //! # 并发协议（03 篇 §4）
 //!
-//! - **单写多读**：写者由上层 `write_mutex` 串行化；本类型因此用 `&self` + 内部
-//!   `UnsafeCell` 暴露 `insert`，并在文档里写死"调用方必须保证同一时刻只有一个写者"。
+//! - **单写多读**：写者由上层锁串行化（慢路径 `write_mutex`、快路径分片锁）；本类型
+//!   因此用 `&self` + 内部 `UnsafeCell` 暴露 `insert` / `insert_at`，并在文档里写死
+//!   "调用方必须保证同一时刻只有一个写者"。
+//! - **乐观插入**：快路径允许在锁外只读遍历（`search_insert_pos`，与读路径同样只经
+//!   `AtomicPtr` Acquire），锁内用 `insert_at` 逐层校验邻接关系后再挂链；校验失败
+//!   返回 `Retry`，由调用方在锁内回退完整搜索。节点只增不删、指针只前进 ⇒ 无 ABA。
 //! - **发布序**：新节点先把自身字段写全，再自底向上 `Release` 挂到前驱的 `next[level]`；
 //!   读者用 `Acquire` 读 `next`。因此读者一旦看到节点，其字段必然可见（不会读到半个节点）。
 //! - **不删除节点**：memtable 只增不删，删除是写入墓碑；因此没有内存回收问题。
@@ -31,7 +35,7 @@ use crate::types::internal_key::{
 use crate::types::value_ref::{ValueRef, VALUE_REF_SIZE};
 use std::cell::UnsafeCell;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// memtable 写入失败的原因。
@@ -137,9 +141,47 @@ unsafe fn n_load_next(p: *mut u8, level: usize) -> *mut u8 {
 unsafe fn n_store_next(p: *mut u8, level: usize, v: *mut u8) {
     // SAFETY: 槽位有效性同 `n_load_next`：`level < n_height(p)`、在分配内且 8B 对齐。
     let slot = unsafe { p.add(next_off(level)) } as *mut AtomicPtr<u8>;
-    // SAFETY: `slot` 是节点内已初始化且独占写者访问的 `AtomicPtr` 槽（单写者由上层
-    // `write_mutex` 保证）；Release 把已写全字段的新节点发布给读者的 Acquire。
+    // SAFETY: `slot` 是节点内已初始化且独占写者访问的 `AtomicPtr` 槽（单写者由上层锁
+    // 保证：慢路径 `write_mutex`、快路径分片锁）；Release 把已写全字段的新节点发布
+    // 给读者的 Acquire。
     unsafe { (*slot).store(v, Ordering::Release) }
+}
+
+/// 向 CPU 发出预取提示：把节点首行（含 `height`/`next[]` 指针）拉进缓存。
+///
+/// 仅用于压低缓存缺失延迟：空指针直接跳过；非 x86_64 平台退化为无操作。
+#[inline]
+fn prefetch_node(p: *mut u8) {
+    #[cfg(target_arch = "x86_64")]
+    if !p.is_null() {
+        // SAFETY: `_mm_prefetch` 只是预取提示，不读写内存也不产生异常；
+        // 空指针已在外部排除。
+        unsafe {
+            std::arch::x86_64::_mm_prefetch(
+                p as *const i8,
+                std::arch::x86_64::_MM_HINT_T0,
+            );
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = p;
+}
+
+/// 并发预取节点 `x` 在所有更低层（`0..level`）的首跳候选节点。
+///
+/// 这些指针与 `x.next[level]` 同在 `x` 的节点内存里（已在缓存），读出来几乎免费；
+/// 一次性把各层候选的缓存缺失并发发出，搜索便从"逐层串行缺失"变成"并行取回后
+/// 逐层命中"。下降过程中 `x` 不变时这些候选仍然正确；`x` 前进时由调用方重新发。
+#[inline]
+fn prefetch_lower(x: *mut u8, level: usize) {
+    let mut lv = 0;
+    while lv < level {
+        // SAFETY: `x` 是已发布节点或 head，且 `lv < level < searched_height <= MAX_HEIGHT`，
+        // 所以 `x.next[lv]` 槽位有效。
+        let p = unsafe { n_load_next(x, lv) };
+        prefetch_node(p);
+        lv += 1;
+    }
 }
 
 #[inline]
@@ -330,14 +372,39 @@ impl<'a> Entry<'a> {
 struct Inner {
     arena: Arena,
     rng: u64,
-    /// 当前生效的最大层数（1..=MAX_HEIGHT）。
-    height: usize,
-    len: usize,
+}
+
+/// 乐观插入的搜索位置：锁外只读遍历得到、锁内校验后挂链。
+///
+/// 指针指向的节点在 arena 存活期内不会消失或移动，因此锁外取得、锁内使用是安全的；
+/// 锁内使用前必须逐层校验 `prev[lv].next[lv] == succ[lv]`（见 [`SkipList::insert_at`]）。
+#[derive(Clone, Copy)]
+pub(crate) struct InsertPos {
+    prev: [*mut u8; MAX_HEIGHT],
+    succ: [*mut u8; MAX_HEIGHT],
+    /// 搜索时表的高度；低于它的层都已填好 `prev/succ`。
+    searched_height: usize,
+}
+
+/// [`SkipList::insert_at`] 的结果。
+pub(crate) enum InsertAtOutcome {
+    /// 已插入（负载着被覆盖的旧版本 `ValueRef`，无则 `None`）。
+    Done(Option<ValueRef>),
+    /// 搜索位置已失效（高度变化或邻接关系被并发插入改动），调用方须在锁内回退完整搜索。
+    Retry,
 }
 
 /// 单写多读 SkipList。
 pub struct SkipList {
     inner: UnsafeCell<Inner>,
+    /// 当前生效的最大层数（1..=MAX_HEIGHT）。
+    ///
+    /// 独立为原子字段：乐观插入需在锁外只读访问它（见 [`Self::search_insert_pos`]），
+    /// 不能放在写者独占的 `UnsafeCell` 里。写者先在各层用 Release 挂好新节点，再
+    /// Release 发布 `height`；读者 Acquire 读到新高度后即可安全从该层下降。
+    height: AtomicUsize,
+    /// 条目数（统计用，读侧无锁近似读取）。
+    len: AtomicUsize,
     /// 头节点（`MAX_HEIGHT` 层，key 为空，不作为数据返回）。
     head: NonNull<u8>,
     /// 头节点内存由 `head_arena` 持有，保证与 `self` 同寿。
@@ -345,12 +412,12 @@ pub struct SkipList {
 }
 
 // SAFETY:
-// - 读路径只通过 `AtomicPtr`（Acquire/Release）与不可变字段访问内存；
-// - 写路径由上层 `write_mutex` 保证唯一（见模块文档），因此 `UnsafeCell` 不会被并发写。
+// - 读路径只通过 `AtomicPtr`（Acquire/Release）、原子 `height/len` 与不可变字段访问内存；
+// - 写路径由上层锁串行化（见模块文档），因此 `UnsafeCell` 不会被并发写。
 unsafe impl Send for SkipList {}
 // SAFETY: 与 `Send` 同一条契约：并发读只经 `AtomicPtr`（Acquire/Release）访问已发布
-// 节点，节点只增不删；写只由唯一的写者（上层 `write_mutex`）持有 `&mut Inner`，
-// 因此共享 `&SkipList` 不会产生数据竞争。
+// 节点，节点只增不删；写只由唯一的写者（上层锁）持有 `&mut Inner`，因此共享
+// `&SkipList` 不会产生数据竞争。
 unsafe impl Sync for SkipList {}
 
 impl std::fmt::Debug for SkipList {
@@ -390,9 +457,9 @@ impl SkipList {
             inner: UnsafeCell::new(Inner {
                 arena: Arena::new().with_limit(limit),
                 rng: seed | 1,
-                height: 1,
-                len: 0,
             }),
+            height: AtomicUsize::new(1),
+            len: AtomicUsize::new(0),
             head,
             _head_arena: head_arena,
         }
@@ -400,8 +467,7 @@ impl SkipList {
 
     #[inline]
     pub fn len(&self) -> usize {
-        // SAFETY: `len` 只由写者修改；读到的值最多稍旧，不影响正确性（仅统计用）。
-        unsafe { (*self.inner.get()).len }
+        self.len.load(Ordering::Relaxed)
     }
 
     #[inline]
@@ -411,9 +477,7 @@ impl SkipList {
 
     #[inline]
     pub fn height(&self) -> usize {
-        // SAFETY: `inner` 是 `UnsafeCell`，其内容只由 `&mut self` 的写者修改；
-        // 这里读一个 usize 字段，读写不会撕裂（对齐的机器字）。
-        unsafe { (*self.inner.get()).height }
+        self.height.load(Ordering::Acquire)
     }
 
     /// 逐层节点数（**仅测试**）：`counts[k]` = 出现在第 k 层的节点数。
@@ -423,8 +487,6 @@ impl SkipList {
     #[cfg(test)]
     pub fn level_counts(&self) -> [usize; MAX_HEIGHT] {
         let mut counts = [0usize; MAX_HEIGHT];
-        // SAFETY: 测试内单线程访问；节点已发布。
-        let inner = unsafe { &*self.inner.get() };
         for (level, count) in counts.iter_mut().enumerate() {
             let mut x = self.head.as_ptr();
             loop {
@@ -438,7 +500,6 @@ impl SkipList {
                 x = next;
             }
         }
-        let _ = inner;
         counts
     }
 
@@ -458,11 +519,18 @@ impl SkipList {
     ///
     /// # 前置条件
     /// 调用方必须保证**同一时刻只有一个线程**在调用本方法（由 `write_mutex` 保证）。
+    /// 返回被本条覆盖的旧版本 `ValueRef`（插入点后继若同 user_key，即该 key 此前
+    /// 的最新版本；同 key 按 seqno 降序，新 seqno 排在旧版本之前）。上层据此做
+    /// vLog 垃圾计量，省掉分片锁内第二次跳表查找。
     ///
     /// # Panics
     /// - `internal_key` 短于 9 字节；
     /// - `kind == Deletion` 却传了非空 payload。
-    pub fn insert(&self, internal_key: &[u8], payload: MemPayload<'_>) -> Result<(), MemError> {
+    pub fn insert(
+        &self,
+        internal_key: &[u8],
+        payload: MemPayload<'_>,
+    ) -> Result<Option<ValueRef>, MemError> {
         assert!(
             internal_key.len() >= INTERNAL_TAG_SIZE,
             "internal key 过短: {}",
@@ -485,6 +553,7 @@ impl SkipList {
             }
             MemPayload::Tombstone => &[],
         };
+        let cur_height = self.height.load(Ordering::Relaxed);
         // SAFETY: 单写者契约（见方法文档）。
         let inner = unsafe { &mut *self.inner.get() };
 
@@ -506,7 +575,7 @@ impl SkipList {
         let mut x = self.head.as_ptr();
 
         // 自顶向下找到每层的前驱。
-        let top = inner.height.max(height);
+        let top = cur_height.max(height);
         let mut level = top - 1;
         loop {
             // SAFETY: `x` 是已发布节点或 head；`level < top <= MAX_HEIGHT`。
@@ -532,6 +601,19 @@ impl SkipList {
             level -= 1;
         }
 
+        // 插入点后继若与本次同 user_key，就是该 key 的最新旧版本。
+        let old_ref = if succ[0].is_null() {
+            None
+        } else {
+            // SAFETY: `succ[0]` 是搜索得到的已发布节点（NULL 已排除）。
+            let nk = unsafe { n_key(succ[0]) };
+            if user_key_of(nk) == user_key_of(internal_key) {
+                // SAFETY: `succ[0]` 已发布且非空。
+                Some(unsafe { self.entry_of(succ[0]) }.value_ref)
+            } else {
+                None
+            }
+        };
         // 先写全自身 next，再自底向上发布（Release）。
         for (lv, s) in succ.iter().enumerate().take(height) {
             // SAFETY: `node` 是本函数刚分配、**尚未发布**的节点（还没挂进任何链表），
@@ -544,11 +626,160 @@ impl SkipList {
             unsafe { n_store_next(*p, lv, node) };
         }
 
-        inner.len += 1;
-        if height > inner.height {
-            inner.height = height;
+        self.len.fetch_add(1, Ordering::Relaxed);
+        if height > cur_height {
+            self.height.store(height, Ordering::Release);
         }
-        Ok(())
+        Ok(old_ref)
+    }
+
+    /// 乐观插入第一步：**锁外**只读遍历定位插入点（不修改表，可并发调用）。
+    ///
+    /// 与 [`Self::insert`] 的搜索段同路：自顶向下记录每层的前驱 `prev` 与后继
+    /// `succ`；高于当前表高的层留空，由 [`Self::insert_at`] 按需补 `head/NULL`。
+    pub(crate) fn search_insert_pos(&self, internal_key: &[u8]) -> InsertPos {
+        let mut prev = [NULL; MAX_HEIGHT];
+        let mut succ = [NULL; MAX_HEIGHT];
+        let searched_height = self.height().max(1);
+        let mut x = self.head.as_ptr();
+        let mut level = searched_height - 1;
+        loop {
+            // 预取所有更低层的首跳候选：它们的缺失并发出，下降后逐层命中。
+            prefetch_lower(x, level);
+            // SAFETY: `x` 是已发布节点或 head；`level < searched_height <= MAX_HEIGHT`。
+            let mut next = unsafe { n_load_next(x, level) };
+            while !next.is_null() {
+                // SAFETY: `next` 非空且经 Acquire 读到，是已发布节点，字段可见。
+                let nk = unsafe { n_key(next) };
+                if compare(nk, internal_key) == std::cmp::Ordering::Less {
+                    x = next;
+                    prefetch_lower(x, level);
+                    // SAFETY: `x` 已发布（或 head），`level < MAX_HEIGHT`。
+                    next = unsafe { n_load_next(x, level) };
+                } else {
+                    break;
+                }
+            }
+            prev[level] = x;
+            succ[level] = next;
+            if level == 0 {
+                break;
+            }
+            level -= 1;
+        }
+        InsertPos {
+            prev,
+            succ,
+            searched_height,
+        }
+    }
+
+    /// 乐观插入第二步：**锁内**校验位置并挂链（调用方保证单写者）。
+    ///
+    /// 先校验两件事，任一不满足即返回 [`InsertAtOutcome::Retry`]（不改动表）：
+    /// 1. 表高未增长（`height() == pos.searched_height`），否则高于搜索时的层缺 `prev/succ`；
+    /// 2. 对每个搜索过的层 `lv`，`prev[lv].next[lv]` 仍等于 `succ[lv]` —— 说明搜索后
+    ///    没有别的写者把节点插进 `(prev, succ)` 间隙。节点只增不删、指针只前进，
+    ///    因此无需版本号，也不会出现 ABA。
+    ///
+    /// 校验通过后插入的线性化点即校验时刻：各层 `prev < key <= succ` 的次序仍成立，
+    /// 与完整搜索后立刻插入等价（`old_ref` 同样由 `succ[0]` 判定）。
+    pub(crate) fn insert_at(
+        &self,
+        pos: &InsertPos,
+        internal_key: &[u8],
+        payload: MemPayload<'_>,
+    ) -> Result<InsertAtOutcome, MemError> {
+        assert!(
+            internal_key.len() >= INTERNAL_TAG_SIZE,
+            "internal key 过短: {}",
+            internal_key.len()
+        );
+        let cur_height = self.height();
+        if cur_height > pos.searched_height {
+            return Ok(InsertAtOutcome::Retry);
+        }
+        let kind = payload.kind();
+        let has_ref = matches!(payload, MemPayload::Ref(_));
+        let ttl = matches!(payload, MemPayload::InlineTtl { .. });
+        let ref_buf;
+        let ttl_buf;
+        let bytes: &[u8] = match &payload {
+            MemPayload::Ref(r) => {
+                ref_buf = r.encode();
+                &ref_buf
+            }
+            MemPayload::Inline(v) => v,
+            MemPayload::InlineTtl { expire_ms, value } => {
+                ttl_buf = [&expire_ms.to_le_bytes()[..], value].concat();
+                &ttl_buf
+            }
+            MemPayload::Tombstone => &[],
+        };
+        // SAFETY: 单写者契约（调用方持分片锁或 `write_mutex`）。
+        let inner = unsafe { &mut *self.inner.get() };
+
+        let height = random_height(&mut inner.rng);
+        // 只校验本次真正要挂链的层（0..height）：其余层既不读也不写 `prev/succ`。
+        for lv in 0..height.min(pos.searched_height) {
+            // SAFETY: `pos.prev[lv]` 是搜索时位于第 `lv` 层的已发布节点或 head，
+            // 节点不删除，`lv < searched_height <= MAX_HEIGHT`，槽位有效。
+            let actual = unsafe { n_load_next(pos.prev[lv], lv) };
+            if actual != pos.succ[lv] {
+                return Ok(InsertAtOutcome::Retry);
+            }
+        }
+
+        // 分配失败：**不写任何东西**直接返回，由上层把库转只读。
+        let Some(node) = alloc_node(
+            &mut inner.arena,
+            height,
+            internal_key,
+            kind,
+            bytes,
+            if has_ref { FLAG_HAS_REF } else { 0 } | if ttl { FLAG_TTL } else { 0 },
+        ) else {
+            return Err(MemError::AllocFailed);
+        };
+
+        let mut prev = [NULL; MAX_HEIGHT];
+        let mut succ = [NULL; MAX_HEIGHT];
+        let n = height.min(pos.searched_height);
+        prev[..n].copy_from_slice(&pos.prev[..n]);
+        succ[..n].copy_from_slice(&pos.succ[..n]);
+        // 新节点比当前表高：高出的层只有 head 作前驱、无后继（表高未变，见上面的检查）。
+        let head = self.head.as_ptr();
+        for p in prev.iter_mut().take(height).skip(pos.searched_height) {
+            *p = head;
+        }
+
+        // 插入点后继若与本次同 user_key，就是该 key 的最新旧版本。
+        let old_ref = if succ[0].is_null() {
+            None
+        } else {
+            // SAFETY: `succ[0]` 是搜索得到的已发布节点（NULL 已排除）。
+            let nk = unsafe { n_key(succ[0]) };
+            if user_key_of(nk) == user_key_of(internal_key) {
+                // SAFETY: `succ[0]` 已发布且非空。
+                Some(unsafe { self.entry_of(succ[0]) }.value_ref)
+            } else {
+                None
+            }
+        };
+        // 先写全自身 next，再自底向上发布（Release）。
+        for (lv, s) in succ.iter().enumerate().take(height) {
+            // SAFETY: `node` 是本函数刚分配、尚未发布的节点，用 Relaxed 写后继安全。
+            unsafe { n_store_next_relaxed(node, lv, *s) };
+        }
+        for (lv, p) in prev.iter().enumerate().take(height) {
+            // SAFETY: `p` 是已发布前驱（或 head）；写者唯一，用 Release 发布 `node`。
+            unsafe { n_store_next(*p, lv, node) };
+        }
+        self.len.fetch_add(1, Ordering::Relaxed);
+        if height > cur_height {
+            self.height.store(height, Ordering::Release);
+        }
+        Ok(InsertAtOutcome::Done(old_ref))
     }
 
     /// 返回第一个 `internal_key >= target` 的记录。
@@ -1063,6 +1294,46 @@ mod tests {
         assert_eq!(tail.len(), 1_001, "k00000..=k01000 共 1001 条");
         assert_eq!(tail[0], b"k01000".to_vec());
         assert_eq!(tail[1_000], b"k00000".to_vec());
+    }
+
+    #[test]
+    fn optimistic_insert_at_matches_serial_insert_and_retries_on_stale_pos() {
+        let list = SkipList::new();
+        for i in 0..500u64 {
+            put(&list, &format!("k{i:04}"), i, b"v");
+        }
+        // 1) 位置有效：insert_at 成功且与 insert 等价（同 user_key 返回旧版本 ref）。
+        let key = ikey("k0250", 999);
+        let pos = list.search_insert_pos(&key);
+        let old = match list.insert_at(&pos, &key, MemPayload::Inline(b"new")).unwrap() {
+            InsertAtOutcome::Done(old) => old,
+            InsertAtOutcome::Retry => panic!("位置未被改动，不应 Retry"),
+        };
+        assert!(old.is_some(), "同 user_key 应返回旧版本 ref");
+        assert_eq!(list.get_exact(&key).unwrap().inline, Some(&b"new"[..]));
+        assert_eq!(list.seek_user_key_ge(b"k0250").unwrap().seqno(), 999);
+
+        // 2) 位置失效：在 prev 与 succ 之间插入新 key 后，旧位置必须 Retry。
+        let k2 = ikey("k2000", 1);
+        let pos2 = list.search_insert_pos(&k2);
+        put(&list, "k1500", 1500, b"x");
+        match list.insert_at(&pos2, &k2, MemPayload::Inline(b"y")).unwrap() {
+            InsertAtOutcome::Retry => {}
+            InsertAtOutcome::Done(_) => panic!("间隙被插入后应 Retry"),
+        }
+
+        // 3) 表高增长：搜索后插入大量节点抬高表高，旧位置必须 Retry。
+        let list2 = SkipList::new();
+        let k = ikey("zzz", 1);
+        let pos3 = list2.search_insert_pos(&k);
+        for i in 0..10_000u64 {
+            put(&list2, &format!("a{i:05}"), i, b"v");
+        }
+        assert!(list2.height() > 1);
+        match list2.insert_at(&pos3, &k, MemPayload::Inline(b"v")).unwrap() {
+            InsertAtOutcome::Retry => {}
+            InsertAtOutcome::Done(_) => panic!("表高增长后应 Retry"),
+        }
     }
 
     #[test]
