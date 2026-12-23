@@ -11,6 +11,7 @@
 
 pub mod bloom;
 pub mod coding;
+pub(crate) mod fast_hash;
 pub mod internal_key;
 pub mod sst_block;
 pub mod sst_index;

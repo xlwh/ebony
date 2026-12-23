@@ -3423,7 +3423,7 @@ impl Core {
         perf::total(|| {
             self.check_snapshot_age(snapshot)?;
             let (found, _) = self.lookup_inner_via(key, snapshot.read_seq, &|id, lv| {
-                Ok(self.tables.get(id, lv)?)
+                Ok(self.tables.get_ref(id, lv)?)
             })?;
             match found {
                 None => Ok(None),
@@ -3524,22 +3524,24 @@ impl Core {
     fn lookup_inner(&self, key: &[u8]) -> Result<(Option<Found>, u64), Error> {
         let read_seq = self.seqno.load(AtomicOrdering::Acquire);
         self.lookup_inner_via(key, read_seq, &|sst_id, level| {
-            Ok(self.tables.get(sst_id, level)?)
+            Ok(self.tables.get_ref(sst_id, level)?)
         })
     }
 
     /// [`Self::lookup_inner`] 的通用版：`read_seq` 是快照可见性上界（DD-130），
     /// SST 句柄由 `resolve` 提供。
     ///
-    /// 点查传 `TableCache::get`；批量读传一张"本版本句柄表"，省掉每 key 每层的加锁。
-    fn lookup_inner_via<F>(
+    /// 点查传 `TableCache::get_ref`（热路径只借用快照里的 reader）；批量读传一张
+    /// "本版本句柄表"，省掉每 key 每层的查找。
+    fn lookup_inner_via<F, R>(
         &self,
         key: &[u8],
         read_seq: u64,
         resolve: &F,
     ) -> Result<(Option<Found>, u64), Error>
     where
-        F: Fn(u64, u8) -> Result<Arc<SstReader>, Error>,
+        F: Fn(u64, u8) -> Result<R, Error>,
+        R: std::ops::Deref<Target = SstReader>,
     {
         // ① memtable：只认 `seqno <= read_seq` 的版本。
         if let Some(e) = self.mems[shard_of_key(key, self.mems.len())].get_at(key, read_seq) {

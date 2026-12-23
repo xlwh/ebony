@@ -353,7 +353,9 @@ mod tests {
         // 后台 compaction 只调 try_acquire，没人替它 tick，桶必须自己能回血。
         let l = limiter(1_000_000);
         assert!(l.try_acquire(1_000_000, IoClass::Gc), "初始满桶");
-        assert!(!l.try_acquire(1, IoClass::Gc), "抽干后立刻再要应被拒");
+        // 请求 100KB：1MB/s 下要 100ms 才补得出，不会被调用间隙的亚微秒级
+        // 真实流逝（每微秒补 1 字节）误补成"可放行"。
+        assert!(!l.try_acquire(100_000, IoClass::Gc), "抽干后立刻再要应被拒");
         std::thread::sleep(Duration::from_millis(50)); // 按 1MB/s 补约 50KB
         assert!(
             l.try_acquire(10_000, IoClass::Gc),

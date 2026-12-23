@@ -287,6 +287,27 @@ fn key_of(i: u64) -> Vec<u8> {
     format!("{i:016}").into_bytes()
 }
 
+/// 把与 [`key_of`] 逐字节相同的 key 写入复用缓冲，避免每 op 分配。
+fn key_into(i: u64, buf: &mut Vec<u8>) {
+    buf.clear();
+    let mut tmp = [b'0'; 20];
+    let mut n = i;
+    let mut pos = 20;
+    loop {
+        pos -= 1;
+        tmp[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    let digits = 20 - pos;
+    if digits < 16 {
+        buf.resize(16 - digits, b'0');
+    }
+    buf.extend_from_slice(&tmp[pos..]);
+}
+
 /// 复刻 RocksDB `Random`（`util/random.h`，MINSTD：M = 2^31-1、A = 16807）。
 /// `mixed` 口径要与 db_bench 逐字节一致，所以随机数必须同源。
 struct RocksRandom(u32);
@@ -728,15 +749,21 @@ fn main() {
                 let mut rng = Rng(thread_seed(0xDEAD_BEEF_1234_5678, t));
                 let mut lat = Vec::with_capacity(reads as usize);
                 let mut hit = 0u64;
+                // 观测开销与 db_bench 对齐：key/value 复用缓冲，每 op 只采一次时钟。
+                let mut k = Vec::with_capacity(16);
+                let mut v = Vec::new();
                 barrier.wait();
+                let mut last = Instant::now();
                 for _ in 0..reads {
                     // readmissing：从 [num, 2*num) 取，必不命中
                     let idx = if missing { num + rng.below(num) } else { rng.below(num) };
-                    let k = key_of(idx);
-                    let s = Instant::now();
-                    let got = db.get(&k).expect("get 失败");
-                    lat.push(s.elapsed().as_nanos() as u64);
-                    if got.is_some() {
+                    key_into(idx, &mut k);
+                    v.clear();
+                    let got = db.get_into(&k, &mut v).expect("get 失败");
+                    let now = Instant::now();
+                    lat.push((now - last).as_nanos() as u64);
+                    last = now;
+                    if got {
                         hit += 1;
                     }
                 }

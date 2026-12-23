@@ -20,6 +20,7 @@
 //! 段文件打开后缓存在 `Mutex<HashMap>` 里（段数远小于 SST 文件数，且都在
 //! `vlog_segment_bytes` 上限内），避免每读一次就 open 一次。
 
+use crate::core_lock::CoreLock;
 use crate::io::{IoBackend, IoErrorKind, MappedBytes, OpenOpts, UnifiedFile};
 use crate::types::vlog_entry::{
     decode_value_into, padding_for, parse_entry, parse_entry_verified, ParsedVlogEntry,
@@ -28,10 +29,50 @@ use crate::types::vlog_entry::{
 use crate::vlog::segment::{segment_file_name, SegmentPolicy};
 use crate::vlog::verified::{VerifiedSet, SKIP_CRC_MIN_LEN};
 use crate::vlog::{RawEntry, VlogError};
-use std::collections::HashMap;
+use crate::types::fast_hash::FastHashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
+
+/// 读计数分片数（每片独占一条缓存行，避免多线程读同一原子）。
+const READ_STAT_SHARDS: usize = 64;
+
+#[repr(align(64))]
+struct PaddedU64(AtomicU64);
+
+thread_local! {
+    /// 当前线程的读计数槽位（按线程固定，只碰自己那条缓存行）。
+    static READ_STAT_SLOT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    /// 读路径采样状态：`(reader_id, 采样计数, 是否走单线程 pread 快路径)`。
+    static READ_MODE_SAMPLE: std::cell::Cell<(u64, u32, bool)> =
+        const { std::cell::Cell::new((u64::MAX, 0, false)) };
+    /// pread 单条 entry 的线程局部缓冲（避免每读一次分配 + 清零 4KB）。
+    static PREAD_BUF: std::cell::RefCell<Vec<u8>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// 每个 `VlogReader` 的唯一 id（避免线程局部采样状态跨实例复用）。
+static NEXT_VLOG_READER_ID: AtomicU64 = AtomicU64::new(0);
+
+fn read_stat_slot() -> usize {
+    READ_STAT_SLOT.with(|c| {
+        let v = c.get();
+        if v != usize::MAX {
+            return v;
+        }
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = (NEXT.fetch_add(1, Ordering::Relaxed) as usize) % READ_STAT_SHARDS;
+        c.set(id);
+        id
+    })
+}
+
+fn sharded_counters() -> Box<[PaddedU64]> {
+    (0..READ_STAT_SHARDS)
+        .map(|_| PaddedU64(AtomicU64::new(0)))
+        .collect::<Vec<_>>()
+        .into_boxed_slice()
+}
 
 /// 已验证 entry 集合的默认条目上限（约 1MB 内存）。
 ///
@@ -43,27 +84,31 @@ pub struct VlogReader {
     io: Arc<dyn IoBackend>,
     dir: PathBuf,
     /// seg_id → 已打开的文件。
-    cache: Mutex<HashMap<u32, Arc<dyn UnifiedFile>>>,
+    cache: Mutex<FastHashMap<u32, Arc<dyn UnifiedFile>>>,
     /// 读取次数与字节数（指标用）。
     ///
-    /// 用原子而不是 `Mutex`：这是**每次读都要更新**的热路径，一把互斥锁会让
-    /// 并发读互相串行（N0 优化，见 DD-087）。
-    reads: AtomicU64,
-    read_bytes: AtomicU64,
+    /// 分片计数（每线程固定一个对齐槽位）：点查每读一次都要记，单原子在
+    /// 多线程下会变成热点缓存行。
+    reads: Box<[PaddedU64]>,
+    read_bytes: Box<[PaddedU64]>,
     /// seg_id → 只读内存映射（N1，见 DD-087）。
     ///
     /// 只缓存 `Some`：后端不支持 mmap（`FaultyFs`/`io_uring`）或文件为空时
     /// 不缓存，下次读再试 —— 这样活跃段刚创建时不会把"空文件"永久钉在缓存里。
     ///
-    /// 用 `RwLock` 而不是 `Mutex`：点查命中的快路径只做 `get` + `Arc::clone`，
-    /// 多读线程并发时不该互相串行（写入只发生在段首次被映射 / 被删除时）。
-    maps: RwLock<HashMap<u32, Arc<dyn MappedBytes>>>,
+    /// 用 `CoreLock`（每线程读计数槽位）代替 `RwLock`：点查快路径持读守卫
+    /// 直接借用映射字节，既不抢共享读计数缓存行，也不再每次 `Arc::clone`。
+    maps: CoreLock<FastHashMap<u32, Arc<dyn MappedBytes>>>,
     /// 建映射时施加的预读建议（S3）。
     map_advice: crate::io::MapAdvice,
     /// **已验证 entry 集合**（方案 1 的正确形态，见 DD-088）。
     verified: VerifiedSet,
     /// 解压失败次数（`vlog_decompress_errors` 指标）。
     decompress_errors: AtomicU64,
+    /// 单读线程判定用：最近活跃的读线程槽位位图（每线程每 256 次读采样登记一次）。
+    reader_slots: AtomicU64,
+    /// 本 reader 实例的唯一 id。
+    reader_id: u64,
 }
 
 impl std::fmt::Debug for VlogReader {
@@ -84,13 +129,15 @@ impl VlogReader {
         VlogReader {
             io,
             dir: dir.into(),
-            cache: Mutex::new(HashMap::new()),
-            reads: AtomicU64::new(0),
-            read_bytes: AtomicU64::new(0),
-            maps: RwLock::new(HashMap::new()),
+            cache: Mutex::new(FastHashMap::default()),
+            reads: sharded_counters(),
+            read_bytes: sharded_counters(),
+            maps: CoreLock::new(FastHashMap::default()),
             map_advice: crate::io::MapAdvice::WillNeed,
             verified: VerifiedSet::new(VERIFIED_CAPACITY),
             decompress_errors: AtomicU64::new(0),
+            reader_slots: AtomicU64::new(0),
+            reader_id: NEXT_VLOG_READER_ID.fetch_add(1, Ordering::Relaxed),
         }
     }
 
@@ -115,13 +162,32 @@ impl VlogReader {
         len: u32,
         out: &mut Vec<u8>,
     ) -> Result<(), VlogError> {
+        // **单读线程优先 pread 快路径**：整文件随机读时，每条读几乎都落在尚未进入
+        // 本进程页表的新页上，mmap 要付一次 minor fault（~1µs，冷 T1 采样里内核
+        // 页错误占 ~30%）。read/pread 直接从页缓存拷到线程局部缓冲，不装 PTE，
+        // 单线程 T1 实测快约 1.5×。多个读线程共享页表后 fault 成本被摊薄，此时
+        // mmap 的零 syscall 更优 ⇒ 检测到多个活跃读线程就自动切回下面的 mmap 快路径。
+        if self.prefer_pread_single() {
+            return self.get_pread_fast(seg_id, offset, len, out);
+        }
         // **快路径：直接从内存映射读**（N1，见 DD-087）。
         //
         // 为什么这是最大的一笔：实测随机位 pread(4KB) ≈ 959ns，而 mmap 之后
         // 同一次读只是内存访问 ≈ 100ns。零拷贝（省掉那次 `to_vec`）只值 42ns，
         // 所以真正该做的是 mmap，而不是零拷贝。
+        // 快路径：映射命中且是普通单条时在 maps 读守卫内直接借用完成，
+        // 零 `Arc::clone`、零共享读计数 RMW。引用/增量/分块走下面通用路径。
+        {
+            // LOCK-ORDER: L6 vlog-read
+            let maps = self.maps.read();
+            if let Some(map) = maps.get(&seg_id) {
+                if let Some(()) = self.read_mapped_plain(map.as_ref(), seg_id, offset, len, out)? {
+                    return Ok(());
+                }
+            }
+        }
         if let Some(map) = self.map_of(seg_id) {
-            if self.read_mapped_into(&map, seg_id, offset, len, out)? {
+            if self.read_mapped_into(map.as_ref(), seg_id, offset, len, out)? {
                 return Ok(());
             }
             // 映射没覆盖到（活跃段刚追加）⇒ 落到 pread 路径，保证正确性。
@@ -171,14 +237,147 @@ impl VlogReader {
                 "seg {seg_id} off {offset}: 解析出的 klen/vlen 与头部不符"
             )));
         }
-        self.reads.fetch_add(1, Ordering::Relaxed);
-        self.read_bytes.fetch_add(total as u64, Ordering::Relaxed);
+        self.note_read(total);
         // 压缩条目在这里解压回逻辑值；引用条目在这里跟随段内引用（DD-101）。
         self.materialize_into(None, seg_id, offset, &parsed, out)?;
         if !already {
             self.verified.insert(seg_id, offset);
         }
         Ok(())
+    }
+
+    /// 当前是否只有一个活跃读线程（决定走 pread 还是 mmap 快路径）。
+    ///
+    /// 每线程每 256 次读采样一次：把自己的槽位登记进位图，若位图只有自己这一位
+    /// 就判定单线程。单线程全程命中判定（每读仅一次 thread_local Cell 读写）；
+    /// 多线程时各线程在最初 ≤256 次读内陆续登记，随后都切回 mmap。
+    #[inline]
+    fn prefer_pread_single(&self) -> bool {
+        READ_MODE_SAMPLE.with(|c| {
+            let (id, n, mode) = c.get();
+            if id == self.reader_id && (n & 0xFF) != 0 {
+                c.set((id, n + 1, mode));
+                return mode;
+            }
+            let slot = read_stat_slot();
+            let bit = 1u64 << slot;
+            self.reader_slots.fetch_or(bit, Ordering::Relaxed);
+            let pread = self.reader_slots.load(Ordering::Relaxed) == bit;
+            c.set((self.reader_id, 1, pread));
+            pread
+        })
+    }
+
+    /// 单线程 pread 快路径：线程局部缓冲 + 一次 `pread_into`，不分配不清零。
+    ///
+    /// 语义与下方通用 pread 路径完全一致（同一个 `parse_entry_cached` +
+    /// `materialize_into`）；差别只在缓冲复用与跳过 mmap。
+    fn get_pread_fast(
+        &self,
+        seg_id: u32,
+        offset: u64,
+        len: u32,
+        out: &mut Vec<u8>,
+    ) -> Result<(), VlogError> {
+        let file = self.open_segment(seg_id)?;
+        const KEY_PREFIX: usize = 64;
+        const PAD_MAX: usize = 3;
+        let want = VLOG_HEADER_SIZE + KEY_PREFIX + len as usize + PAD_MAX;
+        PREAD_BUF.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            if buf.len() < want {
+                buf.resize(want, 0);
+            }
+            let got = file.pread_into(offset, &mut buf[..want])?;
+            let raw = &buf[..got];
+            if raw.len() < VLOG_HEADER_SIZE {
+                return Err(VlogError::Corrupt(format!(
+                    "seg {seg_id} off {offset}: entry 头不足（{} 字节）",
+                    raw.len()
+                )));
+            }
+            let klen = u16::from_le_bytes([raw[5], raw[6]]) as usize;
+            let vlen = u32::from_le_bytes([raw[7], raw[8], raw[9], raw[10]]) as usize;
+            if vlen as u32 != len {
+                return Err(VlogError::Corrupt(format!(
+                    "seg {seg_id} off {offset}: ValueRef.len={len} 与 entry vlen={vlen} 不一致"
+                )));
+            }
+            let total = VLOG_HEADER_SIZE + klen + vlen + padding_for(klen, vlen);
+            let tail;
+            let entry: &[u8] = if total <= raw.len() {
+                &raw[..total]
+            } else {
+                tail = file.pread_all(offset, total)?;
+                &tail[..]
+            };
+            let (parsed, already) = self.parse_entry_cached(entry, seg_id, offset, len)?;
+            if parsed.key.len() != klen || parsed.value.len() != vlen {
+                return Err(VlogError::Corrupt(format!(
+                    "seg {seg_id} off {offset}: 解析出的 klen/vlen 与头部不符"
+                )));
+            }
+            self.note_read(total);
+            self.materialize_into(None, seg_id, offset, &parsed, out)?;
+            if !already {
+                self.verified.insert(seg_id, offset);
+            }
+            Ok(())
+        })
+    }
+
+    /// 记一次读：分片计数，只碰当前线程自己的缓存行。
+    #[inline]
+    fn note_read(&self, total: usize) {
+        let slot = read_stat_slot();
+        self.reads[slot].0.fetch_add(1, Ordering::Relaxed);
+        self.read_bytes[slot].0.fetch_add(total as u64, Ordering::Relaxed);
+    }
+
+    /// 映射命中的普通单条快路径。
+    ///
+    /// 返回 `Ok(Some(()))` 表示已完成；`Ok(None)` 表示应交给通用路径
+    /// （需要重入 `maps` 的引用/增量/分块，或映射未覆盖到）。
+    fn read_mapped_plain(
+        &self,
+        map: &dyn MappedBytes,
+        seg_id: u32,
+        offset: u64,
+        len: u32,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<()>, VlogError> {
+        let Ok(off) = usize::try_from(offset) else {
+            return Ok(None);
+        };
+        let Some(hdr) = map.slice(off, VLOG_HEADER_SIZE) else {
+            return Ok(None);
+        };
+        if hdr[4] & crate::types::vlog_entry::VLOG_META_READER_MASK != 0 {
+            return Ok(None);
+        }
+        let klen = u16::from_le_bytes([hdr[5], hdr[6]]) as usize;
+        let vlen = u32::from_le_bytes([hdr[7], hdr[8], hdr[9], hdr[10]]) as usize;
+        if vlen as u32 != len {
+            return Err(VlogError::Corrupt(format!(
+                "seg {seg_id} off {offset}: ValueRef.len={len} 与 entry vlen={vlen} 不一致"
+            )));
+        }
+        let total = VLOG_HEADER_SIZE + klen + vlen + padding_for(klen, vlen);
+        let Some(entry) = map.slice(off, total) else {
+            return Ok(None);
+        };
+        let (parsed, already) = self.parse_entry_cached(entry, seg_id, offset, len)?;
+        if parsed.key.len() != klen || parsed.value.len() != vlen {
+            return Err(VlogError::Corrupt(format!(
+                "seg {seg_id} off {offset}: 解析出的 klen/vlen 与头部不符"
+            )));
+        }
+        self.note_read(total);
+        self.materialize_value(seg_id, offset, &parsed, out)?;
+        if !already {
+            self.verified.insert(seg_id, offset);
+        }
+        Ok(Some(()))
     }
 
     /// 解出一条 entry 的**逻辑值**：普通条目直接解码，引用/分块条目分别解析。
@@ -196,7 +395,7 @@ impl VlogReader {
     ///   描述一致）⇒ 偏移错位/段被误删立刻报错。
     fn materialize_into(
         &self,
-        map: Option<&Arc<dyn MappedBytes>>,
+        map: Option<&dyn MappedBytes>,
         seg_id: u32,
         offset: u64,
         parsed: &ParsedVlogEntry<'_>,
@@ -229,7 +428,7 @@ impl VlogReader {
         let read_map = if target_seg == seg_id {
             map
         } else {
-            target_map.as_ref()
+            target_map.as_deref()
         };
         let entry = self.read_entry_at(read_map, target_seg, target_off as u64)?;
         let target = parse_entry(&entry, 0)?;
@@ -271,7 +470,7 @@ impl VlogReader {
     /// 普通条目（不允许链式）；同段时要求 `base_off < offset`。
     fn materialize_delta(
         &self,
-        map: Option<&Arc<dyn MappedBytes>>,
+        map: Option<&dyn MappedBytes>,
         seg_id: u32,
         offset: u64,
         parsed: &ParsedVlogEntry<'_>,
@@ -291,7 +490,7 @@ impl VlogReader {
         let read_map = if base_seg == seg_id {
             map
         } else {
-            base_map.as_ref()
+            base_map.as_deref()
         };
         let entry = self.read_entry_at(read_map, base_seg, base_off as u64)?;
         let base = parse_entry(&entry, 0)?;
@@ -367,7 +566,7 @@ impl VlogReader {
     /// 读回一个 CDC 块条目的字节（块是原样存的；也接受与整值共享指纹时的普通条目）。
     fn read_block(&self, seg_id: u32, off: u64) -> Result<Vec<u8>, VlogError> {
         let map = self.map_of(seg_id);
-        let entry = self.read_entry_at(map.as_ref(), seg_id, off)?;
+        let entry = self.read_entry_at(map.as_deref(), seg_id, off)?;
         let p = parse_entry(&entry, 0)?;
         if p.is_dedup_ref() || p.is_chunked() || p.is_delta() {
             return Err(VlogError::Corrupt(format!(
@@ -399,7 +598,7 @@ impl VlogReader {
     /// 否则先读 11 字节头拿 `klen`，再读整条。
     fn read_entry_at(
         &self,
-        map: Option<&Arc<dyn MappedBytes>>,
+        map: Option<&dyn MappedBytes>,
         seg_id: u32,
         off: u64,
     ) -> Result<Vec<u8>, VlogError> {
@@ -491,7 +690,7 @@ impl VlogReader {
     /// 其余错误照常上抛。
     fn read_mapped_into(
         &self,
-        map: &Arc<dyn MappedBytes>,
+        map: &dyn MappedBytes,
         seg_id: u32,
         offset: u64,
         len: u32,
@@ -515,8 +714,7 @@ impl VlogReader {
             return Ok(false); // 映射短了，回退 pread
         };
         let (parsed, already) = self.parse_entry_cached(entry, seg_id, offset, len)?;
-        self.reads.fetch_add(1, Ordering::Relaxed);
-        self.read_bytes.fetch_add(total as u64, Ordering::Relaxed);
+        self.note_read(total);
         self.materialize_into(Some(map), seg_id, offset, &parsed, out)?;
         if !already {
             self.verified.insert(seg_id, offset);
@@ -829,7 +1027,8 @@ impl VlogReader {
         // 若留着旧段的映射，下一个同 id 的新段会读到**旧文件的内容** ——
         // 实测表现为 `ValueRef.len 与 entry vlen 不一致`（读到垃圾 vlen）。
         // LOCK-ORDER: L6 vlog-read
-        if let Ok(mut maps) = self.maps.write() {
+        {
+            let mut maps = self.maps.write();
             maps.remove(&seg_id);
         }
         // 段 id 会被复用 ⇒ 已验证记录也必须清，否则新段的内容会被误认为已校验。
@@ -844,17 +1043,24 @@ impl VlogReader {
 
     /// `(读取次数, 读取字节数)`。
     pub fn stats(&self) -> (u64, u64) {
-        (
-            self.reads.load(Ordering::Relaxed),
-            self.read_bytes.load(Ordering::Relaxed),
-        )
+        let reads = self
+            .reads
+            .iter()
+            .map(|c| c.0.load(Ordering::Relaxed))
+            .sum();
+        let bytes = self
+            .read_bytes
+            .iter()
+            .map(|c| c.0.load(Ordering::Relaxed))
+            .sum();
+        (reads, bytes)
     }
 
     /// 取（必要时建立）该段的只读映射；后端不支持时返回 `None`。
     fn map_of(&self, seg_id: u32) -> Option<Arc<dyn MappedBytes>> {
         {
             // LOCK-ORDER: L6 vlog-read
-            let maps = self.maps.read().expect("vlog maps 锁中毒");
+            let maps = self.maps.read();
             if let Some(m) = maps.get(&seg_id) {
                 return Some(Arc::clone(m));
             }
@@ -862,7 +1068,7 @@ impl VlogReader {
         let file = self.open_segment(seg_id).ok()?;
         let m = file.map_readonly_advised(self.map_advice).ok().flatten()?;
         // LOCK-ORDER: L6 vlog-read
-        let mut maps = self.maps.write().expect("vlog maps 锁中毒");
+        let mut maps = self.maps.write();
         // 并发下可能已被别人插入，复用先到的那个。
         let entry = maps.entry(seg_id).or_insert_with(|| Arc::clone(&m));
         Some(Arc::clone(entry))

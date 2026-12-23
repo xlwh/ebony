@@ -347,6 +347,17 @@ pub trait UnifiedFile: Send + Sync {
     /// 定位读。返回值长度可能小于 `len`（EOF），调用方用 [`Self::size`] 判断。
     fn pread(&self, off: u64, len: usize) -> IoResult<Vec<u8>>;
 
+    /// 定位读到调用方缓冲（不分配、不清零），返回实际读到的字节数（EOF 可短读）。
+    ///
+    /// 默认实现回退到 [`pread`](Self::pread)；真实文件后端应覆盖以免每次读都
+    /// 分配并清零一整块缓冲。
+    fn pread_into(&self, off: u64, buf: &mut [u8]) -> IoResult<usize> {
+        let data = self.pread(off, buf.len())?;
+        let n = data.len().min(buf.len());
+        buf[..n].copy_from_slice(&data[..n]);
+        Ok(n)
+    }
+
     /// 尝试建立**只读内存映射**（可选能力）。
     ///
     /// 默认返回 `None`：不支持的后端（故障注入、io_uring）让调用方回退到 `pread`，

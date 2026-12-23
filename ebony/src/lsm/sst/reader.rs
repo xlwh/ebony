@@ -34,8 +34,10 @@ use std::sync::Arc;
 pub(crate) enum RawBlock<'a> {
     /// 借用只读映射（`off` 是它在文件中的偏移，供零拷贝游标按区间重取）。
     Mapped { bytes: &'a [u8], off: u64 },
-    /// 自有字节：block cache 命中或无 mmap 时的 `pread` 结果。
+    /// 自有字节：无 mmap 时的 `pread` 结果。
     Owned(Arc<Vec<u8>>),
+    /// block cache 命中：直接持有缓存条目（单层 `Arc`，不再为原始字节再克隆一次）。
+    Cached(Arc<CachedBlock>),
 }
 
 impl RawBlock<'_> {
@@ -44,6 +46,16 @@ impl RawBlock<'_> {
         match self {
             RawBlock::Mapped { bytes, .. } => bytes,
             RawBlock::Owned(v) => v.as_slice(),
+            RawBlock::Cached(b) => b.raw.as_slice(),
+        }
+    }
+
+    /// 缓存块附带的点查索引（仅 block cache 命中时存在）。
+    #[inline]
+    pub(crate) fn block_index(&self) -> Option<&crate::types::sst_block::BlockIndex> {
+        match self {
+            RawBlock::Cached(b) => b.index.as_ref(),
+            _ => None,
         }
     }
 }
@@ -273,7 +285,7 @@ impl SstReader {
             .get(idx)
             .ok_or_else(|| SstError::Corrupt(format!("block 下标越界: {idx}")))?
             .1;
-        let verified = self
+        let mut verified = self
             .verified
             .get(idx)
             .map(|f| f.load(Ordering::Relaxed))
@@ -283,7 +295,7 @@ impl SstReader {
                 if perf::enabled() {
                     perf::add(|p| p.block_cache_hits += 1);
                 }
-                return Ok((RawBlock::Owned(Arc::clone(&b.raw)), verified));
+                return Ok((RawBlock::Cached(b), verified));
             }
         }
         if perf::enabled() {
@@ -298,6 +310,9 @@ impl SstReader {
                         if !verified {
                             Block::verify(bytes)?;
                             self.mark_verified(idx);
+                            // 本次已校验：返回给调用方的 verified 也要同步为 true，
+                            // 否则首次补齐缓存后调用方还会把同一块再校验一遍。
+                            verified = true;
                         }
                         match normalize_timed(bytes)? {
                             Some(plain) => {
@@ -305,7 +320,7 @@ impl SstReader {
                                 c.insert(
                                     self.sst_id,
                                     idx,
-                                    Arc::new(CachedBlock::new(Arc::clone(&owned))),
+                                    Arc::new(CachedBlock::new_indexed(Arc::clone(&owned))),
                                 );
                                 return Ok((RawBlock::Owned(owned), true));
                             }
@@ -314,7 +329,7 @@ impl SstReader {
                                 c.insert(
                                     self.sst_id,
                                     idx,
-                                    Arc::new(CachedBlock::new(Arc::clone(&owned))),
+                                    Arc::new(CachedBlock::new_indexed(Arc::clone(&owned))),
                                 );
                             }
                         }
@@ -343,7 +358,7 @@ impl SstReader {
                 c.insert(
                     self.sst_id,
                     idx,
-                    Arc::new(CachedBlock::new(Arc::clone(&bytes))),
+                    Arc::new(CachedBlock::new_indexed(Arc::clone(&bytes))),
                 );
                 if was_compressed {
                     return Ok((RawBlock::Owned(bytes), true));
@@ -448,8 +463,11 @@ impl SstReader {
             self.mark_verified(idx); // 一块只校验一次
             Block::parse_assuming_valid(raw.as_slice())?
         };
-        Ok(block
-            .get_value(user_key)?
+        let found = match raw.block_index() {
+            Some(ix) => block.get_value_indexed(user_key, ix)?,
+            None => block.get_value(user_key)?,
+        };
+        Ok(found
             .map(|(seqno, value_ref, inline)| SstValue {
                 value_ref,
                 inline,
@@ -486,8 +504,11 @@ impl SstReader {
             self.mark_verified(idx);
             Block::parse_assuming_valid(raw.as_slice())?
         };
-        Ok(block
-            .get_value_at(user_key, read_seq)?
+        let found = match raw.block_index() {
+            Some(ix) => block.get_value_at_indexed(user_key, read_seq, ix)?,
+            None => block.get_value_at(user_key, read_seq)?,
+        };
+        Ok(found
             .map(|(seqno, value_ref, inline)| SstValue {
                 value_ref,
                 inline,

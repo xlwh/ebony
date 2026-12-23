@@ -197,6 +197,19 @@ impl UnifiedFile for SyncFile {
         Ok(buf)
     }
 
+    fn pread_into(&self, off: u64, buf: &mut [u8]) -> IoResult<usize> {
+        let mut done = 0usize;
+        while done < buf.len() {
+            match self.file.read_at(&mut buf[done..], off + done as u64) {
+                Ok(0) => break, // EOF
+                Ok(n) => done += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(self.err("pread_into", &e)),
+            }
+        }
+        Ok(done)
+    }
+
     fn pwrite(&self, off: u64, buf: &[u8]) -> IoResult<usize> {
         if !self.align.is_aligned(off, buf.len()) {
             return Err(

@@ -306,3 +306,88 @@ P99 中位由 417.9 µs 恶化到 492.5 µs（三轮分别约 418/424/343 → 49
 `compaction_threads=1`**，仅在未来出现压缩明显 CPU-bound、compaction 输入足够大且写入侧
 观察到 compaction 停顿（Stop 水位）时再考虑开启。
 
+
+---
+
+## 8. 读命中优化（readrandom 全线程数反超 RocksDB，同日追加）
+
+目标：`write_memtables=1` 默认口径下 `readrandom` 在 T1/T4/T8/T16 全部超过 RocksDB，
+且不回退 `wm=1` 其他指标。脚本与口径不变（`/root/bench/run_mt_p2.sh`，`WM=1 REPEAT=3`，
+`--num 50000 --reads 50000 --value_size 4096 --inline_max 512 --block_size 16384
+--target_file_size 16777216 --write_buffer 67108864 --bloom_bits 10 --vlog_segment 268435456
+--gc_threshold 0.2 --compression 0 --value_pattern mixed --vlog_compression 0 --vlog_dedup 0
+--vlog_cdc 0 --vlog_delta 0`，`sync=0`，tmpfs `/dev/shm/bench2/mt`，不绑核，`nice -n -20`，
+两侧逐轮交替）。原始数据：`/root/bench/results-2026-12-23-readopt4-wm1/raw.tsv` 与 `env.txt`
+（最终源码二进制；前一轮同口径复测在 `results-2026-12-23-readopt3-wm1`，结论一致）。
+
+### 8.1 readrandom（REPEAT=3 中位数）
+
+| threads | ebony op/s | rocksdb op/s | 比值 | ebony p50 / p99 µs | rocksdb p50 / p99 µs |
+|---|---|---|---|---|---|
+| 1 | 1,156,109 | 729,501 | **1.59×** | 1.0 / 2.4 | 0.9 / 3.6 |
+| 4 | 1,822,490 | 1,411,880 | **1.29×** | 1.4 / 5.1 | 2.1 / 4.8 |
+| 8 | 3,017,514 | 2,158,172 | **1.40×** | 2.0 / 5.6 | 2.9 / 6.6 |
+| 16 | 4,833,305 | 2,755,361 | **1.75×** | 2.6 / 6.7 | 4.5 / 12.4 |
+
+对比本轮起点（TableCache 快照化之前同口径）：readrandom 为 666,587 / 1,470,868 /
+2,028,215 / 1,831,394，比值 0.92 / 1.02 / 0.92 / 0.67 → 本轮全部反超。
+
+其他 `wm=1` 指标（同轮 `readopt4`）：fillrandom T1/T4/T8/T16 为 402k/266k/251k/226k
+（rocksdb 285k/418k/395k/348k，T4-T16 写差距为 P2 前既有口径，本轮未改归档/写路径）；
+readmissing 为 7.9M/15.7M/18.9M/30.8M，全部高于 rocksdb（3.6M/14.2M/17.2M/18.7M）。
+该指标跨轮波动极大（同一 rocksdb 二进制 T8/T16 在 `readopt2` 为 13.0M/15.7M），
+Ebony 未引入新的 miss 路径逻辑（miss 不读 vLog、不建块索引），无结构性回退。
+
+> 口径警告：机器是 4 快核 Zen5 + 8 慢核 Zen5c 的混合核且不绑核，单进程会落到快/慢核，
+> 跨轮可有 ±15% 级波动（同版本 T1 复测见 730k~910k；rocksdb readmissing 见 15.7M↔27.9M）。
+> 上表只做**同轮、交替、REPEAT=3 中位数**比较，不外推到其他口径。
+
+### 8.2 本轮读路径优化项
+
+1. **TableCache 快照两级结构**（`ebony/src/lsm/cache.rs`）：去掉每读一次的全局 `Mutex` +
+   哈希 + `Arc::clone`。改为 `snapshot: CoreLock<Vec<Arc<Entry>>>`（按 `sst_id` 升序），
+   读路径取读守卫后二分并直接借用 `SstReader`（`ReaderRef::Snapshot`），冷门 sst 才走
+   `open_slow`（锁外 open、加锁双检、重建快照）。`Entry::last_used/level` 用原子量；
+   快照读守卫自身无锁。锁序：写快照时在 L4 内再取 L4 快照写锁（同层、固定顺序，见
+   `docs/ops/lock-order.md`）。
+2. **热路径哈希表换 `FastHashMap`**（新增 `ebony/src/types/fast_hash.rs`，截断 FxHash）：
+   `BlockShard`、`TableCacheInner`、vLog 段映射/句柄表。
+3. **点查 `BlockIndex`**（`ebony/src/types/sst_block.rs` + `sst/reader.rs`）：data block 入
+   block cache 时构建一次「扁平 key 数组 + entry 起始偏移」索引，点查二分直接落到目标
+   entry、只解这一条（`decode_entry_rest`）；取代每次「restart 二分重建 key + 块内
+   线性扫描平均 ~8 条全量解码」。索引字节计入 block cache 容量账（`CachedBlock::bytes`），
+   结构损坏导致建索引失败时退回无索引路径。新增单测 `block_index_matches_linear_lookup`
+   与多版本可见性 `block_index_multiversion_visible_seq`。
+4. **单读线程 pread 快路径**（`ebony/src/vlog/reader.rs` + `io` 层 `pread_into`）：
+   冷 T1 perf 采样里内核页错误（mmap 逐页 minor fault）占 ~30% 样本——每条随机读几乎都
+   落在一个还没装进本进程页表的新页上；而多线程共享同一张页表，fault 一次后摊薄。
+   因此按「最近活跃读线程位图」（每线程每 256 次读采样登记一次）选择路径：单线程走
+   `pread_into` + 线程局部 4KB 缓冲（不分配、不清零 4KB）；检测到多线程后全部切回 mmap
+   快路径。A/B（同库冷读）：mmap 417k / 旧 pread 696k / 新 pread 单读路径 ~910k；
+   T4-T16 仍走 mmap 并受益于上面的块索引。
+5. **TableCache 命中时间戳改 RDTSC**（x86_64；非 x86 回退 `Instant`）：命中路径每读一次
+   `Instant::now()`（vDSO `clock_gettime`）在冷 T1 采样里占 ~4%，改 `_rdtsc` 仅 ~3ns。
+6. **CRC32C 4 路 SSE4.2 并行**（`ebony/src/simd.rs`）：`>=1024B` 走 4 路 `crc32q` +
+   `OnceLock<[[u32;256];4]>` 线性移位表合并；正确性由独立逐位参考测试
+   `hw_matches_bitwise_reference`（长度 0..8199、prev ∈ {0, 0xDEADBEEF}）锁定。
+   默认 `vlog_verify_entries=0`（每次读仍逐条验 CRC）语义不变。
+
+### 8.3 已验证并回退/保留的负结果
+
+- **`MAP_POPULATE` 预取页表：回退**。想一次 mmap 批量装 PTE 消掉冷 T1 的 minor fault，
+  实测 T1 反而降到 ~223k（单次 mmap 内批量装 50k 个 PTE 约 150±ms，分摊 ~3µs/页，
+  慢于 lazy fault），`read.log` 里 p50 虽降到 1.2µs 但 `BENCH secs` 被 populate 拉长，
+  故回退，改走上面的单线程 pread 路径。
+- **旧版 `raw_block` 首次补缓存时返回 `verified=false`**：导致同一块刚 mark_verified 后
+  调用方又校验一遍（重复 CRC）；本轮顺手修正为 `verified=true`。
+- **BlockCache 分片 `get` 两次哈希**：`contains_key` + `get_mut` 合并为一次 `get_mut`；
+  计数保留分片结构（`hits/misses/inserts/evictions/bytes_used` 语义不变）。
+
+### 8.4 本轮验证门
+
+- 本地：`cargo test -p ebony --features fault-inject` 全过（lib 单测 + API 契约 +
+  全部集成测试 + doc-tests，含新增 2 个 BlockIndex 单测）；`cargo clippy --workspace
+  --all-targets --features fault-inject` 本轮改动无新增警告（余 3 处为既有 runtime/db
+  告警，未动）；`unsafe` 行数 352（门限 ≤400）。
+- 远端（x86_64）：`cargo build --release -p bench-compare --bin dbcmp` 无 warning；
+  `simd` 模块单测 10 项全过；`WM=1 REPEAT=3` 结果如上。

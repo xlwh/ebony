@@ -54,9 +54,9 @@ worker 与手动维护（`compact_range` / `drop_range` / `drop_prefix` / `backu
 | L2 | `db-compact-mu` | `ebony/src/db.rs` | compaction 串行化（DD-127）：后台 worker 一整轮与手动维护操作互斥。与 `bg-state`、`buf-pool` 同层但**互不嵌套** |
 | L2 | `bg-state` | `ebony/src/db.rs` | 后台 worker 的标志位 + 条件等待（DD-127）。只在等待/唤醒的瞬间持有，**不持它做 IO、不持它取 `db-compact-mu`** |
 | L3 | `db-core` | `ebony/src/db.rs` | `DB` 的 `CoreLock<Core>`（P1-1b 大读者读写锁：读锁共享、写锁串行） |
-| L4 | `table-cache` | `ebony/src/lsm/cache.rs` | `TableCache` 的句柄 LRU（内部 `Mutex`） |
+| L4 | `table-cache` | `ebony/src/lsm/cache.rs` | `TableCache` 内部句柄表（`Mutex<TableCacheInner>`）与**同级快照锁** `snapshot: CoreLock<Vec<Arc<Entry>>>`：读路径只取快照读守卫并二分借用；写路径在持内部 `Mutex` 时取快照写锁重建（固定 L4 inner → L4 snapshot，同层不反向） |
 | L5 | `block-cache` | `ebony/src/lsm/cache.rs` | `BlockCache` 的分片 LRU |
-| L6 | `vlog-read` | `ebony/src/vlog/reader.rs` | vLog 段句柄缓存与读计数 |
+| L6 | `vlog-read` | `ebony/src/vlog/reader.rs` | vLog 段句柄缓存（`Mutex<FastHashMap>`）与段映射表（`CoreLock<FastHashMap>`，读路径取读守卫借用映射）；读计数为线程本地槽位原子量，不加锁 |
 | L7 | `rate-limit` | `ebony/src/io/rate_limit.rs` | 令牌桶 |
 | L8 | `uring` | `ebony/src/io/uring.rs` | io_uring 提交/完成队列 |
 | L9 | `read-watermark` | `ebony/src/watermark.rs` | 快照/watch 的读水位注册表（DD-130/DD-131）：`db-core` 内只做一次计数表的增删查，临界区为纳秒级。与 `watch` 同层但**互不嵌套**；它不反向取 `db-core` |
@@ -98,8 +98,11 @@ vLog fsync 与 WAL fsync 都在释放
 
 - 临界区内**不得做 IO、不得调用外部闭包**。典型正例：`TableCache::get` 未命中时
   **先放锁做 open**，再重新加锁双检插入（否则会出现"持锁 fsync"这类长临界区）。
-- **两把锁不嵌套**：`TableCache::remove` 先放 `table-cache` 锁，再拿 `block-cache`
-  锁清块 —— 严格分离，因此不存在 L4 → L5 的实际嵌套路径。
+- **L4 内部同层嵌套**：`TableCache::publish_snapshot` 在持 `table-cache` 内部锁时取
+  `snapshot` 写锁重建快照（L4 → L4，固定先 inner 后 snapshot；读路径只取 snapshot 读守卫，
+  从不取 inner）。
+- **L4 与 L5 不嵌套**：`TableCache::remove` 先放掉 `table-cache` 锁（连同快照重建），
+  再拿 `block-cache` 锁清块 —— 严格分离，因此不存在 L4 → L5 的实际嵌套路径。
 - **长 IO 不持 `db-core`**（DD-125）：`DB` 的全部写入口都经 `write_staged`，
   flush / compaction 的 SST 写入与重写在 `core` 写锁之外执行。持 `db-write-mu`
   可以跑长 IO（那正是它的用途），但**永远不持 `db-core` 跑长 IO**。

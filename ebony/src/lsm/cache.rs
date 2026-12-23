@@ -20,14 +20,60 @@
 //! meta cache（深层 index/bloom）暂不单独实现：index 与 bloom 已随 reader 常驻
 //! （`resident_max_level` 内的层）或随 LRU 一起回收，单独再做一层收益有限。
 
+use crate::core_lock::{CoreLock, CoreReadGuard};
 use crate::io::IoBackend;
 use crate::lsm::sst::{SstError, SstReader};
-use std::collections::HashMap;
+use crate::types::fast_hash::FastHashMap;
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
+#[cfg(not(target_arch = "x86_64"))]
+use std::time::Instant;
+
+// ---------------------------------------------------------------------------
+// 命中计数（按线程分片；lsm 层不能依赖 metrics（L3），故本地实现）
+// ---------------------------------------------------------------------------
+
+const HIT_SHARDS: usize = 32;
+static NEXT_HIT_SLOT: AtomicUsize = AtomicUsize::new(0);
+
+/// 每个槽位独占 64B 缓存行，避免多线程读命中计数伪共享。
+#[repr(align(64))]
+struct HitShard(AtomicU64);
+
+struct HitCounter {
+    shards: [HitShard; HIT_SHARDS],
+}
+
+impl HitCounter {
+    fn new() -> Self {
+        HitCounter {
+            shards: std::array::from_fn(|_| HitShard(AtomicU64::new(0))),
+        }
+    }
+
+    #[inline]
+    fn slot() -> usize {
+        std::thread_local! {
+            static SLOT: usize = NEXT_HIT_SLOT.fetch_add(1, Ordering::Relaxed) % HIT_SHARDS;
+        }
+        SLOT.with(|s| *s)
+    }
+
+    #[inline]
+    fn bump(&self) {
+        self.shards[Self::slot()].0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn value(&self) -> u64 {
+        self.shards
+            .iter()
+            .map(|s| s.0.load(Ordering::Relaxed))
+            .sum()
+    }
+}
 
 // ---------------------------------------------------------------------------
 // BlockCache（07 篇 §6）
@@ -52,14 +98,29 @@ pub struct BlockKey {
 #[derive(Debug)]
 pub struct CachedBlock {
     pub raw: Arc<Vec<u8>>,
-    /// 计入缓存的字节数。
+    /// 点查 key 索引（仅真实 data block 构建；测试假块/构建失败时为 `None`）。
+    pub index: Option<crate::types::sst_block::BlockIndex>,
+    /// 计入缓存的字节数（含索引）。
     pub bytes: usize,
 }
 
 impl CachedBlock {
     pub fn new(raw: Arc<Vec<u8>>) -> Self {
         let bytes = raw.len();
-        CachedBlock { raw, bytes }
+        CachedBlock {
+            raw,
+            index: None,
+            bytes,
+        }
+    }
+
+    /// 真实 data block 入缓存用：构建点查索引，并把索引字节一并计入容量账。
+    ///
+    /// 结构损坏导致索引构建失败时不报错（读路径本就会在解码时上报），退回无索引路径。
+    pub fn new_indexed(raw: Arc<Vec<u8>>) -> Self {
+        let index = crate::types::sst_block::BlockIndex::build(&raw).ok();
+        let bytes = raw.len() + index.as_ref().map_or(0, |i| i.bytes());
+        CachedBlock { raw, index, bytes }
     }
 }
 
@@ -83,7 +144,7 @@ struct ShardEntry {
 }
 
 struct BlockShard {
-    map: HashMap<BlockKey, ShardEntry>,
+    map: FastHashMap<BlockKey, ShardEntry>,
     /// **惰性 LRU**：可能包含同一 key 的多个（已过期的）记录。
     ///
     /// 命中时只 `push_front` 一条新记录，**不扫描找旧位置** —— 这是 O(1) 的关键。
@@ -92,15 +153,27 @@ struct BlockShard {
     lru: VecDeque<(BlockKey, u64)>,
     used: usize,
     seq: u64,
+    /// 分片内累计的统计：命中路径只在持锁时改这些普通整数，
+    /// 不再每次命中都对全局共享原子做一次 RMW（多线程下是热点缓存行）。
+    hits: u64,
+    misses: u64,
+    inserts: u64,
+    evictions: u64,
+    evict_blocked: u64,
 }
 
 impl BlockShard {
     fn new() -> Self {
         BlockShard {
-            map: HashMap::new(),
+            map: FastHashMap::default(),
             lru: VecDeque::new(),
             used: 0,
             seq: 0,
+            hits: 0,
+            misses: 0,
+            inserts: 0,
+            evictions: 0,
+            evict_blocked: 0,
         }
     }
 
@@ -136,12 +209,6 @@ impl BlockShard {
 pub struct BlockCache {
     shards: Vec<Mutex<BlockShard>>,
     shard_capacity: usize,
-    hits: AtomicU64,
-    misses: AtomicU64,
-    inserts: AtomicU64,
-    evictions: AtomicU64,
-    evict_blocked: AtomicU64,
-    used: AtomicU64,
 }
 
 impl std::fmt::Debug for BlockCache {
@@ -161,12 +228,6 @@ impl BlockCache {
         BlockCache {
             shards: (0..n).map(|_| Mutex::new(BlockShard::new())).collect(),
             shard_capacity,
-            hits: AtomicU64::new(0),
-            misses: AtomicU64::new(0),
-            inserts: AtomicU64::new(0),
-            evictions: AtomicU64::new(0),
-            evict_blocked: AtomicU64::new(0),
-            used: AtomicU64::new(0),
         }
     }
 
@@ -195,26 +256,28 @@ impl BlockCache {
     /// 命中即返回并**pin**（`Arc` 计数 +1）；未命中返回 `None`。
     pub fn get(&self, sst_id: u64, idx: usize) -> Option<Arc<CachedBlock>> {
         if self.shard_capacity == 0 {
-            self.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         }
         let key = BlockKey { sst_id, idx };
         // LOCK-ORDER: L5 block-cache
         let mut sh = self.shard_of(key).lock().expect("block cache 锁中毒");
-        if !sh.map.contains_key(&key) {
-            self.misses.fetch_add(1, Ordering::Relaxed);
-            return None;
-        }
-        // **O(1) 命中路径**：不扫描 LRU 队列，只追加一条带新序号的记录。
-        let s = sh.next_seq();
-        let blk = {
-            let e = sh.map.get_mut(&key).expect("刚判存在");
-            e.seq = s;
-            Arc::clone(&e.blk)
+        // **O(1) 命中路径**：不扫描 LRU 队列，只追加一条带新序号的记录；
+        // 同时只做一次哈希查找（旧实现 contains_key + get_mut 查了两遍）。
+        sh.seq = sh.seq.wrapping_add(1);
+        let s = sh.seq;
+        let blk = match sh.map.get_mut(&key) {
+            Some(e) => {
+                e.seq = s;
+                Arc::clone(&e.blk)
+            }
+            None => {
+                sh.misses += 1;
+                return None;
+            }
         };
         sh.lru.push_front((key, s));
         sh.compact_if_needed();
-        self.hits.fetch_add(1, Ordering::Relaxed);
+        sh.hits += 1;
         Some(blk)
     }
 
@@ -232,7 +295,7 @@ impl BlockCache {
         // 淘汰直到放得下
         while sh.used + blk.bytes > self.shard_capacity {
             let Some((victim, vs)) = sh.lru.pop_back() else {
-                self.evict_blocked.fetch_add(1, Ordering::Relaxed);
+                sh.evict_blocked += 1;
                 return;
             };
             let Some(e) = sh.map.get(&victim) else {
@@ -244,21 +307,18 @@ impl BlockCache {
             if Arc::strong_count(&e.blk) > 1 {
                 // 被读者 pin：放回 LRU 尾，放弃本次插入
                 sh.lru.push_back((victim, vs));
-                self.evict_blocked.fetch_add(1, Ordering::Relaxed);
+                sh.evict_blocked += 1;
                 return;
             }
             let removed = sh.map.remove(&victim).expect("刚查到");
             sh.used = sh.used.saturating_sub(removed.blk.bytes);
-            self.used
-                .fetch_sub(removed.blk.bytes as u64, Ordering::Relaxed);
-            self.evictions.fetch_add(1, Ordering::Relaxed);
+            sh.evictions += 1;
         }
         let s = sh.next_seq();
         sh.used += blk.bytes;
-        self.used.fetch_add(blk.bytes as u64, Ordering::Relaxed);
         sh.lru.push_front((key, s));
         sh.map.insert(key, ShardEntry { blk, seq: s });
-        self.inserts.fetch_add(1, Ordering::Relaxed);
+        sh.inserts += 1;
     }
 
     /// 丢弃某个 SST 的全部缓存块（文件被删除前调用，避免悬空缓存）。
@@ -278,7 +338,6 @@ impl BlockCache {
             for k in victims {
                 if let Some(e) = sh.map.remove(&k) {
                     sh.used = sh.used.saturating_sub(e.blk.bytes);
-                    self.used.fetch_sub(e.blk.bytes as u64, Ordering::Relaxed);
                 }
             }
             // 该 sst 的惰性记录现在都是过期副本，淘汰时会被跳过；
@@ -288,24 +347,27 @@ impl BlockCache {
     }
 
     pub fn stats(&self) -> BlockCacheStats {
-        BlockCacheStats {
-            hits: self.hits.load(Ordering::Relaxed),
-            misses: self.misses.load(Ordering::Relaxed),
-            inserts: self.inserts.load(Ordering::Relaxed),
-            evictions: self.evictions.load(Ordering::Relaxed),
-            evict_blocked: self.evict_blocked.load(Ordering::Relaxed),
-            bytes_used: self.used.load(Ordering::Relaxed),
+        let mut st = BlockCacheStats::default();
+        for shard in &self.shards {
+            // LOCK-ORDER: L5 block-cache
+            let sh = shard.lock().expect("block cache 锁中毒");
+            st.hits += sh.hits;
+            st.misses += sh.misses;
+            st.inserts += sh.inserts;
+            st.evictions += sh.evictions;
+            st.evict_blocked += sh.evict_blocked;
+            st.bytes_used += sh.used as u64;
         }
+        st
     }
 
     /// 命中率（0.0 表示还没有读请求）。
     pub fn hit_ratio(&self) -> f64 {
-        let h = self.hits.load(Ordering::Relaxed);
-        let m = self.misses.load(Ordering::Relaxed);
-        if h + m == 0 {
+        let st = self.stats();
+        if st.hits + st.misses == 0 {
             0.0
         } else {
-            h as f64 / (h + m) as f64
+            st.hits as f64 / (st.hits + st.misses) as f64
         }
     }
 }
@@ -320,31 +382,74 @@ pub struct TableCacheStats {
 }
 
 /// 打开文件数超过上限时，优先淘汰"层级更深、最久未用"的 reader。
-struct Entry {
+///
+/// 快照数组与 LRU 表共享同一份 `Arc<Entry>`：命中路径在快照读守卫里只更新
+/// 两个原子（`last_used` / `level`），不碰 `inner` 互斥锁。
+pub(crate) struct Entry {
+    sst_id: u64,
     reader: Arc<SstReader>,
-    level: u8,
-    last_used: u64,
+    /// 文件所在层（用于淘汰时区分为"常驻层 / 可淘汰层"）。
+    level: AtomicU8,
+    /// 最近一次访问时间（相对 `TableCache::t0` 的纳秒）。
+    last_used: AtomicU64,
+}
+
+impl Entry {
+    #[inline]
+    fn touch(&self, now_ns: u64, level: u8) {
+        self.last_used.store(now_ns, Ordering::Relaxed);
+        if self.level.load(Ordering::Relaxed) != level {
+            self.level.store(level, Ordering::Relaxed);
+        }
+    }
 }
 
 /// 受 `Mutex` 保护的 LRU 状态（`TableCache` 的可变部分）。
 struct TableCacheInner {
-    entries: HashMap<u64, Entry>,
-    clock: u64,
-    hits: u64,
+    entries: FastHashMap<u64, Arc<Entry>>,
     misses: u64,
     evictions: u64,
 }
 
+/// 点查热路径的 reader 借用句柄。
+///
+/// 命中时只持快照的 `CoreLock` 读守卫（读者计数按线程分槽位，不争共享缓存行），
+/// 直接借用 `SstReader`：不拿 `TableCache` 的全局互斥锁、不做哈希、不克隆 `Arc`
+/// （避免多线程在同一个 `Arc` 强计数缓存行上反复 RMW）。
+pub(crate) enum ReaderRef<'a> {
+    /// 借用快照数组里第 `idx` 个条目。
+    Snapshot {
+        guard: CoreReadGuard<'a, Vec<Arc<Entry>>>,
+        idx: usize,
+    },
+    /// 极端情况（并发持续淘汰导致快照里没有）时的自有句柄。
+    Owned(Arc<SstReader>),
+}
+
+impl std::ops::Deref for ReaderRef<'_> {
+    type Target = SstReader;
+    fn deref(&self) -> &SstReader {
+        match self {
+            ReaderRef::Snapshot { guard, idx } => &guard[*idx].reader,
+            ReaderRef::Owned(r) => r,
+        }
+    }
+}
+
 /// SST 句柄缓存。
 ///
-/// # 为什么内部加锁（M0 多语言改造）
+/// # 读路径的两级结构
 ///
-/// 读路径要能 `&self` 并发调用（`DB: Sync`），而 LRU 的 `clock`/`last_used`
-/// 每次访问都要更新 ⇒ 不能只给读锁。折中：
+/// 旧实现每次命中都要拿 `inner` 全局互斥锁 + 哈希查找 + 克隆 `Arc`：多线程点查时
+/// 这把锁是最大的串行点（8 线程采样里 `TableCache::get` 及其锁等待占 ~24% CPU）。
 ///
-/// - **命中**：持锁只做一次 `HashMap` 查找 + 更新 `last_used`（约 50ns）；
-/// - **未命中**：**不持锁做 I/O**（打开文件可能很慢），插入前重新加锁并**双检**
-///   （另一线程可能已打开同一文件），避免重复打开与 fd 泄漏。
+/// 现在拆成两层：
+///
+/// - **快照**（`CoreLock<Vec<Arc<Entry>>>`，按 `sst_id` 升序）：点查走 [`Self::get_ref`]，
+///   只拿读守卫 + 二分查找 + 借用 `SstReader`，读写路径互不争抢；
+/// - **LRU 表**（`Mutex<TableCacheInner>`）：只在未命中打开、淘汰、移除时进入；
+///   所有改动在持锁时重建快照（锁序固定为 `L4 inner → snapshot`），写者串行化，
+///   读者看到的永远是一份完整一致的数组。
 ///
 /// 淘汰只影响"下次要不要重新打开"，不影响正确性；被淘汰的 `SstReader` 只要还有
 /// `Arc` 持有就仍然有效。
@@ -354,6 +459,13 @@ pub struct TableCache {
     max_open: usize,
     resident_max_level: u8,
     inner: Mutex<TableCacheInner>,
+    /// 常驻 reader 快照（见类型文档）。
+    snapshot: CoreLock<Vec<Arc<Entry>>>,
+    /// `last_used` 的单调时钟基准（非 x86_64 回退用；x86_64 直接读 TSC）。
+    #[cfg(not(target_arch = "x86_64"))]
+    t0: Instant,
+    /// 命中计数按线程分片，避免每读一次都对共享缓存行做原子 RMW。
+    hits: HitCounter,
     /// 读路径的 data block 缓存；`None` 表示关闭（容量 0）。
     block_cache: Option<Arc<BlockCache>>,
     /// SST 映射的预读建议（S3，默认 `WillNeed`）。
@@ -398,15 +510,43 @@ impl TableCache {
             max_open,
             resident_max_level,
             inner: Mutex::new(TableCacheInner {
-                entries: HashMap::new(),
-                clock: 0,
-                hits: 0,
+                entries: FastHashMap::default(),
                 misses: 0,
                 evictions: 0,
             }),
+            snapshot: CoreLock::new(Vec::new()),
+            #[cfg(not(target_arch = "x86_64"))]
+            t0: Instant::now(),
+            hits: HitCounter::new(),
             block_cache: None,
             mmap_advice: crate::io::MapAdvice::WillNeed,
         }
+    }
+
+    /// 最近访问时间戳：x86_64 用 RDTSC（~3ns，不经 vDSO 的 `clock_gettime`；
+    /// 命中路径每次读都要更新一次，vDSO 调用在冷 T1 采样里占 ~2%）。
+    /// TSC 只用于 LRU 相对新旧比较，不要求与墙上时间对齐。
+    #[inline]
+    fn now_tick(&self) -> u64 {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let _ = self;
+            // SAFETY: RDTSC 读取 64 位时间戳计数器，无内存副作用，x86_64 恒可用。
+            unsafe { core::arch::x86_64::_rdtsc() }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            self.t0.elapsed().as_nanos() as u64
+        }
+    }
+
+    /// 持 `inner` 锁时重建快照（写者由 `inner` 互斥锁串行化，锁序固定
+    /// `L4 inner → snapshot`，不会与任何"先快照后 inner"的路径成环）。
+    fn publish_snapshot(&self, g: &TableCacheInner) {
+        let mut snap: Vec<Arc<Entry>> = g.entries.values().map(Arc::clone).collect();
+        snap.sort_unstable_by_key(|e| e.sst_id);
+        // LOCK-ORDER: L4 table-cache
+        *self.snapshot.write() = snap;
     }
 
     /// 设置 SST 映射的预读建议（S3）：对之后打开的 reader 生效。
@@ -428,22 +568,79 @@ impl TableCache {
 
     /// 取 reader（未打开则打开并可能触发淘汰）。
     ///
-    /// 并发语义：命中路径只持锁做一次查找；未命中路径**先放锁做 I/O**，再重新加锁
-    /// 双检插入（另一线程可能已打开同一文件，重复打开会泄漏 fd 并让 LRU 计数虚高）。
+    /// 等价于 `get_ref` 后克隆一个 `Arc`（批量读、compaction、GC 这类拿句柄的地方用）；
+    /// 点查热路径直接用 [`Self::get_ref`] 借用，省掉 `Arc` 计数器的跨核争用。
     pub fn get(&self, sst_id: u64, level: u8) -> Result<Arc<SstReader>, SstError> {
-        {
-            let mut g = self.acquire()?;
-            g.clock += 1;
-            let clock = g.clock;
-            if let Some(e) = g.entries.get_mut(&sst_id) {
-                e.last_used = clock;
-                e.level = level;
-                let reader = Arc::clone(&e.reader);
-                // 先结束对 `e`（即 `g.entries`）的借用，再改计数器。
-                g.hits += 1;
-                return Ok(reader);
+        match self.get_ref(sst_id, level)? {
+            ReaderRef::Snapshot { guard, idx } => Ok(Arc::clone(&guard[idx].reader)),
+            ReaderRef::Owned(r) => Ok(r),
+        }
+    }
+
+    /// 点查热路径：命中时只持快照读守卫借用 reader（不拿 `inner` 互斥锁、不克隆 `Arc`）。
+    ///
+    /// 锁序：读守卫（L4 table-cache）持有期间会调用 `SstReader::get_at`，其内再取
+    /// L5 block-cache；与既有 `L4 → L5` 顺序一致，不会成环。
+    pub(crate) fn get_ref(&self, sst_id: u64, level: u8) -> Result<ReaderRef<'_>, SstError> {
+        let mut just_opened = false;
+        for _ in 0..2 {
+            // LOCK-ORDER: L4 table-cache
+            let g = self.snapshot.read();
+            if let Ok(idx) = g.binary_search_by_key(&sst_id, |e| e.sst_id) {
+                g[idx].touch(self.now_tick(), level);
+                if !just_opened {
+                    self.hits.bump();
+                }
+                return Ok(ReaderRef::Snapshot { guard: g, idx });
             }
-            g.misses += 1;
+            drop(g);
+            // 未命中：慢路径打开/插入并重建快照（内部会双检）。
+            let (opened, evicted_immediately) = self.open_slow(sst_id, level)?;
+            just_opened = opened;
+            if let Some(reader) = evicted_immediately {
+                // 刚打开就被常驻层挤出缓存（`max_open` 小于常驻层文件数时会出现）：
+                // 仍要返回可用句柄，只是它不再留在缓存里（与旧 `get` 行为一致）。
+                if !just_opened {
+                    self.hits.bump();
+                }
+                return Ok(ReaderRef::Owned(reader));
+            }
+        }
+        // 极端情况：并发持续淘汰导致刚插入就被挤掉，退回拥有所有权的句柄保证正确性。
+        let reader = {
+            let g = self.acquire()?;
+            match g.entries.get(&sst_id) {
+                Some(e) => {
+                    e.touch(self.now_tick(), level);
+                    Arc::clone(&e.reader)
+                }
+                None => return Err(SstError::Corrupt(format!("sst {sst_id} 打开后未留在缓存"))),
+            }
+        };
+        if !just_opened {
+            self.hits.bump();
+        }
+        Ok(ReaderRef::Owned(reader))
+    }
+
+    /// 未命中路径：不持锁打开文件，再持锁双检插入 + 淘汰 + 重建快照。
+    /// 返回 `(本次是否真的打开了文件, 刚打开就被挤出缓存时的自有句柄)`。
+    fn open_slow(
+        &self,
+        sst_id: u64,
+        level: u8,
+    ) -> Result<(bool, Option<Arc<SstReader>>), SstError> {
+        let need_open = {
+            let mut g = self.acquire()?;
+            if g.entries.contains_key(&sst_id) {
+                false
+            } else {
+                g.misses += 1;
+                true
+            }
+        };
+        if !need_open {
+            return Ok((false, None));
         }
         // 未命中：**不持锁**打开文件（open + 读 footer 是真实 IO）。
         let path = self.dir.join(format!("{sst_id:08}.sst"));
@@ -454,24 +651,31 @@ impl TableCache {
             self.block_cache.clone(),
             self.mmap_advice,
         )?);
+        let fallback = Arc::clone(&reader);
         {
             let mut g = self.acquire()?;
             // 双检：并发下可能已被别人插入，复用它并丢弃本次打开的 reader。
-            if let Some(e) = g.entries.get(&sst_id) {
-                return Ok(Arc::clone(&e.reader));
+            if g.entries.contains_key(&sst_id) {
+                return Ok((false, None));
             }
-            let clock = g.clock;
+            let now = self.now_tick();
             g.entries.insert(
                 sst_id,
-                Entry {
-                    reader: Arc::clone(&reader),
-                    level,
-                    last_used: clock,
-                },
+                Arc::new(Entry {
+                    sst_id,
+                    reader,
+                    level: AtomicU8::new(level),
+                    last_used: AtomicU64::new(now),
+                }),
             );
             evict_if_needed(&mut g, self.max_open, self.resident_max_level);
+            let retained = g.entries.contains_key(&sst_id);
+            self.publish_snapshot(&g);
+            if !retained {
+                return Ok((true, Some(fallback)));
+            }
         }
-        Ok(reader)
+        Ok((true, None))
     }
 
     /// 显式移除（文件已删除时调用）。
@@ -483,7 +687,9 @@ impl TableCache {
     /// 因此同属 L2 而不嵌套。
     pub fn remove(&self, sst_id: u64) {
         if let Ok(mut g) = self.acquire() {
-            g.entries.remove(&sst_id);
+            if g.entries.remove(&sst_id).is_some() {
+                self.publish_snapshot(&g);
+            }
         }
         if let Some(c) = &self.block_cache {
             c.drop_sst(sst_id);
@@ -493,7 +699,12 @@ impl TableCache {
     /// 移除所有 `level > keep_level` 的 reader（compaction 后清理深层句柄）。
     pub fn retain_levels_up_to(&self, keep_level: u8) {
         if let Ok(mut g) = self.acquire() {
-            g.entries.retain(|_, e| e.level <= keep_level);
+            let before = g.entries.len();
+            g.entries
+                .retain(|_, e| e.level.load(Ordering::Relaxed) <= keep_level);
+            if g.entries.len() != before {
+                self.publish_snapshot(&g);
+            }
         }
     }
 
@@ -510,17 +721,12 @@ impl TableCache {
     pub fn stats(&self) -> TableCacheStats {
         match self.acquire() {
             Ok(g) => TableCacheStats {
-                hits: g.hits,
+                hits: self.hits.value(),
                 misses: g.misses,
                 evictions: g.evictions,
                 open: g.entries.len() as u64,
             },
-            Err(_) => TableCacheStats {
-                hits: 0,
-                misses: 0,
-                evictions: 0,
-                open: 0,
-            },
+            Err(_) => TableCacheStats::default(),
         }
     }
 }
@@ -532,8 +738,8 @@ fn evict_if_needed(inner: &mut TableCacheInner, max_open: usize, resident_max_le
         let victim = inner
             .entries
             .iter()
-            .filter(|(_, e)| e.level > resident_max_level)
-            .min_by_key(|(_, e)| e.last_used)
+            .filter(|(_, e)| e.level.load(Ordering::Relaxed) > resident_max_level)
+            .min_by_key(|(_, e)| e.last_used.load(Ordering::Relaxed))
             .map(|(id, _)| *id)
             // 非常驻层已经空了（典型场景：`compaction_enabled=false` 时文件全在
             // L0，而 L0/L1 是常驻层）⇒ **退化为淘汰任意层的 LRU**。
@@ -545,7 +751,7 @@ fn evict_if_needed(inner: &mut TableCacheInner, max_open: usize, resident_max_le
                 inner
                     .entries
                     .iter()
-                    .min_by_key(|(_, e)| e.last_used)
+                    .min_by_key(|(_, e)| e.last_used.load(Ordering::Relaxed))
                     .map(|(id, _)| *id)
             });
         match victim {

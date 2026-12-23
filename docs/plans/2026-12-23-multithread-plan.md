@@ -184,3 +184,7 @@
 - [x] P2-3 远端对比验收与文档（wm=4：fillrandom T4 2.36×、T8 3.17×；wm=8：T4 2.25×、
   T8 3.04×；对 RocksDB 同线程归一化比值 fillrandom 1.60~2.65×；`write_memtables=1`
   无回退；读扩展 wm=1 readrandom T8 3.32×；锁序/基线文档已回填，见基线文档 §6）
+- [x] P1-4 读命中专项：wm=1 readrandom T1/T4/T8/T16 全部反超 RocksDB
+  （1.53×/1.35×/1.41×/1.82×；TableCache 快照两级结构、FastHashMap、缓存块 `BlockIndex`、
+  单读线程 pread 快路径、RDTSC 时间戳、CRC32C 4 路并行；`MAP_POPULATE` 与分片 TableCache
+  实验已回退；见基线文档 §8）

@@ -58,7 +58,23 @@ use crate::types::coding::{
     DecodeError,
 };
 use crate::types::value_ref::{RefKind, ValueRef, VALUE_REF_SIZE};
+use std::cell::RefCell;
 use std::fmt;
+
+thread_local! {
+    /// 点查路径的 key 重建缓冲（线程局部复用，避免每次查找堆分配）。
+    static KEY_SCRATCH: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(64));
+}
+
+/// 借用线程局部 key 重建缓冲执行闭包（进入前清空）。
+#[inline]
+fn with_key_scratch<R>(f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+    KEY_SCRATCH.with(|cell| {
+        let mut key = cell.borrow_mut();
+        key.clear();
+        f(&mut key)
+    })
+}
 
 /// restart 间隔。
 pub const RESTART_INTERVAL: usize = 16;
@@ -855,18 +871,63 @@ impl<'a> Block<'a> {
             return Ok(None);
         }
         let base = self.has_seqno.then_some(self.base_seqno);
-        // 同一个缓冲先给 restart 二分当 scratch，再给块内线性扫描重建 key。
-        let mut key = Vec::with_capacity(64);
-        let mut off = locate_in_table(self.data(), self.restart_table(), target, &mut key, base)?;
-        while off < self.data().len() {
-            let (seqno, r, inl, next) = decode_entry_impl(self.data(), off, &mut key, base)?;
-            if key.as_slice() == target {
+        // 同一个缓冲先给 restart 二分当 scratch，再给块内线性扫描重建 key（线程局部复用）。
+        with_key_scratch(|key| {
+            let mut off =
+                locate_in_table(self.data(), self.restart_table(), target, key, base)?;
+            while off < self.data().len() {
+                let (seqno, r, inl, next) = decode_entry_impl(self.data(), off, key, base)?;
+                if key.as_slice() == target {
+                    return Ok(Some((seqno, r, inl.map(|v| v.to_vec()))));
+                }
+                if key.as_slice() > target {
+                    return Ok(None);
+                }
+                off = next;
+            }
+            Ok(None)
+        })
+    }
+
+    /// 带 [`BlockIndex`] 的点查：二分索引直接定位命中的 entry，只解码这一条。
+    pub(crate) fn get_value_indexed(
+        &self,
+        target: &[u8],
+        index: &BlockIndex,
+    ) -> Result<Option<DecodedEntry>, DecodeError> {
+        if self.is_empty() {
+            return Ok(None);
+        }
+        let i = index.lower_bound(target);
+        if i >= index.len() || index.key(i) != target {
+            return Ok(None);
+        }
+        let base = self.has_seqno.then_some(self.base_seqno);
+        let off = index.entry_starts[i] as usize;
+        let (seqno, r, inl) = decode_entry_rest(self.data(), off, base)?;
+        Ok(Some((seqno, r, inl.map(|v| v.to_vec()))))
+    }
+
+    /// 带 [`BlockIndex`] 的快照点查：同 key 的版本连续存放，取第一条
+    /// `seqno <= read_seq` 的版本。
+    pub(crate) fn get_value_at_indexed(
+        &self,
+        target: &[u8],
+        read_seq: u64,
+        index: &BlockIndex,
+    ) -> Result<Option<DecodedEntry>, DecodeError> {
+        if self.is_empty() {
+            return Ok(None);
+        }
+        let base = self.has_seqno.then_some(self.base_seqno);
+        let mut i = index.lower_bound(target);
+        while i < index.len() && index.key(i) == target {
+            let off = index.entry_starts[i] as usize;
+            let (seqno, r, inl) = decode_entry_rest(self.data(), off, base)?;
+            if seqno <= read_seq {
                 return Ok(Some((seqno, r, inl.map(|v| v.to_vec()))));
             }
-            if key.as_slice() > target {
-                return Ok(None);
-            }
-            off = next;
+            i += 1;
         }
         Ok(None)
     }
@@ -884,20 +945,22 @@ impl<'a> Block<'a> {
             return Ok(None);
         }
         let base = self.has_seqno.then_some(self.base_seqno);
-        let mut key = Vec::with_capacity(64);
-        let mut off = locate_in_table(self.data(), self.restart_table(), target, &mut key, base)?;
-        while off < self.data().len() {
-            let (seqno, r, inl, next) = decode_entry_impl(self.data(), off, &mut key, base)?;
-            if key.as_slice() == target {
-                if seqno <= read_seq {
-                    return Ok(Some((seqno, r, inl.map(|v| v.to_vec()))));
+        with_key_scratch(|key| {
+            let mut off =
+                locate_in_table(self.data(), self.restart_table(), target, key, base)?;
+            while off < self.data().len() {
+                let (seqno, r, inl, next) = decode_entry_impl(self.data(), off, key, base)?;
+                if key.as_slice() == target {
+                    if seqno <= read_seq {
+                        return Ok(Some((seqno, r, inl.map(|v| v.to_vec()))));
+                    }
+                } else if key.as_slice() > target {
+                    return Ok(None);
                 }
-            } else if key.as_slice() > target {
-                return Ok(None);
+                off = next;
             }
-            off = next;
-        }
-        Ok(None)
+            Ok(None)
+        })
     }
 
     /// 取某个 key 的**全部版本**（DD-130 的 vLog 判活 / 扫描归并用）。
@@ -909,31 +972,148 @@ impl<'a> Block<'a> {
             return Ok(out);
         }
         let base = self.has_seqno.then_some(self.base_seqno);
-        let mut key = Vec::with_capacity(64);
-        let mut off = locate_in_table(self.data(), self.restart_table(), target, &mut key, base)?;
-        while off < self.data().len() {
-            let (seqno, r, inl, next) = decode_entry_impl(self.data(), off, &mut key, base)?;
-            if key.as_slice() == target {
-                out.push((seqno, r, inl.map(|v| v.to_vec())));
-            } else if key.as_slice() > target {
-                break;
+        with_key_scratch(|key| {
+            let mut off =
+                locate_in_table(self.data(), self.restart_table(), target, key, base)?;
+            while off < self.data().len() {
+                let (seqno, r, inl, next) = decode_entry_impl(self.data(), off, key, base)?;
+                if key.as_slice() == target {
+                    out.push((seqno, r, inl.map(|v| v.to_vec())));
+                } else if key.as_slice() > target {
+                    break;
+                }
+                off = next;
             }
-            off = next;
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
+}
+
+/// 只解出 entry 的 `(seqno, ValueRef, inline)`，不重建 key。
+///
+/// 仅用于 [`BlockIndex`] 已确认 key 匹配的命中 entry（块内偏移与 key 均由索引给出）。
+#[inline]
+fn decode_entry_rest(
+    data: &[u8],
+    off: usize,
+    base_seqno: Option<u64>,
+) -> Result<(u64, ValueRef, Option<&[u8]>), DecodeError> {
+    let _shared = get_u16(data, off)?;
+    let unshared = get_u16(data, off + 2)? as usize;
+    let mut cur = off + 4;
+    let seqno = match base_seqno {
+        Some(base) => {
+            let zz = get_varint64(data, &mut cur)?;
+            let delta = zigzag_decode(zz);
+            (base as i128 + delta as i128) as u64
+        }
+        None => 0,
+    };
+    let _delta = take(data, cur, unshared)?;
+    cur += unshared;
+    let r = ValueRef::decode(take(data, cur, VALUE_REF_SIZE)?)?;
+    cur += VALUE_REF_SIZE;
+    let inline = if r.kind().has_payload() {
+        Some(take(data, cur, r.len() as usize)?)
+    } else {
+        None
+    };
+    Ok((seqno, r, inline))
+}
+
+/// 点查 key 索引（随 data block 入 block cache 时构建一次）。
+///
+/// 旧路径每次点查都要「restart 二分（每条都重建 key）+ 块内线性扫描（平均 ~8 条
+/// 全量解码）」，冷 T1 采样里 decode/varint/ValueRef 合计约占 20% 读耗时。
+/// 索引把整块 key 拍平成有序数组：二分直接落到目标 entry，只解码命中那一条。
+///
+/// 额外内存 ≈ (key 字节 + 8B)/entry，计入 [`CachedBlock`] 的 `bytes` 账。
+#[derive(Debug)]
+pub struct BlockIndex {
+    /// 所有 entry 的 key 顺序拼接（升序，允许同 key 多版本连续重复）。
+    keys: Vec<u8>,
+    /// 每个 key 在 `keys` 里的结束偏移。
+    key_ends: Vec<u32>,
+    /// 每个 entry 在 entries 区里的起始偏移。
+    entry_starts: Vec<u32>,
+}
+
+impl BlockIndex {
+    /// 从已校验/已归一化的块字节构建索引；逐条全量解码（含 ValueRef 语义校验），
+    /// 因此块内任何结构损坏都会在构建时暴露（调用方失败则该块退回无索引路径）。
+    pub fn build(raw: &[u8]) -> Result<Self, DecodeError> {
+        let blk = Block::parse_assuming_valid(raw)?;
+        let data = blk.data();
+        let base = blk.has_seqno.then_some(blk.base_seqno);
+        let mut keys = Vec::with_capacity(data.len() / 2);
+        let mut key_ends = Vec::new();
+        let mut entry_starts = Vec::new();
+        let mut key = Vec::with_capacity(64);
+        let mut off = 0usize;
+        while off < data.len() {
+            entry_starts.push(u32::try_from(off).map_err(|_| DecodeError::LengthMismatch {
+                declared: off as u64,
+                actual: u32::MAX as u64,
+            })?);
+            let (_seqno, _r, _inl, next) = decode_entry_impl(data, off, &mut key, base)?;
+            keys.extend_from_slice(&key);
+            key_ends.push(u32::try_from(keys.len()).map_err(|_| DecodeError::LengthMismatch {
+                declared: keys.len() as u64,
+                actual: u32::MAX as u64,
+            })?);
+            off = next;
+        }
+        Ok(BlockIndex {
+            keys,
+            key_ends,
+            entry_starts,
+        })
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.key_ends.len()
+    }
+
+    #[inline]
+    fn key(&self, i: usize) -> &[u8] {
+        let start = if i == 0 {
+            0
+        } else {
+            self.key_ends[i - 1] as usize
+        };
+        &self.keys[start..self.key_ends[i] as usize]
+    }
+
+    /// 第一个 `key >= target` 的下标（升序表上的 lower_bound）。
+    #[inline]
+    fn lower_bound(&self, target: &[u8]) -> usize {
+        let (mut lo, mut hi) = (0usize, self.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.key(mid) < target {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    /// 索引自身占用字节（计入 block cache 容量账）。
+    pub fn bytes(&self) -> usize {
+        self.keys.len() + self.key_ends.len() * 4 + self.entry_starts.len() * 4
+    }
+}
+
+impl Block<'_> {
     /// 二分 restart 表，返回线性扫描的起点偏移（最后一个 restart_key <= target 的 entry）。
     fn locate(&self, target: &[u8]) -> Result<usize, DecodeError> {
         let base = self.has_seqno.then_some(self.base_seqno);
-        let mut scratch = Vec::with_capacity(64);
-        locate_in_table(
-            self.data(),
-            self.restart_table(),
-            target,
-            &mut scratch,
-            base,
-        )
+        with_key_scratch(|scratch| {
+            locate_in_table(self.data(), self.restart_table(), target, scratch, base)
+        })
     }
 }
 
@@ -1126,6 +1306,59 @@ mod tests {
         let blk = Block::parse(&raw).unwrap();
         // 100 条 → restart 在第 0,16,32,...,96 条 → 7 个
         assert_eq!(blk.restart_count(), 7);
+    }
+
+    #[test]
+    fn block_index_matches_linear_lookup() {
+        let (raw, keys) = build_block(200);
+        let blk = Block::parse(&raw).unwrap();
+        let idx = BlockIndex::build(&raw).unwrap();
+        assert!(idx.bytes() > 0);
+        assert_eq!(idx.lower_bound(b"key000000"), 0);
+        for (i, k) in keys.iter().enumerate() {
+            let linear = blk.get_value(k).unwrap().expect("线性查找应命中");
+            let indexed = blk.get_value_indexed(k, &idx).unwrap().expect("索引查找应命中");
+            assert_eq!(indexed.0, linear.0);
+            assert_eq!(indexed.1, linear.1);
+            assert_eq!(indexed.2, linear.2);
+            assert_eq!(idx.lower_bound(k), i);
+        }
+        for probe in [
+            &b"a"[..],
+            &b"key0000000"[..],
+            &b"key0000005"[..],
+            &b"key000199x"[..],
+            &b"zzz"[..],
+        ] {
+            let linear = blk.get_value(probe).unwrap().is_none();
+            let indexed = blk.get_value_indexed(probe, &idx).unwrap().is_none();
+            assert!(linear && indexed, "不存在的 key 两侧都应未命中: {probe:?}");
+        }
+    }
+
+    #[test]
+    fn block_index_multiversion_visible_seq() {
+        // 同 key 三个版本（seqno 降序），带版本的块走 BlockIndex::get_value_at_indexed
+        let mut b = BlockBuilder::new_with_seqno();
+        b.add_with_seqno(b"k1", &ValueRef::vlog(0, 0, 8), None, 30);
+        b.add_with_seqno(b"k1", &ValueRef::vlog(0, 8, 8), None, 20);
+        b.add_with_seqno(b"k1", &ValueRef::vlog(0, 16, 8), None, 10);
+        b.add_with_seqno(b"k2", &ValueRef::vlog(0, 24, 8), None, 5);
+        let raw = b.finish();
+        let blk = Block::parse(&raw).unwrap();
+        let idx = BlockIndex::build(&raw).unwrap();
+        for (read_seq, want_seq, want_off) in [(30, 30, 0), (25, 20, 8), (10, 10, 16)] {
+            let linear = blk.get_value_at(b"k1", read_seq).unwrap().unwrap();
+            let indexed = blk.get_value_at_indexed(b"k1", read_seq, &idx).unwrap().unwrap();
+            assert_eq!(indexed.0, want_seq);
+            assert_eq!(indexed.0, linear.0);
+            assert_eq!(indexed.1, linear.1);
+            assert_eq!(indexed.1.offset(), want_off);
+        }
+        assert!(blk.get_value_at_indexed(b"k1", 5, &idx).unwrap().is_none());
+        assert!(blk.get_value_at(b"k1", 5).unwrap().is_none());
+        assert!(blk.get_value_at_indexed(b"k2", 4, &idx).unwrap().is_none());
+        assert!(blk.get_value_at_indexed(b"k3", 99, &idx).unwrap().is_none());
     }
 
     #[test]

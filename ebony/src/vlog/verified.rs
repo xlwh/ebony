@@ -25,7 +25,6 @@
 //! 查集合反而更亏。所以设了长度门槛 [`SKIP_CRC_MIN_LEN`]，小值一律照常校验。
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 /// 值长度达到这个阈值才启用"跳过 CRC"。
@@ -34,14 +33,19 @@ use std::sync::Mutex;
 /// 100B 的 CRC 只要约 10ns，查集合反而亏。取 1KB 作为保守分界。
 pub const SKIP_CRC_MIN_LEN: u32 = 1024;
 
-const SHARDS: usize = 16;
+const SHARDS: usize = 64;
+
+struct VerifiedShard {
+    set: HashSet<(u32, u64)>,
+    /// 分片内累计计数：命中路径在持锁时改普通整数，避免全局原子成为热点。
+    skipped: u64,
+    inserted: u64,
+}
 
 /// 分片 + 有界集合：记录哪些 `(seg_id, offset)` 已经通过 CRC 校验。
 pub struct VerifiedSet {
-    shards: Vec<Mutex<HashSet<(u32, u64)>>>,
+    shards: Vec<Mutex<VerifiedShard>>,
     cap_per_shard: usize,
-    skipped: AtomicU64,
-    inserted: AtomicU64,
 }
 
 impl std::fmt::Debug for VerifiedSet {
@@ -58,14 +62,20 @@ impl VerifiedSet {
     pub fn new(capacity: usize) -> Self {
         let n = SHARDS;
         VerifiedSet {
-            shards: (0..n).map(|_| Mutex::new(HashSet::new())).collect(),
+            shards: (0..n)
+                .map(|_| {
+                    Mutex::new(VerifiedShard {
+                        set: HashSet::new(),
+                        skipped: 0,
+                        inserted: 0,
+                    })
+                })
+                .collect(),
             cap_per_shard: capacity / n,
-            skipped: AtomicU64::new(0),
-            inserted: AtomicU64::new(0),
         }
     }
 
-    fn shard_of(&self, seg_id: u32, offset: u64) -> &Mutex<HashSet<(u32, u64)>> {
+    fn shard_of(&self, seg_id: u32, offset: u64) -> &Mutex<VerifiedShard> {
         // 完整 finalizer：offset 是 4 字节对齐的，低位恒为 0，
         // 只做线性组合会让所有条目挤进 1/4 的分片（DD-088 踩过）。
         let mut h = (seg_id as u64)
@@ -86,11 +96,10 @@ impl VerifiedSet {
         }
         let shard = self.shard_of(seg_id, offset);
         // LOCK-ORDER: L6 vlog-read
-        let sh = shard.lock().expect("verified 集合锁中毒");
-        let hit = sh.contains(&(seg_id, offset));
-        drop(sh);
+        let mut sh = shard.lock().expect("verified 集合锁中毒");
+        let hit = sh.set.contains(&(seg_id, offset));
         if hit {
-            self.skipped.fetch_add(1, Ordering::Relaxed);
+            sh.skipped += 1;
         }
         hit
     }
@@ -103,12 +112,12 @@ impl VerifiedSet {
         let shard = self.shard_of(seg_id, offset);
         // LOCK-ORDER: L6 vlog-read
         let mut sh = shard.lock().expect("verified 锁中毒");
-        if sh.len() >= self.cap_per_shard {
+        if sh.set.len() >= self.cap_per_shard {
             // 满了就整片清空：记录是幂等的，丢掉只是下次重新校验一遍，不影响正确性。
-            sh.clear();
+            sh.set.clear();
         }
-        if sh.insert((seg_id, offset)) {
-            self.inserted.fetch_add(1, Ordering::Relaxed);
+        if sh.set.insert((seg_id, offset)) {
+            sh.inserted += 1;
         }
     }
 
@@ -117,26 +126,32 @@ impl VerifiedSet {
         for shard in &self.shards {
             // LOCK-ORDER: L6 vlog-read
             let mut sh = shard.lock().expect("verified 集合锁中毒");
-            if sh.iter().any(|(s, _)| *s == seg_id) {
-                sh.retain(|(s, _)| *s != seg_id);
+            if sh.set.iter().any(|(s, _)| *s == seg_id) {
+                sh.set.retain(|(s, _)| *s != seg_id);
             }
         }
     }
 
     /// 因已校验而跳过 CRC 的次数。
     pub fn skipped(&self) -> u64 {
-        self.skipped.load(Ordering::Relaxed)
+        self.shards
+            .iter()
+            .map(|s| {
+                // LOCK-ORDER: L6 vlog-read
+                s.lock().expect("verified 集合锁中毒").skipped
+            })
+            .sum()
     }
 
     /// 已记录的条目数（近似，逐片累加）。
     pub fn len(&self) -> usize {
-        let mut n = 0;
-        for shard in &self.shards {
-            // LOCK-ORDER: L6 vlog-read
-            let g = shard.lock().expect("verified 集合锁中毒");
-            n += g.len();
-        }
-        n
+        self.shards
+            .iter()
+            .map(|s| {
+                // LOCK-ORDER: L6 vlog-read
+                s.lock().expect("verified 集合锁中毒").set.len()
+            })
+            .sum()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -198,7 +213,7 @@ mod tests {
         for s in &v.shards {
             // LOCK-ORDER: L6 vlog-read
             let g = s.lock().unwrap();
-            if !g.is_empty() {
+            if !g.set.is_empty() {
                 used += 1;
             }
         }

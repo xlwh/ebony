@@ -262,6 +262,11 @@ enum BlockSrc {
     Mapped { off: u64, len: usize },
     /// 自有 payload：压缩块解压结果，或没有 mmap 时的 `pread` 结果。
     Owned { bytes: Arc<Vec<u8>>, len: usize },
+    /// block cache 命中：直接持有缓存条目（`len` 是 entries 区终点）。
+    Cached {
+        blk: Arc<crate::lsm::cache::CachedBlock>,
+        len: usize,
+    },
 }
 
 /// SST 正向游标：一次只驻留一个 block，**块内逐条惰性解码**。
@@ -323,6 +328,7 @@ impl SstCursor {
         let payload = match &self.src {
             BlockSrc::Mapped { off, len } => self.reader.mapped_slice(*off, *len).unwrap_or(&[]),
             BlockSrc::Owned { bytes, len } => &bytes[..*len],
+            BlockSrc::Cached { blk, len } => &blk.raw[..*len],
             BlockSrc::None => return &[],
         };
         &payload[self.entries_start..self.entries_end]
@@ -364,6 +370,10 @@ impl SstCursor {
                 len: self.entries_end,
                 bytes,
             },
+            (None, RawBlock::Cached(blk)) => BlockSrc::Cached {
+                len: self.entries_end,
+                blk,
+            },
         };
         Ok(())
     }
@@ -386,6 +396,7 @@ impl SstCursor {
         let payload: &[u8] = match src {
             BlockSrc::Mapped { off, len } => reader.mapped_slice(*off, *len).unwrap_or(&[]),
             BlockSrc::Owned { bytes, len } => &bytes[..*len],
+            BlockSrc::Cached { blk, len } => &blk.raw[..*len],
             BlockSrc::None => return Ok(false),
         };
         let data = &payload[*entries_start..*entries_end];
@@ -457,6 +468,7 @@ impl SstCursor {
         let payload: &[u8] = match src {
             BlockSrc::Mapped { off, len } => reader.mapped_slice(*off, *len).unwrap_or(&[]),
             BlockSrc::Owned { bytes, len } => &bytes[..*len],
+            BlockSrc::Cached { blk, len } => &blk.raw[..*len],
             BlockSrc::None => return Ok(()),
         };
         let data = &payload[*entries_start..*entries_end];
