@@ -3,7 +3,8 @@
 #
 # 对齐原则（11 篇 §9 + KPI 报告 §3.2 的映射表）：
 #   1. **参数逐项配平**（阈值/段大小/块大小/写缓冲/bloom/压缩/同步写）
-#   2. **单线程**（Ebony 是单线程引擎；db_bench 用 --threads=1 才可比）
+#   2. **并发口径一致**（db_bench `--threads=T` 时每线程执行 num/reads 次，
+#      ebony 侧 `dbcmp --threads $THREADS` 与之一致；默认 1 保持历史单线程口径）
 #   3. **同样的 workload 语义**（fillseq/fillrandom/readrandom/readmissing/seekrandom）
 #   4. **同样的 IO 计量**（都读 /proc/<pid>/io 的 write_bytes/read_bytes）
 #   5. **可重复的测量**（绑核 + 多次重复取中位数，报变异系数 CV）—— M0
@@ -23,7 +24,7 @@ READS=${READS:-20000}
 SEEK=${SEEK:-256}
 SEEK_READS=${SEEK_READS:-1000}
 OUT=${OUT:-$BASE/results}
-THREADS=1
+THREADS=${THREADS:-1}
 # 绑核：远程机 load 常年 20+，不绑核时延迟分位数会混入调度抖动。
 TASKSET_CPU=${TASKSET_CPU:-}
 # 重复次数：同一 workload 跑 k 次取中位数，并报 CV（要求 <5%）。
@@ -70,6 +71,7 @@ VDELTA=${VDELTA:-0}
 VDELTA_MIN_LEN=${VDELTA_MIN_LEN:-256}
 
 EBN_COMMON=(--num "$NUM" --value_size "$VSIZE" --inline_max "$MIN_BLOB"
+  --threads "$THREADS"
   --block_size "$BLOCK" --target_file_size "$TARGET_FILE" --write_buffer "$WRITE_BUF"
   --bloom_bits "$BLOOM" --vlog_segment "$BLOB_FILE" --gc_threshold 0.2
   --compression "$COMP" --value_pattern "$VPAT"

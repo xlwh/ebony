@@ -133,6 +133,9 @@ struct Args {
     /// `fillasync` 的提交组大小 K：每 K 条 `write_async` 后只 `wait` 最后一次
     /// fsync。K=1 等价于逐条同步写。
     async_group: u64,
+    /// 并发线程数（与 db_bench `--threads` 同语义：每线程执行 `num`/`reads`
+    /// 次，总操作数 = threads×）。默认 1，历史单线程口径不变。
+    threads: usize,
 }
 
 impl Default for Args {
@@ -171,6 +174,7 @@ impl Default for Args {
             mmap_advice: ebony::options::MapAdvice::WillNeed,
             group_commit: true,
             async_group: 32,
+            threads: 1,
             sync: false,
             flush_sync: true,
             compaction_sync: true,
@@ -264,6 +268,7 @@ fn parse_args() -> Args {
             "--bg_flush" => a.bg_flush = v().parse::<u8>().unwrap_or(1) != 0,
             "--gc_auto" => a.gc_auto = v().parse::<u8>().unwrap_or(1) != 0,
             "--compaction_threads" => a.compaction_threads = v().parse().unwrap_or(1),
+            "--threads" => a.threads = v().parse().unwrap_or(1).max(1),
             other => {
                 eprintln!("未知参数: {other}");
                 std::process::exit(2);
@@ -432,6 +437,42 @@ impl Rng {
     }
 }
 
+/// 每个线程独立种子：t=0 保持历史单线程种子不变。
+fn thread_seed(base: u64, t: usize) -> u64 {
+    base ^ (t as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+/// 多线程执行器：每个线程返回 `(ops, 延迟样本, 附加计数)`，主线程合并。
+/// 用 `Barrier` 对齐起跑，避免首线程提前计入时间。
+fn parallel_run<F>(threads: usize, f: F) -> (u64, Vec<u64>, u64)
+where
+    F: Fn(usize, std::sync::Arc<std::sync::Barrier>) -> (u64, Vec<u64>, u64) + Sync,
+{
+    if threads <= 1 {
+        let b = std::sync::Arc::new(std::sync::Barrier::new(1));
+        return f(0, b);
+    }
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(threads));
+    let results: Vec<(u64, Vec<u64>, u64)> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..threads)
+            .map(|t| {
+                let b = barrier.clone();
+                let fr = &f;
+                s.spawn(move || fr(t, b))
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().expect("工作线程异常")).collect()
+    });
+    let (mut ops, mut extra) = (0u64, 0u64);
+    let mut lat = Vec::new();
+    for (o, l, e) in results {
+        ops += o;
+        extra += e;
+        lat.extend(l);
+    }
+    (ops, lat, extra)
+}
+
 /// 读 `/proc/self/io` 的某个计数（Linux；其他平台返回 0）。
 fn proc_io(field: &str) -> u64 {
     let Ok(s) = std::fs::read_to_string("/proc/self/io") else {
@@ -541,10 +582,11 @@ fn main() {
     let a = parse_args();
     let mut vgen = ValueGen::new(a.value_pattern, a.value_size);
     eprintln!(
-        "# value_pattern {} value_size {} value_zstd_ratio {:.2} (zstd -1, n=8)",
+        "# value_pattern {} value_size {} value_zstd_ratio {:.2} (zstd -1, n=8) threads {}",
         a.value_pattern.name(),
         a.value_size,
-        value_zstd_ratio(a.value_pattern, a.value_size)
+        value_zstd_ratio(a.value_pattern, a.value_size),
+        a.threads
     );
 
     let w0 = proc_io("write_bytes");
@@ -560,14 +602,20 @@ fn main() {
                 let _ = std::fs::remove_dir_all(&a.db);
             }
             let db = DB::open(opts(&a)).expect("打开 DB 失败");
-            let mut lat = Vec::with_capacity(a.num as usize);
-            for i in 0..a.num {
-                let k = key_of(i);
-                let s = Instant::now();
-                let v = vgen.next_value();
-                db.put(&k, v).expect("put 失败");
-                lat.push(s.elapsed().as_nanos() as u64);
-            }
+            let (pat, vsize, n) = (a.value_pattern, a.value_size, a.num);
+            let (ops, lat, _) = parallel_run(a.threads, |_t, barrier| {
+                let mut vgen = ValueGen::new(pat, vsize);
+                let mut lat = Vec::with_capacity(n as usize);
+                barrier.wait();
+                for i in 0..n {
+                    let k = key_of(i);
+                    let s = Instant::now();
+                    let v = vgen.next_value();
+                    db.put(&k, v).expect("put 失败");
+                    lat.push(s.elapsed().as_nanos() as u64);
+                }
+                (n, lat, 0)
+            });
             let t = Instant::now();
             db.flush().expect("flush 失败");
             let flush_secs = t.elapsed().as_secs_f64();
@@ -580,22 +628,28 @@ fn main() {
                 "# flush_secs {flush_secs:.3} close_secs {:.3}",
                 t.elapsed().as_secs_f64()
             );
-            (a.num, lat)
+            (ops, lat)
         }
         "fillrandom" => {
             if !a.use_existing_db {
                 let _ = std::fs::remove_dir_all(&a.db);
             }
             let db = DB::open(opts(&a)).expect("打开 DB 失败");
-            let mut rng = Rng(0xA5A5_5A5A_C3C3_3C3C);
-            let mut lat = Vec::with_capacity(a.num as usize);
-            for _ in 0..a.num {
-                let k = key_of(rng.below(a.num));
-                let s = Instant::now();
-                let v = vgen.next_value();
-                db.put(&k, v).expect("put 失败");
-                lat.push(s.elapsed().as_nanos() as u64);
-            }
+            let (pat, vsize, n) = (a.value_pattern, a.value_size, a.num);
+            let (ops, lat, _) = parallel_run(a.threads, |t, barrier| {
+                let mut vgen = ValueGen::new(pat, vsize);
+                let mut rng = Rng(thread_seed(0xA5A5_5A5A_C3C3_3C3C, t));
+                let mut lat = Vec::with_capacity(n as usize);
+                barrier.wait();
+                for _ in 0..n {
+                    let k = key_of(rng.below(n));
+                    let s = Instant::now();
+                    let v = vgen.next_value();
+                    db.put(&k, v).expect("put 失败");
+                    lat.push(s.elapsed().as_nanos() as u64);
+                }
+                (n, lat, 0)
+            });
             let t = Instant::now();
             db.flush().expect("flush 失败");
             let flush_secs = t.elapsed().as_secs_f64();
@@ -608,9 +662,10 @@ fn main() {
                 "# flush_secs {flush_secs:.3} close_secs {:.3}",
                 t.elapsed().as_secs_f64()
             );
-            (a.num, lat)
+            (ops, lat)
         }
         "fillasync" => {
+            assert_eq!(a.threads, 1, "fillasync 暂只支持 --threads 1");
             // F3 组提交专项：每 K 条 `write_async` 只等最后一次 fsync。
             // K=1 退化为"逐条同步写"，可与 `--sync 1 fillseq` 对齐比较。
             if !a.use_existing_db {
@@ -662,47 +717,55 @@ fn main() {
         "readrandom" | "readmissing" => {
             assert!(a.use_existing_db, "读测试需要 --use_existing_db 1");
             let db = DB::open(opts(&a)).expect("打开 DB 失败");
-            let mut rng = Rng(0xDEAD_BEEF_1234_5678);
-            let mut lat = Vec::with_capacity(a.reads as usize);
-            let mut hit = 0u64;
-            for _ in 0..a.reads {
-                // readmissing：从 [num, 2*num) 取，必不命中
-                let idx = if a.benchmarks == "readmissing" {
-                    a.num + rng.below(a.num)
-                } else {
-                    rng.below(a.num)
-                };
-                let k = key_of(idx);
-                let s = Instant::now();
-                let got = db.get(&k).expect("get 失败");
-                lat.push(s.elapsed().as_nanos() as u64);
-                if got.is_some() {
-                    hit += 1;
+            let missing = a.benchmarks == "readmissing";
+            let (num, reads) = (a.num, a.reads);
+            let (ops, lat, hits) = parallel_run(a.threads, |t, barrier| {
+                let mut rng = Rng(thread_seed(0xDEAD_BEEF_1234_5678, t));
+                let mut lat = Vec::with_capacity(reads as usize);
+                let mut hit = 0u64;
+                barrier.wait();
+                for _ in 0..reads {
+                    // readmissing：从 [num, 2*num) 取，必不命中
+                    let idx = if missing { num + rng.below(num) } else { rng.below(num) };
+                    let k = key_of(idx);
+                    let s = Instant::now();
+                    let got = db.get(&k).expect("get 失败");
+                    lat.push(s.elapsed().as_nanos() as u64);
+                    if got.is_some() {
+                        hit += 1;
+                    }
                 }
-            }
-            eprintln!("# 命中 {hit}/{}", a.reads);
-            (a.reads, lat)
+                (reads, lat, hit)
+            });
+            eprintln!("# 命中 {hits}/{ops}");
+            (ops, lat)
         }
         "seekrandom" => {
             assert!(a.use_existing_db, "读测试需要 --use_existing_db 1");
             let db = DB::open(opts(&a)).expect("打开 DB 失败");
-            let mut rng = Rng(0x1234_5678_9ABC_DEF0);
-            let mut lat = Vec::with_capacity(a.reads as usize);
-            let mut got = 0u64;
-            for _ in 0..a.reads {
-                let start = rng.below(a.num);
-                let s = Instant::now();
-                // 顺序读 seek_nexts 条：用 scan_range 表达"从某 key 起的一段"
-                let lo = key_of(start);
-                let hi = key_of((start + a.seek_nexts).min(a.num));
-                let rows = db.scan_range(&lo, &hi).expect("scan_range 失败");
-                got += rows.len() as u64;
-                lat.push(s.elapsed().as_nanos() as u64);
-            }
-            eprintln!("# 扫描到 {got} 条（目标 {}）", a.reads * a.seek_nexts);
-            (a.reads, lat)
+            let (num, reads, nexts) = (a.num, a.reads, a.seek_nexts);
+            let (ops, lat, got) = parallel_run(a.threads, |t, barrier| {
+                let mut rng = Rng(thread_seed(0x1234_5678_9ABC_DEF0, t));
+                let mut lat = Vec::with_capacity(reads as usize);
+                let mut got = 0u64;
+                barrier.wait();
+                for _ in 0..reads {
+                    let start = rng.below(num);
+                    let s = Instant::now();
+                    // 顺序读 seek_nexts 条：用 scan_range 表达"从某 key 起的一段"
+                    let lo = key_of(start);
+                    let hi = key_of((start + nexts).min(num));
+                    let rows = db.scan_range(&lo, &hi).expect("scan_range 失败");
+                    got += rows.len() as u64;
+                    lat.push(s.elapsed().as_nanos() as u64);
+                }
+                (reads, lat, got)
+            });
+            eprintln!("# 扫描到 {got} 条（目标 {}）", ops * nexts);
+            (ops, lat)
         }
         "gc" => {
+            assert_eq!(a.threads, 1, "gc 暂只支持 --threads 1");
             // S5：GC 单轮耗时。需要已有库（`--use_existing_db 1`），用来对比
             // "逐条探测两遍" 与 "一遍判活 + 位图" 的差距。
             assert!(a.use_existing_db, "gc 测试需要 --use_existing_db 1");
