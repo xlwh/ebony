@@ -2550,10 +2550,10 @@ impl Core {
     /// `core` 写锁）天然互斥，因此不需要额外的暂停协议。
     ///
     /// 返回 [`FastOutcome::Fallback`] 时尚未做任何可见修改；资格检查覆盖：
-    /// 多分片未开、内存模式/只读、存在变更订阅者（投递需按 seqno 串行）、
-    /// 停顿水位非 None、imm 队列满、内存预算到、WAL 逼近上限，以及 vLog 不能
-    /// 原地追加（压缩/去重/CDC/delta 开启、无活跃段或剩余空间不足，需慢路径
-    /// 滚动新段并登记 manifest）。
+    /// 内存模式/只读、存在变更订阅者（投递需按 seqno 串行）、
+    /// 停顿水位非 None、imm 队列满、内存预算到、WAL 逼近上限、多分片+承诺持久化
+    /// （单段 vLog 同步目标无法覆盖多活跃段），以及 vLog 不能原地追加（压缩/去重/
+    /// CDC/delta 开启、无活跃段或剩余空间不足，需慢路径滚动新段并登记 manifest）。
     ///
     /// 订阅相关说明：`DB::subscribe`/`watch` 持 `core` **写守卫**注册订阅，本
     /// 路径持 `core` **读守卫**，两者天然互斥；注册完成后本路径的
@@ -2600,7 +2600,7 @@ impl Core {
             )));
         }
         let nmem = self.mems.len();
-        if nmem <= 1
+        if nmem == 0
             || self.opts.in_memory
             || self.opts.read_only
             || self.watchers.has_subscribers()
@@ -6673,7 +6673,7 @@ pub struct DB {
     commits: Arc<CommitState>,
     /// 与 `Core` 同一个 IO 后端：锁外 fsync 之后要触发 C3 崩溃点（DD-028）。
     io: Arc<dyn IoBackend>,
-    /// 单条写是否启用快路径（P2）：`write_memtables > 1` 且非内存模式/非只读。
+    /// 单条写是否启用快路径（P2）：非内存模式/非只读（单分片同样走快路径）。
     fast_write: bool,
 }
 
@@ -6709,8 +6709,7 @@ impl DB {
         let want_bg_flush = core.opts.background_flush && !core.opts.read_only;
         let commits = Arc::clone(&core.commits);
         let io = Arc::clone(&core.io);
-        let fast_write =
-            core.opts.write_memtables > 1 && !core.opts.in_memory && !core.opts.read_only;
+        let fast_write = !core.opts.in_memory && !core.opts.read_only;
         let core = Arc::new(CoreLock::new(core));
         let compact_mu = Arc::new(Mutex::new(()));
         let bg = if want_bg {
@@ -7506,10 +7505,11 @@ impl DB {
 
     // ---- 写（串行 / P2 快路径） ----
     //
-    // `write_memtables == 1` 时全部走 `write_staged`：写者用独立的 `write_mu`
+    // 单条 put/put_with_ttl/delete 先试快路径（`core` 读守卫 + 分片锁，与慢路径
+    // 的写锁天然互斥）；不适合时回退 `write_staged`：写者用独立的 `write_mu`
     // 串行化，flush / compaction 的长 IO 在释放 `core` 写锁后执行，读者不被阻塞
-    // （DD-125）。`write_memtables > 1` 时单条 put/put_with_ttl/delete 先试快路径
-    // （`core` 读守卫 + 分片锁，与慢路径的写锁天然互斥）；不适合时回退慢路径。
+    // （DD-125）。`write_memtables == 1` 同样是快路径（单 memtable 分片），避免
+    // 多线程写者在全局 `write_mu` + `core` 写锁上串行退化。
 
     /// 单条写快路径（P2）：`Ok(true)` = 已完成，`Ok(false)` = 回退 `write_staged`。
     fn try_fast_write(

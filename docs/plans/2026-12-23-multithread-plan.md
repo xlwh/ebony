@@ -188,3 +188,7 @@
   （1.53×/1.35×/1.41×/1.82×；TableCache 快照两级结构、FastHashMap、缓存块 `BlockIndex`、
   单读线程 pread 快路径、RDTSC 时间戳、CRC32C 4 路并行；`MAP_POPULATE` 与分片 TableCache
   实验已回退；见基线文档 §8）
+- [x] P1-5 fillrandom 写路径专项：wm=1 下单条写也启用既有快路径（去掉全局 `write_mu` +
+  `core` 写锁串行化与逐条 `WalBatch`/`relieve` 开销，单 memtable 分片用 L14 分片锁）；
+  fillrandom T1/T4/T8/T16 1.71×/1.73×/1.33×/1.37× 全部反超 RocksDB，readrandom 保持全胜；
+  见基线文档 §8.5

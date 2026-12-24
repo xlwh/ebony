@@ -333,7 +333,7 @@ P99 中位由 417.9 µs 恶化到 492.5 µs（三轮分别约 418/424/343 → 49
 2,028,215 / 1,831,394，比值 0.92 / 1.02 / 0.92 / 0.67 → 本轮全部反超。
 
 其他 `wm=1` 指标（同轮 `readopt4`）：fillrandom T1/T4/T8/T16 为 402k/266k/251k/226k
-（rocksdb 285k/418k/395k/348k，T4-T16 写差距为 P2 前既有口径，本轮未改归档/写路径）；
+（rocksdb 285k/418k/395k/348k；T4-T16 写差距由 §8.5 的单条写快路径修复）；
 readmissing 为 7.9M/15.7M/18.9M/30.8M，全部高于 rocksdb（3.6M/14.2M/17.2M/18.7M）。
 该指标跨轮波动极大（同一 rocksdb 二进制 T8/T16 在 `readopt2` 为 13.0M/15.7M），
 Ebony 未引入新的 miss 路径逻辑（miss 不读 vLog、不建块索引），无结构性回退。
@@ -391,3 +391,31 @@ Ebony 未引入新的 miss 路径逻辑（miss 不读 vLog、不建块索引）�
   告警，未动）；`unsafe` 行数 352（门限 ≤400）。
 - 远端（x86_64）：`cargo build --release -p bench-compare --bin dbcmp` 无 warning；
   `simd` 模块单测 10 项全过；`WM=1 REPEAT=3` 结果如上。
+
+### 8.5 fillrandom 写性能专项（2026-12-24，`wm=1`）
+
+**问题**：`write_memtables=1` 时单条 `put`/`delete` 不走快路径，全部进入
+`write_staged`：写者串行抢全局 `write_mu` 与 `core` 写锁，每 op 还要两次
+`relieve()` 水位扫描与 `WalBatch`/`Vec` 分配；`fillrandom` 写吞吐随线程数下降
+（402k → 266k → 251k → 226k）。
+
+**改动**：`fast_write` 改为「非内存模式且非只读」即启用（不再要求
+`write_memtables > 1`），单 memtable 分片走既有快路径：`core` 读守卫下锁外编码 →
+vLog 分片预留+pwrite → WAL `add_single` → 单分片 L14 锁插 memtable；回退条件
+（订阅者/停顿水位/imm 队列/内存预算/WAL 热/多分片+同步写/vLog 需滚段）保持不变，
+锁序未新增（见 `docs/ops/lock-order.md`）。WAL 单条记录与慢路径逐字节相同。
+
+**结果**（同口径官方脚本 `WM=1 REPEAT=3`，结果目录
+`/root/bench/results-2026-12-24-fillopt1-wm1`，REPEAT=3 中位数）：
+
+| threads | fillrandom ebony op/s | rocksdb op/s | 比值 | ebony p50 / p99 µs | rocksdb p50 / p99 µs |
+|---|---|---|---|---|---|
+| 1 | 486,985 | 284,618 | **1.71×** | 1.5 / 3.6 | 1.8 / 4.7 |
+| 4 | 694,724 | 401,610 | **1.73×** | 4.3 / 11.2 | 5.6 / 14.3 |
+| 8 | 528,924 | 397,148 | **1.33×** | 13.4 / 28.9 | 12.8 / 28.9 |
+| 16 | 483,032 | 353,621 | **1.37×** | 30.3 / 70.4 | 28.8 / 62.9 |
+
+同轮读指标无结构性回退：`readrandom` 1.65×/1.15×/1.43×/1.73×（全部高于 RocksDB）；
+`readmissing` 2.55×/1.12×/1.00×/2.01×（T8 与 RocksDB 基本持平 18.66M vs 18.68M，
+该指标跨轮波动大，未改 miss 路径）。本地全量测试（含 concurrency/crash/group_commit）
+全过；clippy 无新增警告；`unsafe` 352/400。

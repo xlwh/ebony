@@ -75,7 +75,8 @@ worker 与手动维护（`compact_range` / `drop_range` / `drop_prefix` / `backu
 `db-core` → `vlog-read`；`db-core` → `rate-limit`；`db-core` → `watch`
 （订阅投递只做非阻塞入队；注册表与队列同级，且不反向获取 `db-core`）；
 `db-write-mu` → `wal-sync-mu` → `wal-sync-mark`（组提交，DD-132）。
-P2 快路径（`write_memtables > 1` 的单条写）在 `db-core` **读守卫**内按下列顺序短暂取锁，
+单条写快路径（`write_memtables >= 1` 均启用；wm=1 时 memtable 与 vLog 均为单分片，
+取的是分片数组的下标 0）在 `db-core` **读守卫**内按下列顺序短暂取锁，
 各锁互不嵌套：先 `vlog-writer`（L15，只锁命中的条带做偏移预留，pwrite 在锁外）、再
 `wal-writer`（L17，在其内分配 seqno、追加 WAL 并登记 L12 `wal-sync-mark`，跨函数固定
 顺序 L17 → L12）；随后在**锁外**对 `mem-shard` 做只读乐观检索，再取 `mem-shard`（L14）
