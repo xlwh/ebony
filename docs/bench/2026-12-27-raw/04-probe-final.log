@@ -1,0 +1,56 @@
+=== final probe (sticky 1/8 sampling) 2026-12-26T11:46:25+08:00 ===
+### random+zstd old rep1
+# value_pattern random value_size 4096 value_zstd_ratio 1.00 (zstd -1, n=8) threads 1
+# flush_secs 0.017 close_secs 0.000
+BENCH	fillrandom	ops	100000	secs	0.661	ops_per_s	151244	p50_us	6.1	p99_us	8.2	p999_us	34.5	max_us	308.6	read_bytes	0	write_bytes	0
+### random+zstd new rep1
+# value_pattern random value_size 4096 value_zstd_ratio 1.00 (zstd -1, n=8) threads 1
+# flush_secs 0.018 close_secs 0.000
+BENCH	fillrandom	ops	100000	secs	0.394	ops_per_s	253940	p50_us	3.4	p99_us	5.6	p999_us	28.9	max_us	291.5	read_bytes	0	write_bytes	0
+### random+zstd old rep2
+# value_pattern random value_size 4096 value_zstd_ratio 1.00 (zstd -1, n=8) threads 1
+# flush_secs 0.017 close_secs 0.000
+BENCH	fillrandom	ops	100000	secs	0.656	ops_per_s	152433	p50_us	6.1	p99_us	8.2	p999_us	31.7	max_us	267.0	read_bytes	0	write_bytes	0
+### random+zstd new rep2
+# value_pattern random value_size 4096 value_zstd_ratio 1.00 (zstd -1, n=8) threads 1
+# flush_secs 0.019 close_secs 0.000
+BENCH	fillrandom	ops	100000	secs	0.381	ops_per_s	262452	p50_us	3.3	p99_us	5.4	p999_us	28.9	max_us	263.1	read_bytes	0	write_bytes	0
+### random+zstd old rep3
+# value_pattern random value_size 4096 value_zstd_ratio 1.00 (zstd -1, n=8) threads 1
+# flush_secs 0.018 close_secs 0.000
+BENCH	fillrandom	ops	100000	secs	0.659	ops_per_s	151747	p50_us	6.1	p99_us	8.2	p999_us	31.6	max_us	273.0	read_bytes	0	write_bytes	0
+### random+zstd new rep3
+# value_pattern random value_size 4096 value_zstd_ratio 1.00 (zstd -1, n=8) threads 1
+# flush_secs 0.019 close_secs 0.000
+BENCH	fillrandom	ops	100000	secs	0.385	ops_per_s	259870	p50_us	3.3	p99_us	5.4	p999_us	28.9	max_us	261.5	read_bytes	0	write_bytes	0
+### mixed+zstd old rep1
+# value_pattern mixed value_size 4096 value_zstd_ratio 2.13 (zstd -1, n=8) threads 1
+# vlog_compression ratio 2.124 compressed 192822353 uncompressed 409600000 decompress_errors 0
+# flush_secs 0.020 close_secs 0.000
+BENCH	fillrandom	ops	100000	secs	1.106	ops_per_s	90437	p50_us	10.6	p99_us	13.2	p999_us	36.8	max_us	315.5	read_bytes	0	write_bytes	0
+### mixed+zstd new rep1
+# value_pattern mixed value_size 4096 value_zstd_ratio 2.13 (zstd -1, n=8) threads 1
+# vlog_compression ratio 2.124 compressed 192822353 uncompressed 409600000 decompress_errors 0
+# flush_secs 0.020 close_secs 0.000
+BENCH	fillrandom	ops	100000	secs	1.135	ops_per_s	88087	p50_us	10.9	p99_us	13.3	p999_us	36.2	max_us	299.7	read_bytes	0	write_bytes	0
+### mixed+zstd old rep2
+# value_pattern mixed value_size 4096 value_zstd_ratio 2.13 (zstd -1, n=8) threads 1
+# vlog_compression ratio 2.124 compressed 192822353 uncompressed 409600000 decompress_errors 0
+# flush_secs 0.019 close_secs 0.000
+BENCH	fillrandom	ops	100000	secs	1.101	ops_per_s	90846	p50_us	10.5	p99_us	12.9	p999_us	34.3	max_us	299.1	read_bytes	0	write_bytes	0
+### mixed+zstd new rep2
+# value_pattern mixed value_size 4096 value_zstd_ratio 2.13 (zstd -1, n=8) threads 1
+# vlog_compression ratio 2.124 compressed 192822353 uncompressed 409600000 decompress_errors 0
+# flush_secs 0.019 close_secs 0.000
+BENCH	fillrandom	ops	100000	secs	1.143	ops_per_s	87481	p50_us	10.9	p99_us	13.5	p999_us	33.7	max_us	329.7	read_bytes	0	write_bytes	0
+### mixed+zstd old rep3
+# value_pattern mixed value_size 4096 value_zstd_ratio 2.13 (zstd -1, n=8) threads 1
+# vlog_compression ratio 2.124 compressed 192822353 uncompressed 409600000 decompress_errors 0
+# flush_secs 0.019 close_secs 0.000
+BENCH	fillrandom	ops	100000	secs	1.100	ops_per_s	90889	p50_us	10.5	p99_us	13.0	p999_us	34.2	max_us	411.3	read_bytes	0	write_bytes	0
+### mixed+zstd new rep3
+# value_pattern mixed value_size 4096 value_zstd_ratio 2.13 (zstd -1, n=8) threads 1
+# vlog_compression ratio 2.124 compressed 192822353 uncompressed 409600000 decompress_errors 0
+# flush_secs 0.019 close_secs 0.000
+BENCH	fillrandom	ops	100000	secs	1.133	ops_per_s	88244	p50_us	10.8	p99_us	13.3	p999_us	36.3	max_us	300.4	read_bytes	0	write_bytes	0
+DONE

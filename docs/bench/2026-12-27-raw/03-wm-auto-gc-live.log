@@ -1,0 +1,52 @@
+=== E2. write_memtables=0 auto (fixed dbcmp passthrough) 2026-12-26T11:43:14+08:00 ===
+### E2 wm=1 rep=1
+# value_pattern mixed value_size 4096 value_zstd_ratio 2.13 (zstd -1, n=8) threads 8
+# flush_secs 0.024 close_secs 0.000
+BENCH	fillrandom	ops	240000	secs	0.451	ops_per_s	532704	p50_us	13.7	p99_us	28.8	p999_us	104.0	max_us	387.7	read_bytes	0	write_bytes	0
+### E2 wm=0 rep=1
+# value_pattern mixed value_size 4096 value_zstd_ratio 2.13 (zstd -1, n=8) threads 8
+# flush_secs 0.014 close_secs 0.000
+BENCH	fillrandom	ops	240000	secs	0.153	ops_per_s	1572383	p50_us	3.6	p99_us	7.7	p999_us	101.6	max_us	980.4	read_bytes	0	write_bytes	0
+### E2 wm=8 rep=1
+# value_pattern mixed value_size 4096 value_zstd_ratio 2.13 (zstd -1, n=8) threads 8
+# flush_secs 0.014 close_secs 0.000
+BENCH	fillrandom	ops	240000	secs	0.156	ops_per_s	1540438	p50_us	3.6	p99_us	8.4	p999_us	104.8	max_us	2401.4	read_bytes	0	write_bytes	0
+### E2 wm=1 rep=2
+# value_pattern mixed value_size 4096 value_zstd_ratio 2.13 (zstd -1, n=8) threads 8
+# flush_secs 0.024 close_secs 0.000
+BENCH	fillrandom	ops	240000	secs	0.447	ops_per_s	537031	p50_us	13.5	p99_us	23.4	p999_us	105.7	max_us	1076.0	read_bytes	0	write_bytes	0
+### E2 wm=0 rep=2
+# value_pattern mixed value_size 4096 value_zstd_ratio 2.13 (zstd -1, n=8) threads 8
+# flush_secs 0.011 close_secs 0.000
+BENCH	fillrandom	ops	240000	secs	0.436	ops_per_s	550286	p50_us	3.6	p99_us	113.0	p999_us	206.8	max_us	6179.1	read_bytes	0	write_bytes	0
+### E2 wm=8 rep=2
+# value_pattern mixed value_size 4096 value_zstd_ratio 2.13 (zstd -1, n=8) threads 8
+# flush_secs 0.011 close_secs 0.000
+BENCH	fillrandom	ops	240000	secs	0.152	ops_per_s	1577507	p50_us	3.5	p99_us	7.4	p999_us	103.1	max_us	3169.2	read_bytes	0	write_bytes	0
+### E2 wm=1 rep=3
+# value_pattern mixed value_size 4096 value_zstd_ratio 2.13 (zstd -1, n=8) threads 8
+# flush_secs 0.024 close_secs 0.000
+BENCH	fillrandom	ops	240000	secs	0.604	ops_per_s	397639	p50_us	14.0	p99_us	68.2	p999_us	121.3	max_us	7856.2	read_bytes	0	write_bytes	0
+### E2 wm=0 rep=3
+# value_pattern mixed value_size 4096 value_zstd_ratio 2.13 (zstd -1, n=8) threads 8
+# flush_secs 0.014 close_secs 0.000
+BENCH	fillrandom	ops	240000	secs	0.461	ops_per_s	520425	p50_us	3.8	p99_us	164.4	p999_us	168.4	max_us	3923.2	read_bytes	0	write_bytes	0
+### E2 wm=8 rep=3
+# value_pattern mixed value_size 4096 value_zstd_ratio 2.13 (zstd -1, n=8) threads 8
+# flush_secs 0.011 close_secs 0.000
+BENCH	fillrandom	ops	240000	secs	0.372	ops_per_s	644654	p50_us	3.5	p99_us	112.4	p999_us	168.4	max_us	8749.2	read_bytes	0	write_bytes	0
+
+=== F. gc_live（活跃写自动 GC / 冷压缩）===
+### gc_live auto=0 cold=0
+after_writes dir_bytes 372956524 gc_auto_runs 0 gc_runs 0 moved_bytes 0 garbage 26291511
+after_idle dir_bytes 372956524 gc_auto_runs 0 gc_runs 0 moved_bytes 0 garbage 26291511 files 17 after_fill 248547713
+verify ok
+### gc_live auto=1 cold=0
+after_writes dir_bytes 363121435 gc_auto_runs 1 gc_runs 1 moved_bytes 23527424 garbage 45744708
+after_idle dir_bytes 262676881 gc_auto_runs 9 gc_runs 9 moved_bytes 189722624 garbage 11809804 files 13 after_fill 248547713
+verify ok
+### gc_live auto=1 cold=1
+after_writes dir_bytes 350522283 gc_auto_runs 1 gc_runs 1 moved_bytes 10919471 garbage 43969049
+after_idle dir_bytes 161074938 gc_auto_runs 9 gc_runs 9 moved_bytes 88049589 garbage 10064044 files 10 after_fill 248547713
+verify ok
+=== DONE 2026-12-26T11:43:52+08:00 ===

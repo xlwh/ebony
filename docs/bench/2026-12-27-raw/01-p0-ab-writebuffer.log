@@ -1,0 +1,178 @@
+=== ENV 2026-12-26T11:34:25+08:00 ===
+Linux zhb-G1619-05 7.0.0-48-generic #48-Ubuntu SMP PREEMPT_DYNAMIC Wed Dec  2 13:12:37 UTC 2026 x86_64 GNU/Linux
+old_sha 1c90d44df8b0b8cceb0cab981d499b33c92060813fd747f6320eb4a0ffaabc0b  /root/bench/dbcmp.old-0dd7bcd
+new_sha 3cd92ea35ff2e66ac1580c3ac1d3132869c071c7e772e40af56ab0d7d7703e88  /root/bench/ebony2/target/release/dbcmp
+
+=== A. 压缩读路径（P0-1 线程本地解压器/零清零）===
+### A build zstd db (new)
+# value_pattern mixed value_size 4096 value_zstd_ratio 2.13 (zstd -1, n=8) threads 1
+# vlog_compression ratio 2.124 compressed 385644650 uncompressed 819200000 decompress_errors 0
+# flush_secs 0.047 close_secs 0.000
+BENCH	fillrandom	ops	200000	secs	2.947	ops_per_s	67860	p50_us	14.2	p99_us	17.3	p999_us	39.5	max_us	310.5	read_bytes	0	write_bytes	0
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:02.96
+	Maximum resident set size (kbytes): 25232
+### A readrandom zstd old rep1
+# value_pattern mixed value_size 4096 value_zstd_ratio 2.13 (zstd -1, n=8) threads 1
+# 命中 12642/20000
+BENCH	readrandom	ops	20000	secs	0.074	ops_per_s	271911	p50_us	4.7	p99_us	9.5	p999_us	50.9	max_us	173.1	read_bytes	0	write_bytes	0
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:00.07
+	Maximum resident set size (kbytes): 15068
+### A readrandom zstd new rep1
+# value_pattern mixed value_size 4096 value_zstd_ratio 2.13 (zstd -1, n=8) threads 1
+# 命中 12642/20000
+BENCH	readrandom	ops	20000	secs	0.072	ops_per_s	279319	p50_us	4.6	p99_us	10.4	p999_us	49.4	max_us	169.4	read_bytes	0	write_bytes	0
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:00.07
+	Maximum resident set size (kbytes): 15280
+### A readrandom zstd old rep2
+# value_pattern mixed value_size 4096 value_zstd_ratio 2.13 (zstd -1, n=8) threads 1
+# 命中 12642/20000
+BENCH	readrandom	ops	20000	secs	0.073	ops_per_s	275024	p50_us	4.7	p99_us	9.0	p999_us	50.8	max_us	175.1	read_bytes	0	write_bytes	0
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:00.07
+	Maximum resident set size (kbytes): 15092
+### A readrandom zstd new rep2
+# value_pattern mixed value_size 4096 value_zstd_ratio 2.13 (zstd -1, n=8) threads 1
+# 命中 12642/20000
+BENCH	readrandom	ops	20000	secs	0.070	ops_per_s	285270	p50_us	4.5	p99_us	8.5	p999_us	49.3	max_us	225.3	read_bytes	0	write_bytes	0
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:00.07
+	Maximum resident set size (kbytes): 15324
+### A readrandom zstd old rep3
+# value_pattern mixed value_size 4096 value_zstd_ratio 2.13 (zstd -1, n=8) threads 1
+# 命中 12642/20000
+BENCH	readrandom	ops	20000	secs	0.073	ops_per_s	275821	p50_us	4.7	p99_us	9.2	p999_us	51.0	max_us	171.2	read_bytes	0	write_bytes	0
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:00.07
+	Maximum resident set size (kbytes): 15384
+### A readrandom zstd new rep3
+# value_pattern mixed value_size 4096 value_zstd_ratio 2.13 (zstd -1, n=8) threads 1
+# 命中 12642/20000
+BENCH	readrandom	ops	20000	secs	0.070	ops_per_s	285163	p50_us	4.5	p99_us	9.3	p999_us	49.7	max_us	174.5	read_bytes	0	write_bytes	0
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:00.07
+	Maximum resident set size (kbytes): 15500
+### A seekrandom zstd old rep1
+# value_pattern mixed value_size 4096 value_zstd_ratio 2.13 (zstd -1, n=8) threads 1
+# 扫描到 161619 条（目标 256000）
+BENCH	seekrandom	ops	1000	secs	0.740	ops_per_s	1351	p50_us	734.7	p99_us	819.4	p999_us	850.6	max_us	1124.3	read_bytes	0	write_bytes	0
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:00.74
+	Maximum resident set size (kbytes): 8212
+### A seekrandom zstd new rep1
+# value_pattern mixed value_size 4096 value_zstd_ratio 2.13 (zstd -1, n=8) threads 1
+# 扫描到 161619 条（目标 256000）
+BENCH	seekrandom	ops	1000	secs	0.707	ops_per_s	1414	p50_us	701.9	p99_us	775.4	p999_us	822.1	max_us	1067.6	read_bytes	0	write_bytes	0
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:00.71
+	Maximum resident set size (kbytes): 8060
+### A seekrandom zstd old rep2
+# value_pattern mixed value_size 4096 value_zstd_ratio 2.13 (zstd -1, n=8) threads 1
+# 扫描到 161619 条（目标 256000）
+BENCH	seekrandom	ops	1000	secs	0.739	ops_per_s	1354	p50_us	733.2	p99_us	812.6	p999_us	847.3	max_us	1118.0	read_bytes	0	write_bytes	0
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:00.74
+	Maximum resident set size (kbytes): 8304
+### A seekrandom zstd new rep2
+# value_pattern mixed value_size 4096 value_zstd_ratio 2.13 (zstd -1, n=8) threads 1
+# 扫描到 161619 条（目标 256000）
+BENCH	seekrandom	ops	1000	secs	0.707	ops_per_s	1415	p50_us	701.6	p99_us	775.1	p999_us	816.2	max_us	1094.8	read_bytes	0	write_bytes	0
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:00.71
+	Maximum resident set size (kbytes): 8096
+### A seekrandom zstd old rep3
+# value_pattern mixed value_size 4096 value_zstd_ratio 2.13 (zstd -1, n=8) threads 1
+# 扫描到 161619 条（目标 256000）
+BENCH	seekrandom	ops	1000	secs	0.734	ops_per_s	1362	p50_us	728.9	p99_us	812.4	p999_us	849.4	max_us	1127.6	read_bytes	0	write_bytes	0
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:00.73
+	Maximum resident set size (kbytes): 8280
+### A seekrandom zstd new rep3
+# value_pattern mixed value_size 4096 value_zstd_ratio 2.13 (zstd -1, n=8) threads 1
+# 扫描到 161619 条（目标 256000）
+BENCH	seekrandom	ops	1000	secs	0.705	ops_per_s	1417	p50_us	700.0	p99_us	775.1	p999_us	814.6	max_us	1090.8	read_bytes	0	write_bytes	0
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:00.71
+	Maximum resident set size (kbytes): 8120
+
+=== B. 不可压数据写路径（P0-2 cheap probe）===
+### B fillrandom random+zstd old rep1
+# value_pattern random value_size 4096 value_zstd_ratio 1.00 (zstd -1, n=8) threads 1
+# flush_secs 0.018 close_secs 0.000
+BENCH	fillrandom	ops	100000	secs	0.655	ops_per_s	152774	p50_us	6.1	p99_us	8.2	p999_us	29.6	max_us	282.0	read_bytes	0	write_bytes	0
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:00.66
+	Maximum resident set size (kbytes): 14584
+### B fillrandom random+zstd new rep1
+# value_pattern random value_size 4096 value_zstd_ratio 1.00 (zstd -1, n=8) threads 1
+# flush_secs 0.018 close_secs 0.000
+BENCH	fillrandom	ops	100000	secs	0.524	ops_per_s	191000	p50_us	4.7	p99_us	6.9	p999_us	28.2	max_us	263.2	read_bytes	0	write_bytes	0
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:00.52
+	Maximum resident set size (kbytes): 14676
+### B fillrandom random+zstd old rep2
+# value_pattern random value_size 4096 value_zstd_ratio 1.00 (zstd -1, n=8) threads 1
+# flush_secs 0.018 close_secs 0.000
+BENCH	fillrandom	ops	100000	secs	0.659	ops_per_s	151854	p50_us	6.1	p99_us	8.3	p999_us	30.1	max_us	236.5	read_bytes	0	write_bytes	0
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:00.66
+	Maximum resident set size (kbytes): 14676
+### B fillrandom random+zstd new rep2
+# value_pattern random value_size 4096 value_zstd_ratio 1.00 (zstd -1, n=8) threads 1
+# flush_secs 0.019 close_secs 0.000
+BENCH	fillrandom	ops	100000	secs	0.534	ops_per_s	187186	p50_us	4.8	p99_us	7.2	p999_us	29.0	max_us	263.8	read_bytes	0	write_bytes	0
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:00.53
+	Maximum resident set size (kbytes): 14604
+### B fillrandom random+zstd old rep3
+# value_pattern random value_size 4096 value_zstd_ratio 1.00 (zstd -1, n=8) threads 1
+# flush_secs 0.018 close_secs 0.000
+BENCH	fillrandom	ops	100000	secs	0.657	ops_per_s	152252	p50_us	6.1	p99_us	8.2	p999_us	31.8	max_us	270.5	read_bytes	0	write_bytes	0
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:00.66
+	Maximum resident set size (kbytes): 14824
+### B fillrandom random+zstd new rep3
+# value_pattern random value_size 4096 value_zstd_ratio 1.00 (zstd -1, n=8) threads 1
+# flush_secs 0.019 close_secs 0.000
+BENCH	fillrandom	ops	100000	secs	0.526	ops_per_s	190113	p50_us	4.8	p99_us	6.9	p999_us	28.3	max_us	257.9	read_bytes	0	write_bytes	0
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:00.53
+	Maximum resident set size (kbytes): 14624
+### B fillrandom mixed+zstd old rep1
+# value_pattern mixed value_size 4096 value_zstd_ratio 2.13 (zstd -1, n=8) threads 1
+# vlog_compression ratio 2.124 compressed 192822353 uncompressed 409600000 decompress_errors 0
+# flush_secs 0.019 close_secs 0.000
+BENCH	fillrandom	ops	100000	secs	1.097	ops_per_s	91130	p50_us	10.5	p99_us	13.0	p999_us	34.8	max_us	299.8	read_bytes	0	write_bytes	0
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:01.10
+	Maximum resident set size (kbytes): 16472
+### B fillrandom mixed+zstd new rep1
+# value_pattern mixed value_size 4096 value_zstd_ratio 2.13 (zstd -1, n=8) threads 1
+# vlog_compression ratio 2.124 compressed 192822353 uncompressed 409600000 decompress_errors 0
+# flush_secs 0.020 close_secs 0.000
+BENCH	fillrandom	ops	100000	secs	1.440	ops_per_s	69440	p50_us	13.9	p99_us	16.8	p999_us	36.9	max_us	301.5	read_bytes	0	write_bytes	0
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:01.44
+	Maximum resident set size (kbytes): 16076
+### B fillrandom mixed+zstd old rep2
+# value_pattern mixed value_size 4096 value_zstd_ratio 2.13 (zstd -1, n=8) threads 1
+# vlog_compression ratio 2.124 compressed 192822353 uncompressed 409600000 decompress_errors 0
+# flush_secs 0.019 close_secs 0.000
+BENCH	fillrandom	ops	100000	secs	1.099	ops_per_s	90985	p50_us	10.5	p99_us	13.1	p999_us	34.6	max_us	296.8	read_bytes	0	write_bytes	0
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:01.13
+	Maximum resident set size (kbytes): 16196
+### B fillrandom mixed+zstd new rep2
+# value_pattern mixed value_size 4096 value_zstd_ratio 2.13 (zstd -1, n=8) threads 1
+# vlog_compression ratio 2.124 compressed 192822353 uncompressed 409600000 decompress_errors 0
+# flush_secs 0.021 close_secs 0.000
+BENCH	fillrandom	ops	100000	secs	1.449	ops_per_s	69009	p50_us	14.0	p99_us	16.9	p999_us	39.0	max_us	449.5	read_bytes	0	write_bytes	0
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:01.45
+	Maximum resident set size (kbytes): 16256
+
+=== C. write_buffer 内存/吞吐（P0-3，默认已改 64MB）===
+### C fillseq inline100 wb=16777216 new
+# value_pattern z value_size 100 value_zstd_ratio 5.88 (zstd -1, n=8) threads 1
+# flush_secs 0.009 close_secs 0.000
+BENCH	fillseq	ops	1000000	secs	0.629	ops_per_s	1590794	p50_us	0.4	p99_us	0.5	p999_us	27.0	max_us	12722.0	read_bytes	0	write_bytes	0
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:00.64
+	Maximum resident set size (kbytes): 29176
+### C fillseq inline100 wb=33554432 new
+# value_pattern z value_size 100 value_zstd_ratio 5.88 (zstd -1, n=8) threads 1
+# flush_secs 0.021 close_secs 0.000
+BENCH	fillseq	ops	1000000	secs	0.642	ops_per_s	1556708	p50_us	0.4	p99_us	0.5	p999_us	28.4	max_us	25125.6	read_bytes	0	write_bytes	0
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:00.66
+	Maximum resident set size (kbytes): 45296
+### C fillseq inline100 wb=67108864 new
+# value_pattern z value_size 100 value_zstd_ratio 5.88 (zstd -1, n=8) threads 1
+# flush_secs 0.020 close_secs 0.000
+BENCH	fillseq	ops	1000000	secs	0.661	ops_per_s	1513280	p50_us	0.4	p99_us	0.6	p999_us	28.2	max_us	50065.2	read_bytes	0	write_bytes	0
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:00.68
+	Maximum resident set size (kbytes): 79160
+### C fillseq inline100 wb=268435456 new
+# value_pattern z value_size 100 value_zstd_ratio 5.88 (zstd -1, n=8) threads 1
+# flush_secs 0.123 close_secs 0.000
+BENCH	fillseq	ops	1000000	secs	0.675	ops_per_s	1481086	p50_us	0.4	p99_us	0.6	p999_us	28.7	max_us	400.4	read_bytes	0	write_bytes	0
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:00.69
+	Maximum resident set size (kbytes): 181920
+
