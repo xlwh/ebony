@@ -20,7 +20,11 @@ fn defaults_match_design_table() {
     assert!(o.create_if_missing, "create_if_missing 默认 true（DD-038）");
     assert!(!o.error_if_exists, "error_if_exists 默认 false");
     assert_eq!(o.max_batch_bytes, 64 * MB);
-    assert_eq!(o.write_buffer_bytes, 256 * MB as usize);
+    assert_eq!(
+        o.write_buffer_bytes,
+        64 * MB as usize,
+        "write_buffer_bytes 默认 64MB（对齐 RocksDB 并降低常驻内存）"
+    );
     assert!(o.sync_writes, "sync_writes 默认 true（DD-008）");
     assert!(o.flush_sync, "flush_sync 默认 true");
     assert!(
@@ -64,12 +68,57 @@ fn defaults_match_design_table() {
     assert_eq!(o.io_rate_limit_bytes_per_sec, 256 * MB);
     assert_eq!(o.level_compression, vec![0, 0, 3, 3, 3, 3, 3, 3]);
     assert!(o.level_bloom_bits.is_empty());
+
+    // P0~P2 资源优化轮的默认值（锁定语义，防止无意改回）
+    assert_eq!(
+        o.vlog_open_segments_max, 256,
+        "段句柄/mmap 缓存默认上限 256"
+    );
+    assert!(
+        o.vlog_mmap_advice.is_none(),
+        "vLog 映射建议默认跟随 mmap_advice"
+    );
+    assert_eq!(
+        o.vlog_cold_compression,
+        u8::from(cfg!(feature = "zstd")),
+        "冷段压缩在带 zstd 构建默认开启，无 zstd 构建默认关"
+    );
+    assert_eq!(o.write_memtables, 1, "单写者默认单 memtable（0 才是自动）");
+    assert_eq!(
+        o.vlog_dedup, 0,
+        "整值去重默认关（由负载决定，默认开启会拖慢写）"
+    );
+    assert_eq!(o.vlog_cdc, 0, "CDC 分块默认关");
+    assert_eq!(o.vlog_delta, 0, "delta 前缀编码默认关");
 }
 
 #[test]
 fn default_options_pass_validation() {
     let d = TempDir::new("valid");
     validate(&Options::new(d.path())).expect("默认配置必须合法");
+}
+
+#[test]
+fn write_memtables_auto_opens_and_serves_writes() {
+    let d = TempDir::new("wm-auto");
+    let mut o = Options::new(d.path());
+    o.write_memtables = 0; // 自动：按可用核数取 ≤8 的最大 2 的幂
+    o.write_buffer_bytes = 256 * 1024;
+    o.sync_writes = false;
+    validate(&o).expect("write_memtables=0（自动）必须合法");
+    let db = DB::open(o).unwrap();
+    for i in 0..64u32 {
+        db.put(format!("k{i:03}").as_bytes(), format!("v{i:03}").as_bytes())
+            .unwrap();
+    }
+    db.flush().unwrap();
+    for i in 0..64u32 {
+        assert_eq!(
+            db.get(format!("k{i:03}").as_bytes()).unwrap().as_deref(),
+            Some(format!("v{i:03}").as_bytes())
+        );
+    }
+    db.close().unwrap();
 }
 
 #[test]

@@ -352,6 +352,18 @@ fn decode_u64(v: &[u8]) -> Result<u64, Error> {
     Ok(u64::from_be_bytes(arr))
 }
 
+/// P2-⑧：`write_memtables = 0`（自动）时按可用核数选出的活跃分片数。
+///
+/// 取不超过 `min(可用核数, 8)` 的最大 2 的幂（1/2/4/8）；单核或拿不到
+/// 并行度信息时返回 1，保持历史行为。
+pub fn auto_write_memtables() -> usize {
+    let n = std::thread::available_parallelism()
+        .map(|p| p.get())
+        .unwrap_or(1)
+        .clamp(1, 8);
+    1usize << (usize::BITS - 1 - n.leading_zeros())
+}
+
 /// 打开参数（09 篇 §2 的子集，P4 补齐其余字段）。
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -363,6 +375,10 @@ pub struct Options {
     /// 单个 `WriteBatch` 的字节上限（09 篇 §2.1，默认 64MB）。
     pub max_batch_bytes: u64,
     /// mutable memtable 上限（DD-009 口径：Arena 块容量之和）。
+    ///
+    /// **默认 64MB**（与 RocksDB 默认对齐）：实测 1M×100B 内联写从 256MB 降到
+    /// 64MB 后常驻内存 177MB → 80MB、写吞吐 698k → 954k ops/s；再降（32MB）
+    /// 吞吐增益趋缓且 L0 文件变碎。多 writer 分片时仍是**总量预算**（各片共享）。
     pub write_buffer_bytes: usize,
     /// WAL 单文件上限。**0 = 按 `write_buffer_bytes` 自动推导**（推荐）。
     ///
@@ -497,6 +513,16 @@ pub struct Options {
     /// 注意：`WillNeed` 对**顺序扫描**更友好（整段一次读进来）；用
     /// `Random` 时 seekrandom 这类顺序模式会退化为逐页取数，切换前请先 A/B。
     pub mmap_advice: crate::io::MapAdvice,
+    /// vLog 段专用的只读映射预读建议（默认 `None` = 跟随 [`Self::mmap_advice`]）。
+    ///
+    /// 允许 SST 与 vLog 分开调：例如 SST 以随机点查为主用 `Random`，而 vLog
+    /// 以顺序扫描/批量回放为主保留 `WillNeed`（整段预读）。
+    pub vlog_mmap_advice: Option<crate::io::MapAdvice>,
+    /// vLog reader 同时缓存的段句柄 / mmap 数量上限（默认 256，`0` = 不限）。
+    ///
+    /// 段数超过上限时按近似 LRU 淘汰最久未打开的段并释放 fd/mmap，避免长跑库
+    /// 或段数很多的库把文件描述符/虚拟地址空间撑爆；淘汰后的段下次读自动重开。
+    pub vlog_open_segments_max: usize,
     /// 该层及更浅层的 reader 常驻不淘汰。
     pub resident_max_level: u8,
     /// vLog 单段大小（05 篇：默认 512MB）。
@@ -556,19 +582,22 @@ pub struct Options {
     pub vlog_delta: u8,
     /// delta 编码的最小值长（默认 256B，范围 [64B, 64KB]）。
     pub vlog_delta_min_len: u32,
-    /// 自动 vLog GC（S5）：后台 worker 在**空闲窗口**里自己跑一轮 GC。
+    /// 常驻后台 vLog GC（P1-④）：后台 worker 自己按空间信号跑 GC。
     ///
-    /// 触发条件：开关打开 + 只读库除外 + 距最近一次写入 ≥
-    /// [`Self::vlog_gc_idle_ms`] + 没有任务（flush / compaction）正在读 vLog +
-    /// 且满足其一：vLog 总增长量（相对上次自动 GC）≥
-    /// [`Self::vlog_gc_min_bytes`]，或全局垃圾量 ≥ 同一阈值。GC 仍是
-    /// **整库写锁内的长操作**（扫段 + 拷活 value + 回写 ref），只有"没有写者在等"时做
-    /// 才不伤尾延迟。
+    /// 触发条件：开关打开 + 非只读 + 没有任务（flush / compaction）正在读 vLog +
+    /// 满足任一空间信号：全局垃圾量 ≥ [`Self::vlog_gc_min_bytes`]、vLog 增长量
+    /// （相对上次自动 GC）≥ 同一阈值、或垃圾率 ≥ [`Self::vlog_gc_threshold`] 且
+    /// 总量 ≥ `min(vlog_gc_min_bytes, vlog_segment_bytes)`。**不再要求静默空闲**：
+    /// 写入活跃时每轮只搬一段就让出写锁，距最近一次写 ≥ [`Self::vlog_gc_idle_ms`]
+    /// 时空闲快路径连搬多段。
     ///
-    /// **默认关**：它会在读空闲时改变磁盘状态（回收段），需要 A/B 与文档跟得上。
+    /// **默认关**：它会在后台改变磁盘状态（回收段），需要 A/B 与文档跟得上。
     /// 只读库 / 纯内存库不启线程，自然也不会触发。
     pub vlog_gc_auto: bool,
     /// 自动 GC 的"空闲"判据：距最近一次写入的毫秒数（S5）。
+    ///
+    /// 同时决定后台 GC 轮询周期：取 `min(vlog_gc_idle_ms, 1000)`，下限 100ms，
+    /// 避免把空闲判据调得很大时写者活跃期间的垃圾迟迟不被回收。
     pub vlog_gc_idle_ms: u64,
     /// 是否允许在 v2 目录里继续读 v1 SST 文件（格式 v2，**默认 `true`**）。
     ///
@@ -585,12 +614,17 @@ pub struct Options {
     /// 实际可分片数退化。`drop_range` / TTL 这类带过滤钩子的 compaction 同样
     /// 支持（钩子要求 `Sync`）。
     pub compaction_threads: usize,
-    /// 活跃 memtable 分片数（P2，**默认 `1` = 历史单 memtable 行为**）。
+    /// 活跃 memtable 分片数（P2，**默认 `1` = 历史单 memtable 行为**；`0` = 自动）。
     ///
     /// `N > 1` 时活跃 memtable 拆成 N 个按 key 哈希路由的分片，每个分片一把写锁：
     /// 单 key 写入在分片锁内完成 seqno 分配 + vLog/WAL 追加 + memtable 插入，
     /// 不同分片并行；batch / 维护操作仍走全局 `write_mu` 串行路径。必须是
-    /// 2 的幂且 ≤ 16。读路径对活跃分片按 key 路由、对 imm 全查。
+    /// 2 的幂且 ≤ 16（或 `0` = 自动：按可用核数取不超过 8 的最大 2 的幂）。
+    /// 读路径对活跃分片按 key 路由、对 imm 全查。
+    ///
+    /// **内存上限**：`write_buffer_bytes` 是各分片共享的**总量**预算，调大分片数
+    /// 不放大常驻内存上限。默认仍为 1：单线程负载 wm=1 最快（无分片路由/锁开销），
+    /// 多写者并发场景请显式设 `min(写线程数, 8)` 或 `0`（自动）。
     pub write_memtables: usize,
     /// 后台 IO 带宽上限（字节/秒）；0 = 关闭限速（08 篇 §6）。
     pub io_rate_limit_bytes_per_sec: u64,
@@ -708,7 +742,7 @@ impl Options {
             create_if_missing: true,
             error_if_exists: false,
             max_batch_bytes: 64 * 1024 * 1024,
-            write_buffer_bytes: 256 * 1024 * 1024,
+            write_buffer_bytes: 64 * 1024 * 1024,
             // 0 = 自动推导（保证 WAL ≥ 2 × write_buffer，DD-085）
             wal_file_bytes: 0,
             block_bytes: 16 * 1024,
@@ -733,6 +767,8 @@ impl Options {
             // 默认关闭：默认路径保持"每次读都验 CRC"的完整性语义。
             vlog_verify_entries: 0,
             mmap_advice: crate::io::MapAdvice::WillNeed,
+            vlog_mmap_advice: None,
+            vlog_open_segments_max: crate::vlog::reader::OPEN_SEGMENTS_MAX,
             resident_max_level: 2,
             vlog_segment_bytes: 512 * 1024 * 1024,
             vlog_gc_threshold: 0.20,
@@ -747,7 +783,9 @@ impl Options {
             vlog_cdc: 0,
             vlog_cdc_min_len: 1024,
             vlog_cdc_chunk: 2048,
-            vlog_cold_compression: 0,
+            // P1-⑤：冷段压缩默认开启（带 zstd 构建）：只在 GC 搬迁时压，热写路径
+            // 零成本；无 zstd 构建保持 0 以通过校验。
+            vlog_cold_compression: u8::from(cfg!(feature = "zstd")),
             vlog_cdc_cold_only: 0,
             vlog_cdc_compress: 0,
             vlog_delta: 0,
@@ -1271,6 +1309,9 @@ struct Core {
     vlog_stats: ShardedVlogStats,
     /// 上次自动 GC 时的 vLog 总量（S5）：自动触发看的是"自那以后又长了多少"。
     last_auto_gc_bytes: u64,
+    /// 自动 GC 是否还有收尾轮次（P1-④）：上一轮实际回收了段就继续探，直到
+    /// `gc_once` 返回 `None`；避免保守计量（DD-009）下只收一段就因垃圾率看不见而停。
+    auto_gc_continue: bool,
     /// 后台 IO 带宽闸门（前台豁免，GC 优先于 compaction）。
     limiter: IoRateLimiter,
     /// 运行时热调参数（[`DB::set_options`]）；stall 与 limiter 共享同一份。
@@ -1648,7 +1689,12 @@ impl Core {
     }
 
     /// 指定 IO 后端打开（测试注入 `FaultyFs` 用）。
-    pub fn open_with_io(opts: Options, io: Arc<dyn IoBackend>) -> Result<Self, Error> {
+    pub fn open_with_io(mut opts: Options, io: Arc<dyn IoBackend>) -> Result<Self, Error> {
+        // P2-⑧：`write_memtables = 0`（自动）在打开时解析成确定的分片数，后续
+        // 所有代码只看到实际值（>= 1）。
+        if opts.write_memtables == 0 {
+            opts.write_memtables = auto_write_memtables();
+        }
         // 早失败：非法参数在打开时就说清楚，不要等到运行几小时后以"性能异常"暴露。
         crate::options::validate(&opts).map_err(|e| Error::InvalidOptions(e.to_string()))?;
         // 归类必须是 **Io** 而不是 `Corrupt`：路径不可写是环境/权限问题，
@@ -1927,7 +1973,8 @@ impl Core {
         }
         let mut vlog_reader = VlogReader::new(Arc::clone(&io), &opts.dir);
         vlog_reader.set_verified_capacity(opts.vlog_verify_entries);
-        vlog_reader.set_map_advice(opts.mmap_advice);
+        vlog_reader.set_map_advice(opts.vlog_mmap_advice.unwrap_or(opts.mmap_advice));
+        vlog_reader.set_open_segments_max(opts.vlog_open_segments_max);
         let read_only = opts.read_only;
         // 自动 GC 的增长阀门从打开时的 vLog 总量起跳（S5）。
         let vlog_total0 = vlog_stats.global_total();
@@ -1980,6 +2027,7 @@ impl Core {
             vlog_stats: ShardedVlogStats::from_merged(vlog_stats),
             // 自动 GC 的增长阀门从当前 vLog 总量起跳（S5）。
             last_auto_gc_bytes: vlog_total0,
+            auto_gc_continue: false,
             limiter,
             rt,
             counters: Counters::default(),
@@ -2166,7 +2214,13 @@ impl Core {
     /// 换来的是"manifest 认识所有**可能被 WAL 引用**的段"，这样
     /// `cleanup_dir` 按"不在 manifest 即孤儿"清理才是安全的（DD-069）。
     fn record_active_segment(&mut self) -> Result<(), Error> {
-        let metas = self.vlog_writer.active_metas();
+        let metas: Vec<_> = self
+            .vlog_writer
+            .active_metas()
+            .into_iter()
+            // 空活跃段（刚 rotate/早封出来、还没写过数据）没有 WAL 引用，不必登记。
+            .filter(|m| m.total_bytes > 0)
+            .collect();
         // 只保留仍是活跃段的 id（封段 / 释放后自然清掉，避免集合无限增长）。
         self.last_vlog_segs
             .retain(|id| metas.iter().any(|m| m.seg_id == *id));
@@ -2190,6 +2244,62 @@ impl Core {
             // 新活跃段可能已经带着引用（本批写进去的）被登记 ⇒ 同批补一条
             // `SegmentRefs`，否则"已提交的引用"没有对应的 pin，GC 会删掉目标段。
             self.persist_dirty_seg_refs()?;
+        }
+        Ok(())
+    }
+
+    /// P1-⑦：活跃段死字节比例过高时**提前封段**，让 GC 能回收它。
+    ///
+    /// 自然滚段要等写满 `vlog_segment_bytes`（默认 512MB）；覆盖写场景垃圾在
+    /// 活跃段里快速累积，不提前封段就只能"写满一整段再回收一整段"，空间放大
+    /// 锯齿大且 GC 单轮代价高。这里在写路径慢路径（持写锁）里检查各活跃段：
+    /// 段总字节 ≥ `max(min(seg/16, vlog_gc_min_bytes), max(seg/64, 4KB))` 且
+    /// 垃圾率 ≥ `max(vlog_gc_threshold, 0.5)` 时封掉并立刻把 `committed_len`
+    /// 写进 manifest（GC / 崩溃恢复都看到最新长度），新写入滚到新段。
+    fn maybe_seal_garbage_active(&mut self) -> Result<(), Error> {
+        if !self.opts.vlog_enabled || self.opts.in_memory {
+            return Ok(());
+        }
+        let active = self.vlog_writer.active_seg_ids();
+        if active.is_empty() {
+            return Ok(());
+        }
+        let seg = self.opts.vlog_segment_bytes;
+        let min_bytes = (seg / 16)
+            .min(self.opts.vlog_gc_min_bytes)
+            .max((seg / 64).max(4096));
+        let ratio = self.opts.vlog_gc_threshold.max(0.5);
+        let mut hit = false;
+        for id in &active {
+            let total = self.vlog_stats.total_bytes(*id);
+            if total < min_bytes {
+                continue;
+            }
+            let dead = self.vlog_stats.discardable_bytes(*id);
+            if dead as f64 / total as f64 >= ratio {
+                hit = true;
+                break;
+            }
+        }
+        if !hit {
+            return Ok(());
+        }
+        let sealed = self.vlog_writer.seal_all_active()?;
+        if sealed.is_empty() {
+            return Ok(());
+        }
+        let edits: Vec<VersionEdit> = sealed
+            .iter()
+            .map(|m| VersionEdit::UpdateSegment {
+                seg_id: m.seg_id,
+                committed_len: m.committed_len,
+                discardable_bytes: self.vlog_stats.discardable_bytes(m.seg_id),
+            })
+            .collect();
+        self.manifest.append_many(&edits)?;
+        let v = Arc::make_mut(&mut self.version);
+        for e in &edits {
+            v.apply(e);
         }
         Ok(())
     }
@@ -2413,6 +2523,8 @@ impl Core {
                 self.sync_vlog()?;
             }
             self.refresh_vlog_stats();
+            // 活跃段垃圾率过高时提前封段（P1-⑦），再登记本批滚出的新活跃段。
+            self.maybe_seal_garbage_active()?;
             // 段可能刚滚出来：**立刻**写进 manifest，否则崩溃后它就是"孤儿"
             // （manifest 不认识它，但 WAL 里的 ref 指着它）。
             self.record_active_segment()?;
@@ -5429,17 +5541,25 @@ impl Core {
         Ok(live)
     }
 
-    /// 自动 GC 是否该在**这一轮空闲窗口**里跑（S5）。
+    /// 当前是否处于写入空闲窗口（P1-④：只决定后台一轮连搬多少段，不再是触发前提）。
+    fn gc_idle_now(&self) -> bool {
+        self.opts.now_ms().saturating_sub(self.last_write_ms.load(AtomicOrdering::Relaxed))
+            >= self.opts.vlog_gc_idle_ms
+    }
+
+    /// 自动 GC 是否该跑（P1-④：常驻后台，**不要求静默空闲**）。
     ///
-    /// 条件：开关打开、距最近一次写入超过 `vlog_gc_idle_ms`、没有长 IO 在读 vLog
-    /// （回收会 unlink 段、把 seg_id 还给池子），并且满足下面**任一**垃圾信号：
-    /// - 计量里的全局垃圾量 ≥ `vlog_gc_min_bytes`；或
-    /// - vLog 自上次自动 GC 以来又长了 ≥ `vlog_gc_min_bytes`。
+    /// 条件：开关打开、非只读、没有长 IO 在读 vLog（`vlog_readers == 0`，回收会
+    /// unlink 段并把 seg_id 还给池子），并且满足下面**任一**空间信号：
+    /// - 计量里的全局垃圾量 ≥ `vlog_gc_min_bytes`（原有 discardable 阀门）；
+    /// - vLog 自上次自动 GC 以来又长了 ≥ `vlog_gc_min_bytes`（原有 grown 阀门：
+    ///   DD-009 的垃圾计量是保守的，覆盖写落在 memtable 里时旧 value 还在 SST，
+    ///   账上看不见垃圾，用增长量兜底探一轮，由 `gc_once` 用实测垃圾率把关）；
+    /// - 全局垃圾率 ≥ `vlog_gc_threshold` 且总量 ≥ `min(vlog_gc_min_bytes,
+    ///   vlog_segment_bytes)`（空间放大目标，小/中库也能按比例回收）。
     ///
-    /// 为什么要第二条：DD-009 的垃圾计量是**保守**的 —— 覆盖写落在 memtable 里时
-    /// 旧 value 还在 SST，账上看不见垃圾。只认第一条的话，"不停覆盖写 + 偶尔停手"
-    /// 这种最常见的放大来源永远不会被自动回收。用"增长量"当阀门，代价是每涨
-    /// `vlog_gc_min_bytes` 才探一轮（这一轮本身会用实测垃圾率把关，不会白搬）。
+    /// 空闲与否只影响后台一轮连搬几段（见 `bg::rounds`）：空闲时连搬到不达阈值，
+    /// 写入活跃时每轮只搬一段就让出写锁，避免长时间连续抢锁阻塞写路径。
     fn gc_auto_due(&self) -> bool {
         if !self.opts.vlog_gc_auto || self.opts.read_only {
             return false;
@@ -5447,17 +5567,27 @@ impl Core {
         if self.vlog_readers.load(AtomicOrdering::SeqCst) != 0 {
             return false;
         }
-        if self.opts.now_ms().saturating_sub(self.last_write_ms.load(AtomicOrdering::Relaxed)) < self.opts.vlog_gc_idle_ms {
-            return false;
+        if self.auto_gc_continue {
+            return true;
         }
         let (total, discardable) = {
             let s = self.vlog_stats.snapshot();
             (s.global_total(), s.global_discardable())
         };
+        if total == 0 {
+            return false;
+        }
         let grown = total.saturating_sub(self.last_auto_gc_bytes);
-        (grown >= self.opts.vlog_gc_min_bytes
-            || discardable >= self.opts.vlog_gc_min_bytes)
-            && discardable < total
+        let floor = self
+            .opts
+            .vlog_gc_min_bytes
+            .min(self.opts.vlog_segment_bytes)
+            .max(1);
+        let ratio_due = total >= floor
+            && discardable as f64 / total as f64 >= self.opts.vlog_gc_threshold;
+        grown >= self.opts.vlog_gc_min_bytes
+            || discardable >= self.opts.vlog_gc_min_bytes
+            || ratio_due
     }
 
     /// 段级 pin 精化（P1-①）：清掉已无存活引用条目支撑的跨段边。
@@ -5568,6 +5698,8 @@ impl Core {
 
     pub fn gc_once(&mut self) -> Result<Option<GcOutcome>, Error> {
         self.ensure_writable("vlog_gc")?;
+        // P1-⑦：活跃段垃圾率过高时先提前封段，否则它永远不是 GC 候选。
+        self.maybe_seal_garbage_active()?;
         // vLog 实体一旦回收，更早的快照就可能缺值：把回收下界推到当前保留水位。
         self.note_reclaim_floor(self.min_retained_seqno());
         let gc_opts = GcOptions {
@@ -7119,6 +7251,61 @@ impl DB {
         self.scan_chunked(Some(lo), Some(hi))
     }
 
+    /// 零逐行分配的区间扫描（P2-⑨）：对 `[lo, hi)` 每行调用 `f(key, value)`，
+    /// 回调返回 `false` 提前停止。
+    ///
+    /// 与 [`Self::scan_range`] 语义相同（时点文件集合 + 活 memtable、TTL 过期行
+    /// 丢弃、墓碑不返回），但**不构造每行的 `Vec<KeyValue>`**：引擎按批（最多
+    /// 4096 行）把行序列化进复用的帧缓冲，再按帧把 `&[u8]` 切片借给回调，每批
+    /// 只复用同一块内存。回调里的切片只在本次调用内有效，需要留存请自行拷贝。
+    /// 块间释放读锁（与 `scan` 相同），适合大范围扫描/统计/FFI 桥接。
+    pub fn scan_range_each<F>(&self, lo: &[u8], hi: &[u8], mut f: F) -> Result<(), Error>
+    where
+        F: FnMut(&[u8], &[u8]) -> bool,
+    {
+        const CHUNK_ROWS: usize = 4096;
+        let snap = self.scan_snapshot();
+        let rh = self.read_handle();
+        let mut frame: Vec<u8> = Vec::new();
+        let mut after: Option<Vec<u8>> = None;
+        let mut last_key: Vec<u8> = Vec::new();
+        loop {
+            let (count, has_more) = rh.scan_serialize_with(
+                &snap,
+                Some(lo),
+                after.as_deref(),
+                Some(hi),
+                CHUNK_ROWS,
+                false,
+                &mut frame,
+                Some(&mut last_key),
+            )?;
+            // 帧布局：`[u32 n_rows]` + 每行 `[u32 klen][u32 vlen][key][value]`。
+            let mut p = 4usize;
+            for _ in 0..count {
+                if p + 8 > frame.len() {
+                    break;
+                }
+                let klen =
+                    u32::from_le_bytes(frame[p..p + 4].try_into().expect("4 字节")) as usize;
+                let vlen =
+                    u32::from_le_bytes(frame[p + 4..p + 8].try_into().expect("4 字节")) as usize;
+                p += 8;
+                let k = &frame[p..p + klen];
+                p += klen;
+                let v = &frame[p..p + vlen];
+                p += vlen;
+                if !f(k, v) {
+                    return Ok(());
+                }
+            }
+            if count == 0 || !has_more {
+                return Ok(());
+            }
+            after = Some(last_key.clone());
+        }
+    }
+
     /// 分块物化 `[lo, hi)`（`lo` 含、`hi` 不含）。
     ///
     /// 每块重新取一次读锁再放开：大库全量扫描可能持续几百毫秒，若全程占着读锁
@@ -7924,13 +8111,14 @@ mod bg {
     impl Worker {
         /// 启动线程；**创建失败返回 `None`**（退回同步 compaction，不影响正确性）。
         pub(super) fn start(core: Arc<CoreLock<Core>>, compact_mu: Arc<Mutex<()>>) -> Option<Self> {
-            // 自动 GC 开着才需要定时醒来；间隔取 `vlog_gc_idle_ms`（下限 100ms，
-            // 免得配置成 0 变成忙轮询）。
+            // 自动 GC 开着才需要定时醒来；轮询周期取 `min(vlog_gc_idle_ms, 1000)`
+            // （下限 100ms，免得配置成 0 变成忙轮询）：空闲判据可以配得很大，但
+            // 写者活跃期间也要按垃圾率/增长阀门定期检查并回收。
             let tick = {
                 let c = core.read();
-                c.opts
-                    .vlog_gc_auto
-                    .then(|| std::time::Duration::from_millis(c.opts.vlog_gc_idle_ms.max(100)))
+                c.opts.vlog_gc_auto.then(|| {
+                    std::time::Duration::from_millis(c.opts.vlog_gc_idle_ms.clamp(100, 1000))
+                })
             };
             let shared = Arc::new(Shared {
                 flags: Mutex::new(Flags {
@@ -8092,17 +8280,23 @@ mod bg {
                 core.compact_prepare_background()?
             };
             let Some(task) = task else {
-                // 没有可压的 = 空闲窗口：给自动 vLog GC 一次机会（S5）。
+                // 没有可压的 = 给常驻后台 vLog GC 一次机会（P1-④）。
                 //
-                // 整轮 GC（扫段 + 拷活 value + 回写 ref）都在写锁内跑：它要 unlink
-                // 段文件，必须与 flush/compaction 的读绝对互斥。只有"三阈值 + 空闲"
-                // 全满足才会走到这里，此时没有写者在等，长临界区换来的是空间回收。
-                let ran = {
+                // 单轮 GC（扫段 + 拷活 value + 回写 ref）都在写锁内跑：它要 unlink
+                // 段文件，必须与 flush/compaction 的读绝对互斥。现在**不再要求静默
+                // 空闲**：写入活跃时也会按垃圾率/增长阀门触发，但每轮只搬一段就让出
+                // 写锁（回到等待点，下个 tick 再来），避免连续长临界区卡住写者；
+                // 空闲窗口保留"连搬多段直到不达阈值"的快路径。
+                let (ran, idle) = {
                     // LOCK-ORDER: L3 db-core
                     let mut core = shared.core.write();
+                    // P1-⑦：写路径上的单条快路径不会自己封活跃段，这里顺带检查一次
+                    // （失败只记下一轮再试，不让健康状态污染后台 worker）。
+                    let _ = core.maybe_seal_garbage_active();
                     if !core.gc_auto_due() {
-                        false
+                        (false, false)
                     } else {
+                        let idle = core.gc_idle_now();
                         match core.gc_once() {
                             Ok(o) => {
                                 // 不论这轮是否真的搬了段，都把"增长阀门"推到当前位置：
@@ -8110,24 +8304,29 @@ mod bg {
                                 let total = core.vlog_stats.global_total();
                                 core.last_auto_gc_bytes = total;
                                 let ran = o.is_some();
+                                // 回收了段就继续探下一轮，直到 gc_once 说没有可回收；
+                                // 覆盖写后计量看不到垃圾时也能把该收的段收完。
+                                core.auto_gc_continue = ran;
                                 if ran {
                                     Counters::inc(&core.counters.gc_auto_runs);
                                 }
-                                ran
+                                (ran, idle)
                             }
                             // 自动 GC 失败**不能**污染写路径的错误位：记一次计数就行，
                             // 否则一个等待 wait_idle 的写者会收到 GC 的错。
                             Err(_) => {
+                                core.auto_gc_continue = false;
                                 Counters::inc(&core.counters.gc_auto_errors);
-                                false
+                                (false, idle)
                             }
                         }
                     }
                 };
-                if ran {
-                    continue; // 还有脏段就再跑一轮，直到不达阈值
+                if ran && idle {
+                    continue; // 空闲快路径：还有脏段就再跑一轮，直到不达阈值
                 }
-                break; // 没有可压的（或被配额挡住，留待下次唤醒）
+                // 写者活跃时只搬一段就回等待点（给写路径让路）；没有可搬的也退出。
+                break;
             };
             // 最长的 IO 在锁外：不持 `db-core`。
             let outcome = Core::compact_run(&task)?;

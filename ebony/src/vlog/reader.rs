@@ -79,12 +79,30 @@ fn sharded_counters() -> Box<[PaddedU64]> {
 /// 见 `vlog::verified` 与 DD-088：只记"验过了"这个事实，不缓存 value 副本。
 pub const VERIFIED_CAPACITY: usize = 65_536;
 
+/// 默认缓存的段句柄/mmap 上限（fd 与虚拟映射都有界）。
+///
+/// 段数超过上限时按近似 LRU 淘汰最久未打开的段：释放 fd 与 mmap，
+/// 之后读该段会自动重新打开/映射（只影响性能，不影响正确性）。
+pub const OPEN_SEGMENTS_MAX: usize = 256;
+
+/// 段文件句柄缓存条目：句柄 + 最近使用序号（LRU 淘汰用）。
+struct FileSlot {
+    file: Arc<dyn UnifiedFile>,
+    tick: AtomicU64,
+}
+
+/// 段内存映射缓存条目：映射 + 最近使用序号（LRU 淘汰用）。
+struct MapSlot {
+    map: Arc<dyn MappedBytes>,
+    tick: AtomicU64,
+}
+
 /// vLog 读取器。
 pub struct VlogReader {
     io: Arc<dyn IoBackend>,
     dir: PathBuf,
-    /// seg_id → 已打开的文件。
-    cache: Mutex<FastHashMap<u32, Arc<dyn UnifiedFile>>>,
+    /// seg_id → 已打开的文件（句柄缓存，受 [`Self::open_segments_max`] 限制）。
+    cache: Mutex<FastHashMap<u32, FileSlot>>,
     /// 读取次数与字节数（指标用）。
     ///
     /// 分片计数（每线程固定一个对齐槽位）：点查每读一次都要记，单原子在
@@ -98,7 +116,11 @@ pub struct VlogReader {
     ///
     /// 用 `CoreLock`（每线程读计数槽位）代替 `RwLock`：点查快路径持读守卫
     /// 直接借用映射字节，既不抢共享读计数缓存行，也不再每次 `Arc::clone`。
-    maps: CoreLock<FastHashMap<u32, Arc<dyn MappedBytes>>>,
+    maps: CoreLock<FastHashMap<u32, MapSlot>>,
+    /// 段句柄 / mmap 各自的条目上限；`0` = 不限（旧行为）。
+    open_segments_max: usize,
+    /// LRU 时钟（单调递增；只在打开/建映射等慢路径上推进）。
+    lru_clock: AtomicU64,
     /// 建映射时施加的预读建议（S3）。
     map_advice: crate::io::MapAdvice,
     /// **已验证 entry 集合**（方案 1 的正确形态，见 DD-088）。
@@ -133,6 +155,8 @@ impl VlogReader {
             reads: sharded_counters(),
             read_bytes: sharded_counters(),
             maps: CoreLock::new(FastHashMap::default()),
+            open_segments_max: OPEN_SEGMENTS_MAX,
+            lru_clock: AtomicU64::new(0),
             map_advice: crate::io::MapAdvice::WillNeed,
             verified: VerifiedSet::new(VERIFIED_CAPACITY),
             decompress_errors: AtomicU64::new(0),
@@ -180,8 +204,10 @@ impl VlogReader {
         {
             // LOCK-ORDER: L6 vlog-read
             let maps = self.maps.read();
-            if let Some(map) = maps.get(&seg_id) {
-                if let Some(()) = self.read_mapped_plain(map.as_ref(), seg_id, offset, len, out)? {
+            if let Some(slot) = maps.get(&seg_id) {
+                if let Some(()) =
+                    self.read_mapped_plain(slot.map.as_ref(), seg_id, offset, len, out)?
+                {
                     return Ok(());
                 }
             }
@@ -676,6 +702,16 @@ impl VlogReader {
         self.map_advice = advice;
     }
 
+    /// 设置段句柄 / mmap 缓存上限（`0` = 不限）；必须在共享给读线程前调用。
+    pub fn set_open_segments_max(&mut self, max: usize) {
+        self.open_segments_max = max;
+    }
+
+    /// 当前段句柄 / mmap 缓存上限。
+    pub fn open_segments_max(&self) -> usize {
+        self.open_segments_max
+    }
+
     /// 因已校验而跳过 CRC 的次数。
     pub fn crc_skipped(&self) -> u64 {
         self.verified.skipped()
@@ -1041,6 +1077,17 @@ impl VlogReader {
         self.cache.lock().map(|c| c.len()).unwrap_or(0)
     }
 
+    /// 已缓存的段映射数（诊断/测试用）。
+    pub fn mapped_segments(&self) -> usize {
+        // LOCK-ORDER: L6 vlog-read
+        self.maps.read().len()
+    }
+
+    /// 推进 LRU 时钟并返回当前序号。
+    fn next_tick(&self) -> u64 {
+        self.lru_clock.fetch_add(1, Ordering::Relaxed)
+    }
+
     /// `(读取次数, 读取字节数)`。
     pub fn stats(&self) -> (u64, u64) {
         let reads = self
@@ -1057,12 +1104,17 @@ impl VlogReader {
     }
 
     /// 取（必要时建立）该段的只读映射；后端不支持时返回 `None`。
+    ///
+    /// 映射数受 [`Self::open_segments_max`] 限制：满时淘汰最久未使用的段
+    /// （Arc 释放即 unmap），下次读该段自动重建，不影响正确性。
     fn map_of(&self, seg_id: u32) -> Option<Arc<dyn MappedBytes>> {
+        let now = self.next_tick();
         {
             // LOCK-ORDER: L6 vlog-read
             let maps = self.maps.read();
-            if let Some(m) = maps.get(&seg_id) {
-                return Some(Arc::clone(m));
+            if let Some(slot) = maps.get(&seg_id) {
+                slot.tick.store(now, Ordering::Relaxed);
+                return Some(Arc::clone(&slot.map));
             }
         }
         let file = self.open_segment(seg_id).ok()?;
@@ -1070,16 +1122,36 @@ impl VlogReader {
         // LOCK-ORDER: L6 vlog-read
         let mut maps = self.maps.write();
         // 并发下可能已被别人插入，复用先到的那个。
-        let entry = maps.entry(seg_id).or_insert_with(|| Arc::clone(&m));
-        Some(Arc::clone(entry))
+        if let Some(slot) = maps.get(&seg_id) {
+            slot.tick.store(now, Ordering::Relaxed);
+            return Some(Arc::clone(&slot.map));
+        }
+        if self.open_segments_max > 0 && maps.len() >= self.open_segments_max {
+            if let Some((&vid, _)) = maps
+                .iter()
+                .min_by_key(|(id, s)| (s.tick.load(Ordering::Relaxed), **id))
+            {
+                maps.remove(&vid);
+            }
+        }
+        maps.insert(
+            seg_id,
+            MapSlot {
+                map: Arc::clone(&m),
+                tick: AtomicU64::new(now),
+            },
+        );
+        Some(m)
     }
 
     fn open_segment(&self, seg_id: u32) -> Result<Arc<dyn UnifiedFile>, VlogError> {
+        let now = self.next_tick();
         {
             // LOCK-ORDER: L6 vlog-read
             let cache = self.cache.lock().expect("vlog cache 锁中毒");
-            if let Some(f) = cache.get(&seg_id) {
-                return Ok(Arc::clone(f));
+            if let Some(slot) = cache.get(&seg_id) {
+                slot.tick.store(now, Ordering::Relaxed);
+                return Ok(Arc::clone(&slot.file));
             }
         }
         let path = self.dir.join(segment_file_name(seg_id));
@@ -1091,11 +1163,37 @@ impl VlogReader {
             Err(e) => return Err(VlogError::Io(e)),
         };
         let arc: Arc<dyn UnifiedFile> = Arc::from(file);
-        self.cache
+        let mut evicted: Option<u32> = None;
+        {
             // LOCK-ORDER: L6 vlog-read
-            .lock()
-            .expect("vlog cache 锁中毒")
-            .insert(seg_id, Arc::clone(&arc));
+            let mut cache = self.cache.lock().expect("vlog cache 锁中毒");
+            if let Some(slot) = cache.get(&seg_id) {
+                slot.tick.store(now, Ordering::Relaxed);
+                return Ok(Arc::clone(&slot.file));
+            }
+            if self.open_segments_max > 0 && cache.len() >= self.open_segments_max {
+                if let Some((&vid, _)) = cache
+                    .iter()
+                    .min_by_key(|(id, s)| (s.tick.load(Ordering::Relaxed), **id))
+                {
+                    cache.remove(&vid);
+                    evicted = Some(vid);
+                }
+            }
+            cache.insert(
+                seg_id,
+                FileSlot {
+                    file: Arc::clone(&arc),
+                    tick: AtomicU64::new(now),
+                },
+            );
+        }
+        if let Some(vid) = evicted {
+            // 级联淘汰对应映射，避免 fd 有上限而 mmap 无上限；失效的映射下次
+            // 读会自动重建。放在 cache 锁外，避免与热路径的锁顺序交叉。
+            let mut maps = self.maps.write();
+            maps.remove(&vid);
+        }
         Ok(arc)
     }
 }
@@ -1209,6 +1307,43 @@ mod tests {
         assert_eq!(n, 2);
         assert_eq!(seen[0], b"value-raw");
         assert_eq!(seen[1], value);
+    }
+
+    /// P1-⑥：段句柄与 mmap 缓存都受上限约束，淘汰后仍能正确重开/重映射。
+    #[test]
+    fn segment_handles_and_maps_are_lru_bounded() {
+        let d = TempDir::new("lru");
+        let value = b"value";
+        for seg in 1..=6u32 {
+            let mut buf = Vec::new();
+            append_entry(&mut buf, format!("k{seg}").as_bytes(), value, 0);
+            std::fs::write(d.path.join(segment_file_name(seg)), &buf).unwrap();
+        }
+        let mut r = VlogReader::new(Arc::new(SyncIo::new()), &d.path);
+        r.set_open_segments_max(2);
+        // 先刷新 seg1 的使用时间，再读 seg2，再读 seg3 → 应淘汰 seg2。
+        for seg in [1u32, 2, 1, 3] {
+            assert_eq!(r.get(seg, 0, value.len() as u32).unwrap(), value);
+            assert!(
+                r.cached_segments() <= 2,
+                "句柄缓存不得超过上限，实际 {}",
+                r.cached_segments()
+            );
+        }
+        // 被淘汰的段重新读仍正确（重开文件 + 重新校验）。
+        assert_eq!(r.get(2, 0, value.len() as u32).unwrap(), value);
+        assert!(r.cached_segments() <= 2);
+
+        // mmap 缓存同样有上限（直接走 map_of 路径，避免单线程 pread 优先）。
+        for seg in 1..=6u32 {
+            assert!(r.map_of(seg).is_some());
+            assert!(
+                r.mapped_segments() <= 2,
+                "mmap 缓存不得超过上限，实际 {}",
+                r.mapped_segments()
+            );
+        }
+        assert!(r.map_of(1).is_some(), "淘汰后的段应能重新映射");
     }
 
     #[test]

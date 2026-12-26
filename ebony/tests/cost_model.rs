@@ -100,9 +100,11 @@ fn space_amp_matches_model_within_20_percent() {
     o.levels.l0_stop_files = 16;
     o.inline_max_bytes = 64;
     o.vlog_enabled = true;
-    o.vlog_segment_bytes = 16 * 1024 * 1024; // = 16 × target_file_bytes（校验下界）
+    o.vlog_segment_bytes = 16 * 1024 * 1024;
     o.vlog_gc_threshold = 0.2;
     o.vlog_gc_min_bytes = 0;
+    // 代价模型按未压缩字节记账：关闭冷段压缩，避免物理占用被压缩率扭曲。
+    o.vlog_cold_compression = 0;
     o.sync_writes = false;
     o.io_rate_limit_bytes_per_sec = 0;
 

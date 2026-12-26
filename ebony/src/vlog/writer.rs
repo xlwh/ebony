@@ -1174,6 +1174,8 @@ impl VlogWriter {
         if !self.cold_compress || value.len() < self.cold_min_len {
             return Ok(None);
         }
+        #[cfg(not(feature = "zstd"))]
+        let _ = key;
         #[cfg(feature = "zstd")]
         {
             let meta = VLOG_META_COMPRESSED | (VLOG_CODEC_ZSTD << VLOG_META_CODEC_SHIFT);
@@ -1642,6 +1644,46 @@ impl VlogWriter {
             self.rotate(idx)?;
         }
         Ok(())
+    }
+
+    /// 封掉**全部**活跃分片并滚新段（P1-⑦：活跃段垃圾率过高时提前封段）。
+    ///
+    /// 与自然写满滚段的差别只是触发条件：提前封段后旧段不再追加，GC 才能把它
+    /// 选为候选回收；新写入落到新段。返回被封段的元数据（空段跳过不封）。
+    pub fn seal_all_active(&mut self) -> Result<Vec<SegmentMeta>, VlogError> {
+        let mut out = Vec::new();
+        for idx in 0..self.actives.len() {
+            // 先刷缓冲 + fsync，再取走活跃段，避免 fsync 失败时活跃段被摘掉。
+            {
+                let Some(a) = self.actives[idx].get_mut().as_mut() else {
+                    continue;
+                };
+                if a.reserved == 0 {
+                    continue;
+                }
+                Self::flush_one(a)?;
+                if a.committed != a.reserved {
+                    a.file.fsync(SyncKind::Data)?;
+                    a.committed = a.reserved;
+                }
+            }
+            let Some(a) = self.actives[idx].get_mut().take() else {
+                continue;
+            };
+            let meta = SegmentMeta {
+                seg_id: a.seg_id,
+                committed_len: a.committed,
+                total_bytes: a.reserved,
+                discardable_bytes: 0,
+                live_bytes: a.reserved,
+                state: SegmentState::Sealed,
+                vlog_format: seg_format(&a),
+            };
+            self.sealed.push(meta);
+            out.push(meta);
+            self.rotate(idx)?;
+        }
+        Ok(out)
     }
 
     /// 封段：sync 后产出 `Sealed` 元数据（多活跃段时封当前分片的活跃段）。
@@ -2137,6 +2179,10 @@ thread_local! {
 /// 按原样编码。任何失败都降级为 `None`（绝不挡写）。
 #[cfg(feature = "zstd")]
 fn with_compressed_zone<R>(value: &[u8], level: i32, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+    // cheap probe：明显不可压的数据（随机/已压缩值）跳过完整压缩，别白付 CPU。
+    if crate::types::zstd_cache::likely_incompressible(value) {
+        return None;
+    }
     COMPRESSOR.with(|cell| {
         let mut slot = cell.borrow_mut();
         if slot
@@ -2156,9 +2202,13 @@ fn with_compressed_zone<R>(value: &[u8], level: i32, f: impl FnOnce(&[u8]) -> R)
         let CompressorCache {
             c, payload, zone, ..
         } = cache;
-        // `compress_to_buffer` 不会替你扩 buffer：先按 `compress_bound` 开够。
+        // `Vec<u8>` 的 WriteBuf 直接写 spare capacity 并 set_len（不预先清零），
+        // 只需保证容量足够；`compress_bound` 是上界。
         payload.clear();
-        payload.resize(zstd::zstd_safe::compress_bound(value.len()), 0);
+        let bound = zstd::zstd_safe::compress_bound(value.len());
+        if payload.capacity() < bound {
+            payload.reserve(bound);
+        }
         let n = match c.compress_to_buffer(value, payload) {
             Ok(n) => n,
             Err(_) => return None, // 编码器异常：降级为原文

@@ -152,15 +152,20 @@ pub fn validate(o: &Options) -> Result<(), OptionsError> {
             ),
         });
     }
-    // 8
-    if o.vlog_segment_bytes < 16 * o.target_file_bytes {
+    // 8（P1-⑦ 放宽）
+    //
+    // 原规则强制 `vlog_segment_bytes >= 16 × target_file_bytes`，把"小段
+    // （16/32MB）"这种缩短 GC 锯齿的常见配置挡在门外。现在只要求段至少能装下
+    // 2 个 block；段与目标文件的比例交给调用方按空间放大/GC 频率权衡（文档建议
+    // 不小于 8~16×target，小段配合活跃段早封同样可用）。
+    if o.vlog_segment_bytes < 2 * block {
         return Err(OptionsError::Inconsistent {
             a: "vlog_segment_bytes",
-            b: "target_file_bytes",
+            b: "block_bytes",
             reason: format!(
-                "段大小（{}）应至少是输出文件目标的 16 倍（{}）",
+                "段大小（{}）应至少容纳 2 个 block（{}）",
                 o.vlog_segment_bytes,
-                16 * o.target_file_bytes
+                2 * block
             ),
         });
     }
@@ -182,12 +187,14 @@ pub fn validate(o: &Options) -> Result<(), OptionsError> {
             reason: format!("<= 1000000（1s），当前 {}", o.slow_delay_us),
         });
     }
-    // 12b（新增，P2）：活跃 memtable 分片数必须是 1/2/4/8/16
-    if !o.write_memtables.is_power_of_two() || o.write_memtables > 16 {
+    // 12b（新增，P2）：活跃 memtable 分片数必须是 1/2/4/8/16，或 0 = 自动
+    if o.write_memtables != 0
+        && (!o.write_memtables.is_power_of_two() || o.write_memtables > 16)
+    {
         return Err(OptionsError::Invalid {
             field: "write_memtables",
             reason: format!(
-                "必须是 2 的幂且 <= 16（1/2/4/8/16），当前 {}",
+                "必须是 0（自动）或 2 的幂且 <= 16（1/2/4/8/16），当前 {}",
                 o.write_memtables
             ),
         });
@@ -566,6 +573,18 @@ impl OptionsBuilder {
         self
     }
 
+    /// vLog 段专用的映射预读建议（默认跟随 `mmap_advice`）。
+    pub fn vlog_mmap_advice(mut self, v: crate::io::MapAdvice) -> Self {
+        self.opts.vlog_mmap_advice = Some(v);
+        self
+    }
+
+    /// vLog reader 同时缓存的段句柄 / mmap 上限（默认 256，0 = 不限）。
+    pub fn vlog_open_segments_max(mut self, v: usize) -> Self {
+        self.opts.vlog_open_segments_max = v;
+        self
+    }
+
     /// 是否允许在 v2 目录里读 v1 SST 文件（默认 `true`，DD-128）。
     pub fn allow_v1_files_in_v2_dir(mut self, v: bool) -> Self {
         self.opts.allow_v1_files_in_v2_dir = v;
@@ -579,8 +598,15 @@ impl OptionsBuilder {
     }
 
     /// 活跃 memtable 分片数（P2，默认 `1`）：见 [`crate::db::Options::write_memtables`]。
+    /// 设为 `0` 表示自动（按可用核数取 ≤8 的最大 2 的幂）。
     pub fn write_memtables(mut self, v: usize) -> Self {
         self.opts.write_memtables = v;
+        self
+    }
+
+    /// 自动选择活跃 memtable 分片数（等价 `write_memtables(0)`）。
+    pub fn write_memtables_auto(mut self) -> Self {
+        self.opts.write_memtables = 0;
         self
     }
 
@@ -836,18 +862,36 @@ mod tests {
 
     #[test]
     fn vlog_segment_must_be_large_enough() {
-        let e = base()
+        // P1-⑦ 放宽：不再要求 ≥16×target，小段（16/32MB）必须合法。
+        assert!(base()
             .target_file_bytes(32 * 1024 * 1024)
-            .vlog_segment_bytes(64 * 1024 * 1024)
+            .vlog_segment_bytes(16 * 1024 * 1024)
             .build()
-            .unwrap_err();
+            .is_ok());
+        // 但仍必须至少容纳 2 个 block（默认 block 16KB → 下限 32KB）。
+        let e = base().vlog_segment_bytes(16 * 1024).build().unwrap_err();
         assert!(matches!(
             e,
             OptionsError::Inconsistent {
                 a: "vlog_segment_bytes",
+                b: "block_bytes",
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn write_memtables_zero_is_auto_and_others_power_of_two() {
+        assert!(base().write_memtables(0).build().is_ok(), "0 = 自动");
+        assert!(base().write_memtables_auto().build().is_ok());
+        assert!(base().write_memtables(4).build().is_ok());
+        assert!(base().write_memtables(3).build().is_err());
+        assert!(base().write_memtables(32).build().is_err());
+        let auto = crate::db::auto_write_memtables();
+        assert!(
+            (1..=8).contains(&auto) && auto.is_power_of_two(),
+            "自动分片数应是 [1,8] 内 2 的幂，实得 {auto}"
+        );
     }
 
     #[test]

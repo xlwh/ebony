@@ -97,7 +97,7 @@ db.close()?;
 | `create_if_missing` | `true` | 目录里没有库时自动创建（**DD-038**：与 09 篇原表不同） |
 | `error_if_exists` | `false` | 已有库时不报错，直接打开（**DD-038**） |
 | `max_batch_bytes` | 64MB | 单次 `write` 的键值总字节上限，超限直接拒绝 |
-| `write_buffer_bytes` | 256MB | memtable 上限（Arena 块容量之和） |
+| `write_buffer_bytes` | 64MB | memtable 上限（Arena 块容量之和；多 writer 分片时是总量预算） |
 | `sync_writes` | `true` | 每次写都 `fdatasync`（DD-008） |
 | `block_bytes` | 16KB | SST 数据块大小，必须是 4KB 倍数 |
 | `bloom_bits_per_key` | 10 | bloom 位数/键（约 1% 假阳率） |
@@ -108,6 +108,9 @@ db.close()?;
 | `background_compaction` | `true` | L0 到 soft 水位后交给后台 worker（DD-127）；`false` 退回"只在 Stop 水位由写者同步压"。需要确定性的故障注入测试可关掉 |
 | `table_cache_open_files` | 1024 | table cache 的 fd 上限（DD-016） |
 | `resident_max_level` | 2 | 该层及更浅层的 reader 常驻不淘汰 |
+| `vlog_mmap_advice` | `None` | vLog 段映射预读建议；`None` = 跟随 `mmap_advice` |
+| `vlog_open_segments_max` | 256 | vLog reader 段句柄/mmap 缓存上限（0 = 不限） |
+| `write_memtables` | 1 | 活跃 memtable 分片数（1/2/4/8/16；0 = 自动按核数） |
 | `io_rate_limit_bytes_per_sec` | 256MB/s | 后台 IO 带宽上限，0 = 不限速 |
 
 ### 2.2 层级（`options.levels`）
@@ -130,9 +133,14 @@ db.close()?;
 
 | 字段 | 默认 | 说明 |
 |---|---|---|
-| `vlog_segment_bytes` | 512MB | 单段大小；段满滚动新段 |
-| `vlog_gc_threshold` | 0.20 | 单段垃圾率超过它就进入 GC 候选 |
+| `vlog_segment_bytes` | 512MB | 单段大小；段满滚动新段（只要求 ≥ 2 个 block，小段 16/32MB 可用） |
+| `vlog_gc_threshold` | 0.20 | 单段垃圾率超过它就进入 GC 候选（也参与自动 GC/活跃段早封） |
 | `vlog_gc_min_bytes` | 512MB | 全局垃圾量底线，低于它不启动 GC |
+| `vlog_gc_auto` | `false` | 常驻后台自动 GC（按垃圾率/空间放大触发，不要求静默空闲） |
+| `vlog_gc_idle_ms` | 3000 | 空闲快路径判据 + 后台 GC 轮询周期（ms） |
+| `vlog_compression` | 0 | 逐条写压缩（0 关 / 1 zstd），默认关 |
+| `vlog_cold_compression` | 1（带 zstd 构建） | GC 冷搬迁时压缩（热写路径零成本）；无 zstd 构建为 0 |
+| `vlog_dedup` / `vlog_cdc` / `vlog_delta` | 0 | 内容感知编码，默认关（由负载决定，见 tuning §2.13） |
 
 ### 2.4 按层压缩与 bloom
 

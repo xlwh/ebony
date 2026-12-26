@@ -349,16 +349,12 @@ fn decompress_into(
     if codec != VLOG_CODEC_ZSTD {
         return Err(DecodeError::CompressionUnavailable { compression: codec });
     }
-    let start = out.len();
-    out.resize(start + logical_len, 0);
-    match zstd::bulk::decompress_to_buffer(payload, &mut out[start..]) {
-        Ok(n) if n == logical_len => Ok(()),
-        _ => {
-            out.truncate(start);
-            Err(DecodeError::DecompressFailed {
-                expected_len: logical_len as u64,
-            })
-        }
+    if crate::types::zstd_cache::decompress_append(payload, logical_len, out) {
+        Ok(())
+    } else {
+        Err(DecodeError::DecompressFailed {
+            expected_len: logical_len as u64,
+        })
     }
 }
 

@@ -136,7 +136,8 @@ struct Args {
     /// 并发线程数（与 db_bench `--threads` 同语义：每线程执行 `num`/`reads`
     /// 次，总操作数 = threads×）。默认 1，历史单线程口径不变。
     threads: usize,
-    /// `Options::write_memtables`（P2）：并发写分片数，2 的幂且 ≤16，默认 1。
+    /// `Options::write_memtables`（P2）：并发写分片数，2 的幂且 ≤16，默认 1；
+    /// `0` = 自动（按可用核数取 ≤8 的最大 2 的幂）。
     write_memtables: usize,
 }
 
@@ -272,7 +273,7 @@ fn parse_args() -> Args {
             "--gc_auto" => a.gc_auto = v().parse::<u8>().unwrap_or(1) != 0,
             "--compaction_threads" => a.compaction_threads = v().parse().unwrap_or(1),
             "--threads" => a.threads = v().parse().unwrap_or(1).max(1),
-            "--write_memtables" => a.write_memtables = v().parse().unwrap_or(1).max(1),
+            "--write_memtables" => a.write_memtables = v().parse().unwrap_or(1),
             other => {
                 eprintln!("未知参数: {other}");
                 std::process::exit(2);
@@ -599,7 +600,7 @@ fn opts(a: &Args) -> Options {
     o.background_flush = a.bg_flush;
     o.vlog_gc_auto = a.gc_auto;
     o.compaction_threads = a.compaction_threads.max(1);
-    o.write_memtables = a.write_memtables.max(1);
+    o.write_memtables = a.write_memtables;
     o.vlog_gc_idle_ms = 200;
     o
 }

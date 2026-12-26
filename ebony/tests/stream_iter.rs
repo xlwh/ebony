@@ -151,3 +151,62 @@ fn stream_iter_empty_and_in_memory() {
     let all = collect(&db, None, None);
     assert_eq!(all, vec![(b"only".to_vec(), b"row".to_vec())]);
 }
+
+/// P2-⑨：`scan_range_each` 回调式扫描与 `scan_range` 逐条一致，支持提前停止，
+/// 并跨多批（> 4096 行）续扫不重不漏。
+#[test]
+fn scan_range_each_matches_scan_range() {
+    let d = TempDir::new("scan-each");
+    let db = DB::open(opts(d.path())).unwrap();
+    // 5000 行，跨过内部 4096 行分批边界；混入覆盖写和删除。
+    let mut b = WriteBatch::new();
+    for i in 0..5000u32 {
+        b.put(format!("k{i:05}").as_bytes(), format!("v{i:05}").as_bytes());
+    }
+    db.write_batch(&b).unwrap();
+    db.flush().unwrap();
+    let mut b = WriteBatch::new();
+    for i in (0..5000u32).step_by(13) {
+        b.delete(format!("k{i:05}").as_bytes());
+    }
+    for i in (0..5000u32).step_by(17) {
+        b.put(format!("k{i:05}").as_bytes(), b"overwritten");
+    }
+    db.write_batch(&b).unwrap();
+
+    for (lo, hi) in [
+        (b"".to_vec(), b"k99999".to_vec()),
+        (b"k01000".to_vec(), b"k02000".to_vec()),
+        (b"k04990".to_vec(), b"k99999".to_vec()),
+        (b"zzz".to_vec(), b"zzz2".to_vec()),
+    ] {
+        let want = db.scan_range(&lo, &hi).unwrap();
+        let mut got = Vec::new();
+        db.scan_range_each(&lo, &hi, |k, v| {
+            got.push((k.to_vec(), v.to_vec()));
+            true
+        })
+        .unwrap();
+        assert_eq!(got, want, "区间 {lo:?}..{hi:?} 不一致");
+    }
+
+    // 返回 false 提前停止：只收到前 3 行，且不报错。
+    let want = db.scan_range(b"", b"k99999").unwrap();
+    let mut got = Vec::new();
+    db.scan_range_each(b"", b"k99999", |k, v| {
+        got.push((k.to_vec(), v.to_vec()));
+        got.len() < 3
+    })
+    .unwrap();
+    assert_eq!(got.len(), 3);
+    assert_eq!(got, want[..3]);
+
+    // 空范围：回调一次也不触发。
+    let mut calls = 0usize;
+    db.scan_range_each(b"zzz", b"zzz2", |_, _| {
+        calls += 1;
+        true
+    })
+    .unwrap();
+    assert_eq!(calls, 0);
+}

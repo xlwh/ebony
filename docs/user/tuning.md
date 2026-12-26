@@ -59,12 +59,17 @@ o.inline_max_bytes = 512;   // ≤ block_bytes / 4，否则启动校验失败
 **约束**：`inline_max_bytes ≤ block_bytes / 4`。默认 512 对应 block 16KB；
 如果你把 block 调小，这里也要跟着调小。
 
-### 2.2 `write_buffer_bytes`（默认 256MB）
+### 2.2 `write_buffer_bytes`（默认 64MB）
 
 memtable 上限。**直接决定写吞吐和 L0 文件数**：
 
 - 太小 → 频繁 flush、L0 文件多、compaction 压力大、写放大上升；
 - 太大 → 内存占用高、崩溃恢复要重放更多 WAL、单次 stall 更久。
+
+默认 64MB（对齐 RocksDB）：实测 1M×100B 内联写从旧默认 256MB 降到 64MB，
+常驻内存 177MB → 80MB、写吞吐 698k → 954k ops/s；继续降到 32MB 吞吐增益
+趋缓（1.16M ops/s）但 L0 更碎。多 writer 分片（`write_memtables > 1`）时
+该值是**总量预算**，由各分片共享。
 
 经验值：**给它的内存 ≥ 单次写入峰值 × 4**，且不超过进程可用内存的 1/4。
 
@@ -158,6 +163,21 @@ o.mmap_advice = ebony::options::MapAdvice::Random;  // 仅上述场景
 
 完整 A/B 数据见 [`docs/bench/2026-12-19-s3-mmap-advice.md`](../bench/2026-12-19-s3-mmap-advice.md)。
 
+**vLog 独立建议**：`vlog_mmap_advice` 默认 `None`（跟随 `mmap_advice`）。若 SST 以
+随机点查为主想设 `Random`、而 vLog 仍以顺序扫描/批量回放为主，可以只把 SST 调成
+`Random` 并给 vLog 显式保留 `WillNeed`：
+
+```rust
+let mut o = Options::new("/data/mixed");
+o.mmap_advice = ebony::options::MapAdvice::Random;       // SST 随机点查
+o.vlog_mmap_advice = Some(ebony::options::MapAdvice::WillNeed); // vLog 仍预读
+```
+
+**段句柄/mmap 缓存上限**：`vlog_open_segments_max` 默认 `256`（`0` = 不限）。
+reader 缓存每个段一个 fd + 一个只读映射，段数很多的库会线性占用 fd 与虚拟地址空间；
+超过上限时按近似 LRU 淘汰最久未打开的段（级联释放 fd 与 mmap），下次读该段自动重开。
+调小可用于 fd 受限场景（如 `ulimit -n` 较小），调大减少段数远大于 256 时的重开抖动。
+
 ### 2.8 `background_flush`（默认 false）：flush 交给 worker
 
 打开后写路径只把 memtable 转成 immutable 并投递给 flush worker，自己立刻返回写下一个
@@ -203,19 +223,31 @@ o.compaction_threads = 4;
 
 ### 2.10 `vlog_gc_auto`（默认 false）/ `vlog_gc_idle_ms`（默认 3000）
 
-自动 GC 在**没有写者**的空闲窗口里自己跑一轮，省掉应用侧定时调 `DB::gc_once()`。
-触发条件（全部满足）：
+自动 GC 由后台 worker **常驻**执行，省掉应用侧定时调 `DB::gc_once()`。触发不再要求
+静默空闲，条件（全部满足）：
 
 1. `vlog_gc_auto = true` 且库可写（只读库不跑）；
 2. 当前没有打开的读快照（`vlog_readers == 0`，否则搬移会与读竞争）；
-3. 距最后一次写 ≥ `vlog_gc_idle_ms`；
-4. vLog 总量自上次 GC 以来增长 ≥ `vlog_gc_min_bytes`，或统计到的垃圾量 ≥ `vlog_gc_min_bytes`；
-5. 垃圾量 < 总量（全垃圾的段交给 compaction 场景，不必搬）。
+3. 满足任一空间信号：
+   - 全局垃圾量 ≥ `vlog_gc_min_bytes`；
+   - vLog 总量自上次自动 GC 以来增长 ≥ `vlog_gc_min_bytes`（覆盖写计量保守时的兜底）；
+   - 全局垃圾率 ≥ `vlog_gc_threshold` 且总量 ≥ `min(vlog_gc_min_bytes, vlog_segment_bytes)`。
+
+空闲与否只决定后台一轮搬几段：距最后一次写 ≥ `vlog_gc_idle_ms` 时走快路径连搬到
+不达阈值；写入活跃时每轮只搬一段就让出写锁，回等待点，避免长临界区连续卡写。
+后台轮询周期取 `min(vlog_gc_idle_ms, 1000)`（下限 100ms），把空闲判据调大也不会让
+活跃写期间的垃圾迟迟不回收。
+
+**活跃段早封**：覆盖写时活跃段垃圾率 ≥ `max(vlog_gc_threshold, 0.5)` 且段总字节 ≥
+`max(min(seg/16, vlog_gc_min_bytes), max(seg/64, 4KB))` 时，写路径慢路径会提前封掉
+该段（等于不等写满整段），并把最新 `committed_len` 立刻写进 manifest——GC 才能及时
+选它为候选，空间放大锯齿更小。`vlog_segment_bytes` 因此不再被限制为 ≥ 16×
+`target_file_bytes`（只要求 ≥ 2 个 block），16/32MB 小段也可用。
 
 ```rust
 let mut o = Options::new("/data/blob");
 o.vlog_gc_auto = true;
-o.vlog_gc_idle_ms = 10_000;   // 空闲 10s 再动手，避免打断突发写
+o.vlog_gc_idle_ms = 10_000;   // 空闲 10s 就连续搬；忙时每轮仍只搬一段
 o.vlog_gc_min_bytes = 1 << 30;
 ```
 
@@ -250,6 +282,41 @@ h.wait()?;                          // 需要持久时再等，语义等价 writ
   `group_commit=false` 是回退开关，退回"每条写自己 fsync"。
 
 实测数据与口径见 [2026-12-19 KPI 回归与 F3/F4 专项](../bench/2026-12-19-kpi-regression-f3-f4.md) §5。
+
+### 2.12 `write_memtables`（默认 1，`0` = 自动）：多写者分片
+
+活跃 memtable 按 key 哈希拆成 N 个分片（N 必须是 2 的幂且 ≤ 16），单 key 写入在
+分片锁内完成（seqno 分配 + vLog/WAL 追加 + 插 memtable），不同分片并行；batch/
+维护操作仍走全局 `write_mu`。`write_buffer_bytes` 是各分片共享的**总量**预算，调大
+N 不会放大常驻内存上限。
+
+- 单线程写：保持默认 `1`（无分片路由/锁开销，最快）；
+- 多线程并发写（多连接/多 worker）：设 `min(写线程数, 8)`，或 `0` 自动按可用核数
+  取 ≤ 8 的最大 2 的幂；
+- `.93` 多线程实测（4KB value fillrandom，同一二进制）：T1 约 57 万、T4 约 96 万、
+  T8 约 110 万 ops/s（提升主要来自分片并行 + 组提交）。
+
+```rust
+let mut o = Options::new("/data/multi-writer");
+o.write_memtables = 4;      // 或 0（自动）
+```
+
+### 2.13 内容感知编码（`vlog_dedup` / `vlog_cdc` / `vlog_delta`，默认全关）
+
+这三项都是**空间换写 CPU**，收益完全取决于数据分布，所以默认全关：
+
+| 参数 | 适用负载 | 实测要点 |
+|---|---|---|
+| `vlog_dedup=1` | 同值重复率高（模板/镜像/重复快照） | 重复值 mixed 414MB → 7.1MB（58×），吞吐 −19%；**唯一值**时 `0` 收益且吞吐 −42% |
+| `vlog_cdc=1` | 值局部相似（前缀时间戳、追加、嵌字段） | 按内容切块复用，代价是一次切块+指纹 |
+| `vlog_delta=1` | 同 key 版本化值只改尾部少量字节 | 版本化数据仅约 1% 命中（省 4MB/414MB），吞吐 −36% |
+
+**建议做法**：先抽样（例如把 1 万条样本值的重复字节占比 / 同 key 上一版值公共前缀
+算出来）再决定开哪一项；不确定就保持关闭。冷段压缩
+（`vlog_cold_compression`）在带 `zstd` 的构建里**默认开启**：只在 GC 搬迁冷段时以
+`vlog_compression_level` 压缩，热写路径零成本；代价是读到冷值要解压（比裸读慢约 66%）。
+基准测试若要"全无压缩"口径，请显式把 `vlog_compression = 0` 且
+`vlog_cold_compression = 0`。
 
 ---
 
@@ -347,6 +414,7 @@ o.vlog_enabled = false;             // 小内存下别开，省一次随机读�
 | `block_cache_bytes` | 2GB | SST 块缓存。**热数据集能装下就装下**，这是读性能最直接的旋钮 |
 | `table_cache_open_files` | 1024 | 同时打开的 SST fd 上限。文件多时要调大，否则频繁 open/close |
 | `resident_max_level` | 2 | 该层及更浅层的 reader 常驻不淘汰，减少重复 open |
+| `vlog_open_segments_max` | 256 | vLog reader 缓存的段句柄/mmap 上限（0 = 不限），LRU 淘汰 |
 
 **块缓存命中率**用 `db.block_cache_hit_ratio()` 看。低于 80% 说明缓存不够或
 访问模式太随机。
@@ -399,6 +467,11 @@ loop {
 `scan_cursor` 拿的是**快照**（冻结文件集合 + `mem` + `imm`），所以扫描期间即使有
 写入和 flush，结果也是一致的、不会重复或漏 key。峰值内存与批大小成正比，与区间
 大小无关。
+
+**避免每行堆分配**：大范围扫描/统计优先用 `StreamIter`（`db.stream_iter(lo, hi)`，
+逐行零拷贝借出 `EntryRef`）或回调式 `db.scan_range_each(lo, hi, |k, v| { ... })`
+（引擎按批把行序列化进复用帧缓冲，再借切片给回调，不构造 `Vec<KeyValue>`）。只有
+确实需要把全量结果留在内存里时才用 `scan`/`scan_range`。
 
 **写者要避开的唯一反模式**：在持有 `DB` 引用时做长事务式逻辑（先在读线程里
 攒几秒数据再一把 `write_batch`）。此时那一次提交本身是短的，但 memtable 会在

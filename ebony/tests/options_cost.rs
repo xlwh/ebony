@@ -86,13 +86,13 @@ fn every_option_rule_reports_field_and_illegal_value() {
             "1",
         ),
         (
-            "8 vLog 段至少是输出目标的 16 倍",
+            "8 vLog 段至少容纳 2 个 block",
             |o| {
                 o.target_file_bytes = 4 * 1024 * 1024;
-                o.vlog_segment_bytes = 8 * 1024 * 1024;
+                o.vlog_segment_bytes = 16 * 1024;
             },
             "vlog_segment_bytes",
-            "8388608",
+            "16384",
         ),
         (
             "9 限速要么关闭要么 ≥ 8MB/s",

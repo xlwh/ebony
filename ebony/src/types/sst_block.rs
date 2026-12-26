@@ -453,16 +453,33 @@ impl BlockBuilder {
     pub fn finish_with(self, compression: u8, level: i32) -> Result<Vec<u8>, BlockEncodeError> {
         let has_seqno = self.seqno_header;
         let (raw, n_restarts, uncompressed_len) = self.into_payload();
-        let payload = match compression {
-            COMPRESSION_NONE => raw,
-            COMPRESSION_ZSTD => compress_block(&raw, level)?,
+        // 写路径 cheap probe：明显不可压的块（随机值/已压缩值）直接按原文封块，
+        // 既省压缩 CPU 又避免块被压大。压缩后没有净收益时同样回退原文。
+        let (payload, tag) = match compression {
+            COMPRESSION_NONE => (raw, COMPRESSION_NONE),
+            COMPRESSION_ZSTD => {
+                #[cfg(feature = "zstd")]
+                let skip = crate::types::zstd_cache::likely_incompressible(&raw);
+                #[cfg(not(feature = "zstd"))]
+                let skip = false;
+                if skip {
+                    (raw, COMPRESSION_NONE)
+                } else {
+                    let compressed = compress_block(&raw, level)?;
+                    if compressed.len() >= raw.len() {
+                        (raw, COMPRESSION_NONE)
+                    } else {
+                        (compressed, COMPRESSION_ZSTD)
+                    }
+                }
+            }
             other => return Err(BlockEncodeError::UnknownCompression(other)),
         };
         Ok(seal(
             payload,
             n_restarts,
             uncompressed_len,
-            compression,
+            tag,
             has_seqno,
         ))
     }
@@ -512,8 +529,8 @@ fn seal(
 /// 压缩一个 block 的 payload。
 #[cfg(feature = "zstd")]
 fn compress_block(raw: &[u8], level: i32) -> Result<Vec<u8>, BlockEncodeError> {
-    zstd::bulk::compress(raw, level)
-        .map_err(|_| BlockEncodeError::CompressionFailed(COMPRESSION_ZSTD))
+    crate::types::zstd_cache::compress_to_vec(raw, level)
+        .ok_or(BlockEncodeError::CompressionFailed(COMPRESSION_ZSTD))
 }
 
 #[cfg(not(feature = "zstd"))]
@@ -524,16 +541,11 @@ fn compress_block(_raw: &[u8], _level: i32) -> Result<Vec<u8>, BlockEncodeError>
 /// 解压一个 block 的 payload，并校验解压后长度。
 #[cfg(feature = "zstd")]
 fn decompress_block(data: &[u8], expected_len: usize) -> Result<Vec<u8>, DecodeError> {
-    let out =
-        zstd::bulk::decompress(data, expected_len).map_err(|_| DecodeError::DecompressFailed {
+    crate::types::zstd_cache::decompress_to_vec(data, expected_len).ok_or(
+        DecodeError::DecompressFailed {
             expected_len: expected_len as u64,
-        })?;
-    if out.len() != expected_len {
-        return Err(DecodeError::DecompressFailed {
-            expected_len: expected_len as u64,
-        });
-    }
-    Ok(out)
+        },
+    )
 }
 
 #[cfg(not(feature = "zstd"))]
